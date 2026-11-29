@@ -62,6 +62,8 @@ import {
   markTechnicianLogout,
 } from "../services/technicianActivityService.js";
 import { sendEventEmail } from "../utils/eventEmail.js";
+import { ensureCoverageSchema } from "../models/coverageSchema.js";
+import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport } from '../services/vehicleServiceCompatibility.js';
 
@@ -2784,6 +2786,11 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     );
     await connection.commit();
     committed = true;
+    // The shop on the map was set in this form. Coverage is planning data: it never holds up the save.
+    if (body.latitude != null && body.longitude != null) {
+      void ensureCoverageSchema().then(() => setBase(pool, id, body.latitude, body.longitude, { by: req.adminEmail || null }))
+        .catch((baseError) => console.error("[coverage] shop location was not kept:", baseError?.message || baseError));
+    }
     socketService.notifyAdmins("admin:technician_audit_update", { technicianId: id, action: "updated", createdAt: new Date().toISOString() });
     return res.json({ success: true, id: String(id) });
   } catch (err) {

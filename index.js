@@ -10,6 +10,8 @@ import techniciansRouter from "./routes/technicians.js";
 import adminRouter from "./routes/admin.js";
 import adminMonitorRouter from "./routes/adminMonitor.js";
 import adminPortalRouter from "./routes/adminPortal.js";
+import adminCoverageRouter from "./routes/adminCoverage.js";
+import { coverage } from "./services/coverage/index.js";
 import { createAppAnalyticsRouter } from './routes/appAnalytics.js';
 import { createPublicPageVisitsRouter, createAdminPageVisitsRouter } from './routes/pageVisits.js';
 import { startPageVisitMaintenance } from './services/pageVisitService.js';
@@ -301,6 +303,7 @@ function createApp() {
   app.use("/api/admin/page-visits", createAdminPageVisitsRouter());
   app.use("/api/admin/monitor", adminMonitorRouter);
   app.use("/api/admin/portal", adminPortalRouter);
+  app.use("/api/admin/coverage", adminCoverageRouter);
   app.use("/api/admin", adminRouter);
   app.use("/api/users", usersRouter);
   app.use('/api/password-recovery', createPasswordRecoveryRouter());
@@ -455,6 +458,7 @@ async function startServer() {
       bookingRecoveryTimer = startBookingDispatchRecovery();
       startTechnicianActivityMonitor();
       startFuelPriceSync();
+      coverage.start();
       dbState.ready = true;
     } catch (error) {
       dbState.ready = false;

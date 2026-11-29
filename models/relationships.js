@@ -13,7 +13,7 @@ export function isExternalId(table, column) {
 }
 
 export const COLUMN_TARGETS = Object.freeze({
-  installation_id: "android_app_installations",
+  installation_id: "android_app_installations", prospect_id: "technician_prospects", joined_technician_id: "technicians",
   user_id: "users", customer_id: "users", technician_id: "technicians",
   service_request_id: "service_requests", request_id: "service_requests", current_job_id: "service_requests",
   assigned_vehicle_id: "technician_fleet_vehicles", assigned_employee_id: "technician_team_members",

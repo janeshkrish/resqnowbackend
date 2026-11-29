@@ -3,6 +3,8 @@ import { ACTIVE_STATUSES, DONE_STATUSES, maskPhone, phaseOf } from "./adminMonit
 import { ADMIN_NOTIFICATION_TYPE_FILTER_VALUES } from "./adminNotificationTypes.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceNormalization.js";
 import { istDayStart, istHour, istWeekday } from "./istTime.js";
+import { loadBases } from "./coverage/bases.js";
+import { NOT_SET, baseOf, loadPlaceBook } from "./coverage/places.js";
 
 // What the redesigned admin portal reads: Today, search, the request / technician / customer lists,
 // reports and the smaller lookups. Every number comes from the database; nothing is invented.
@@ -55,16 +57,17 @@ async function rows(pool, sql, params = []) {
 
 /** Counts for the side bar: live jobs, open alerts, waiting applications, payout requests and open complaints. */
 export async function getNavCounts({ pool }) {
-  const [live, alerts, applications, payouts, complaints] = await Promise.all([
+  const [live, alerts, applications, payouts, complaints, prospects] = await Promise.all([
     rows(pool, `SELECT COUNT(*) AS n FROM service_requests WHERE LOWER(COALESCE(status, '')) IN (${placeholders(ACTIVE_STATUSES)})`, ACTIVE_STATUSES),
     rows(pool, "SELECT COUNT(*) AS n FROM job_monitoring_alerts WHERE is_active = 1"),
     rows(pool, "SELECT COUNT(*) AS n FROM technicians WHERE LOWER(COALESCE(status, 'pending')) = 'pending'"),
     rows(pool, "SELECT COUNT(*) AS n FROM withdrawal_requests WHERE LOWER(COALESCE(status, 'pending')) IN ('pending', 'processing')"),
     rows(pool, "SELECT COUNT(*) AS n FROM admin_complaints WHERE LOWER(COALESCE(status, 'open')) <> 'resolved'"),
+    rows(pool, "SELECT COUNT(*) AS n FROM technician_prospects WHERE stage NOT IN ('joined', 'no', 'dnc')"),
   ]);
   return {
     live: num(live[0]?.n), alerts: num(alerts[0]?.n), applications: num(applications[0]?.n),
-    payouts: num(payouts[0]?.n), complaints: num(complaints[0]?.n),
+    payouts: num(payouts[0]?.n), complaints: num(complaints[0]?.n), prospects: num(prospects[0]?.n),
   };
 }
 
@@ -310,9 +313,9 @@ export async function listRequests({ pool, query = {}, now = Date.now() }) {
 export async function listTechnicians({ pool, query = {}, now = Date.now() }) {
   const since = now - 30 * DAY;
   const dayStart = istDayStart(now);
-  const [techs, jobs, offers, reviews, sessions, dues, alerts, notes] = await Promise.all([
+  const [techs, jobs, offers, reviews, sessions, dues, alerts, notes, bases, book] = await Promise.all([
     rows(pool, `SELECT t.id, t.name, t.proprietor_name, t.phone, t.status, t.is_active, t.is_available, t.current_job_id, t.last_seen_at,
-                       t.specialties, t.service_type, t.vehicle_types, t.rating, t.created_at, t.locality, t.region, t.admin_hidden,
+                       t.specialties, t.service_type, t.vehicle_types, t.rating, t.created_at, t.locality, t.region, t.district, t.state, t.latitude, t.longitude, t.last_location_update, t.service_area_range, t.admin_hidden,
                        sr.status AS job_status, sr.service_type AS job_service
                 FROM technicians t LEFT JOIN service_requests sr ON sr.id = t.current_job_id
                 WHERE LOWER(COALESCE(t.status, '')) = 'approved'`),
@@ -323,6 +326,8 @@ export async function listTechnicians({ pool, query = {}, now = Date.now() }) {
     rows(pool, "SELECT technician_id, SUM(amount) AS amount FROM technician_dues WHERE LOWER(COALESCE(status, 'pending')) = 'pending' GROUP BY technician_id"),
     rows(pool, "SELECT technician_id, reason_code, reason_text FROM job_monitoring_alerts WHERE is_active = 1"),
     rows(pool, "SELECT technician_id, metadata FROM account_notes WHERE note_type = 'visibility' ORDER BY created_at ASC, id ASC"),
+    loadBases(pool),
+    loadPlaceBook(pool, { now }),
   ]);
   const jobIds = jobs.map((row) => row.id);
   const events = jobIds.length
@@ -374,8 +379,11 @@ export async function listTechnicians({ pool, query = {}, now = Date.now() }) {
     const alert = alertMap.get(key);
     const hidden = tech.admin_hidden != null ? Boolean(Number(tech.admin_hidden)) : visibility.get(key) === false;
     const specialties = parseJson(tech.specialties, []);
+    const base = baseOf(tech, bases.get(key));
+    const place = book.resolve({ point: base.point, state: tech.state, district: tech.district, locality: tech.locality, region: tech.region });
     return {
       id: tech.id, name: tech.name, owner: tech.proprietor_name || null, phoneMasked: maskPhone(tech.phone), area: tech.locality || tech.region || null,
+      place: { state: place.state, district: place.district, area: place.area }, baseSource: base.source, radiusKm: Number(tech.service_area_range) > 0 ? Number(tech.service_area_range) : null,
       services: (Array.isArray(specialties) && specialties.length ? specialties : [tech.service_type]).filter(Boolean),
       vehicles: Object.entries(parseJson(tech.vehicle_types, {}) || {}).filter(([, on]) => on).map(([vehicle]) => canonicalizeVehicleFamily(vehicle) || vehicle),
       now: tech.current_job_id != null
@@ -401,18 +409,42 @@ export async function listTechnicians({ pool, query = {}, now = Date.now() }) {
   };
   const tab = tabs[query.tab] ? query.tab : "all";
   const text = lower(query.search);
+  const domains = (row) => new Set(row.services.map(domainOf));
+  const matches = {
+    text: (row) => !text || [row.name, row.owner, row.phoneMasked, row.area, row.place.area, row.place.district, String(row.id)].some((value) => lower(value).includes(text)),
+    service: (row) => !service || row.services.some((value) => lower(value).includes(service)) || domains(row).has(service),
+    state: (row) => !query.state || row.place.state === query.state,
+    district: (row) => !query.district || row.place.district === query.district,
+    area: (row) => !query.area || row.place.area === query.area,
+  };
   const service = lower(query.service);
-  let filtered = list;
-  if (text) filtered = filtered.filter((row) => [row.name, row.owner, row.phoneMasked, row.area, String(row.id)].some((value) => lower(value).includes(text)));
-  if (service) filtered = filtered.filter((row) => row.services.some((value) => lower(value).includes(service)));
+  const passes = (row, ...skip) => Object.entries(matches).every(([key, test]) => skip.includes(key) || test(row));
+  const filtered = list.filter((row) => passes(row));
   const order = { on_job: 0, free: 1, offline: 2 };
   const shown = filtered.filter(tabs[tab]).sort((a, b) => order[a.now.state] - order[b.now.state] || b.jobs30 - a.jobs30);
   const page = clampInt(query.page, 1, 1, 1000);
   const limit = clampInt(query.limit, 20, 5, 100);
+  // Every choice in a filter carries the number it would leave: the other filters and the tab apply, and a
+  // place list also ignores the narrower places under it.
+  const tally = (keep, read) => {
+    const map = new Map();
+    for (const row of list.filter((item) => tabs[tab](item) && keep(item))) for (const value of read(row)) map.set(value, (map.get(value) || 0) + 1);
+    const last = (value) => Number(value === NOT_SET);
+    return [...map].map(([value, n]) => ({ value, count: n })).sort((x, y) => last(x.value) - last(y.value) || y.count - x.count || x.value.localeCompare(y.value));
+  };
+  const facets = {
+    states: tally((row) => passes(row, "state", "district", "area"), (row) => [row.place.state]),
+    districts: tally((row) => passes(row, "district", "area"), (row) => [row.place.district]),
+    areas: tally((row) => passes(row, "area"), (row) => [row.place.area]),
+    services: tally((row) => passes(row, "service"), (row) => [...domains(row)]),
+    totals: Object.fromEntries([["states", ["state", "district", "area"]], ["districts", ["district", "area"]], ["areas", ["area"]], ["services", ["service"]]]
+      .map(([key, skip]) => [key, list.filter((row) => tabs[tab](row) && passes(row, ...skip)).length])),
+  };
   return {
     counts: Object.fromEntries(Object.entries(tabs).map(([key, test]) => [key, filtered.filter(test).length])),
     total: shown.length, page, limit, totalPages: Math.max(1, Math.ceil(shown.length / limit)),
     rows: shown.slice((page - 1) * limit, page * limit).map((row) => ({ ...row, needsLook: needsLook(row) })),
+    facets,
   };
 }
 

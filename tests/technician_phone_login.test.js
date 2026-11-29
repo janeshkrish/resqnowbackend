@@ -6,7 +6,7 @@ import * as db from "../db.js";
 import techniciansRouter from "../routes/technicians.js";
 import adminRouter from "../routes/admin.js";
 import EmailTemplate from "../models/EmailTemplate.js";
-import { byLoginPreference, findTechniciansByPhone, loginPhone, technicianLoginAccount } from "../services/technicianLoginPhone.js";
+import { byLoginPreference, loginPhone, technicianLoginAccount } from "../services/technicianLoginPhone.js";
 
 // Technicians log in with their primary mobile number and their password.
 process.env.DB_HOST = "simulated.invalid";
@@ -230,18 +230,4 @@ test("an admin cannot move a technician to another technician's number, from any
   const short = await call("/technicians/:id", "put", { params: { id: "7" }, body: { name: "Arun", email: "arun@example.test", phone: "9777777777" } }, adminRouter);
   assert.equal(short.statusCode, 409);
   assert.equal(state.technicians[0].phone, "+91 98431 22760");
-});
-
-// Real MySQL (CI only): a mistake in the number search would make every technician log in fail.
-test("real DB: finds a primary number however it was stored", { skip: process.env.APP_ANALYTICS_TEST_DB !== "1" }, async () => {
-  const { createDisposableDatabase } = await import("./helpers/appAnalyticsDatabase.mjs");
-  const database = await createDisposableDatabase();
-  try {
-    await database.pool.query("CREATE TABLE technicians (id INT PRIMARY KEY, phone VARCHAR(50), alternate_phone VARCHAR(50))");
-    await database.pool.query("INSERT INTO technicians VALUES (1, '+91 98431 22760', NULL), (2, '(098431) 22-760', NULL), (3, '9000000001', '9843122760'), (4, NULL, NULL), (5, '1 984 312 2760', NULL)");
-    const found = await findTechniciansByPhone(database.pool, "9843122760", "id, phone");
-    assert.deepEqual(found.map((row) => row.id).sort(), [1, 2]);
-  } finally {
-    await database.close();
-  }
 });

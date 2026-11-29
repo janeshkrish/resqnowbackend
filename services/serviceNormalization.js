@@ -59,6 +59,8 @@ const SERVICE_DOMAIN_ALIASES = {
   other: ["other", "others", "custom", "general", "generic", "misc", "unknown"],
 };
 
+export const SERVICE_DOMAINS = Object.freeze(Object.keys(SERVICE_DOMAIN_ALIASES));
+
 const VEHICLE_FAMILY_ALIASES = {
   car: ["car", "cars", "sedan", "hatchback", "suv", "mpv", "muv", "four wheeler", "4 wheeler", "four-wheeler"],
   bike: ["bike", "bikes", "motorcycle", "motorcycles", "scooter", "two wheeler", "2 wheeler", "two-wheeler"],

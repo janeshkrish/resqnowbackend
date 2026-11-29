@@ -1,0 +1,265 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { PointIndex, distanceKm, insideRings, joinRings, simplifyRing, toPoint } from "../services/coverage/geo.js";
+import { baseOf, createPlaceBook } from "../services/coverage/places.js";
+import { createCoverageImporter } from "../services/coverage/importer.js";
+import { capabilitiesOf, freeShares } from "../services/coverage/supply.js";
+import { loadDemand } from "../services/coverage/demand.js";
+import { createTomTomProvider, createTraffic, trafficProviders } from "../services/coverage/traffic.js";
+import { createTravelRefresher, loadTravel, tableUrl } from "../services/coverage/travel.js";
+import { getCoverageSettings, saveCoverageSettings } from "../services/coverage/settings.js";
+
+// The sums behind the coverage pages, without a database.
+const HOUR = 3_600_000;
+const square = (lat, lng, size = 1) => [[[lng, lat], [lng + size, lat], [lng + size, lat + size], [lng, lat + size], [lng, lat]]];
+const book = createPlaceBook({
+  districts: [{ osm_ref: 1, name: "Coimbatore", state: "Tamil Nadu", status: "ready", outline: JSON.stringify(square(10.5, 76.5)) }, { osm_ref: 2, name: "Tiruppur", state: "Tamil Nadu", status: "ready", outline: square(10.5, 77.5) }],
+  places: [
+    { osm_ref: 11, district_ref: 1, name: "Gandhipuram", kind: "suburb", latitude: "11.0180", longitude: "76.9720" },
+    { osm_ref: 12, district_ref: 1, name: "Annur", kind: "town", latitude: 11.233, longitude: 77.106 },
+    { osm_ref: 21, district_ref: 2, name: "Avinashi", kind: "town", latitude: 11.193, longitude: 77.52 },
+    { osm_ref: 99, district_ref: 7, name: "Orphan", kind: "town", latitude: 11, longitude: 77 },
+  ],
+});
+const quietPool = (reply = () => []) => {
+  const seen = [];
+  const run = async (sql, params = []) => { seen.push({ sql, params }); return [reply(sql, params) ?? [], []]; };
+  return { query: run, execute: run, seen };
+};
+
+test("a point that is not really a point is refused", () => {
+  for (const [lat, lng] of [[null, 77], ["", ""], [0, 0], [95, 10], [10, 190], ["x", 1], [undefined, undefined]]) assert.equal(toPoint(lat, lng), null);
+  assert.deepEqual(toPoint("11.01", "76.97"), { lat: 11.01, lng: 76.97 });
+});
+
+test("the grid finds exactly what a full search finds, near and far", () => {
+  const items = Array.from({ length: 400 }, (_, i) => ({ id: i, lat: 10.2 + ((i * 37) % 100) / 70, lng: 76.4 + ((i * 53) % 100) / 70 }));
+  const index = new PointIndex(items);
+  for (const km of [0.5, 5, 12, 40, 90]) for (const point of [items[3], { lat: 11.01, lng: 76.95 }]) {
+    const slow = items.filter((item) => distanceKm(point, item) <= km).map((item) => item.id).sort((a, b) => a - b);
+    assert.deepEqual(index.within(point, km).map(({ item }) => item.id).sort((a, b) => a - b), slow, `${km} km`);
+  }
+});
+
+test("a border given in pieces, in any order and direction, is joined; islands stay separate", () => {
+  const rings = joinRings([[[0, 0], [1, 0]], [[1, 1], [1, 0]], [[0, 0], [0, 1]], [[0, 1], [1, 1]], [[5, 5], [6, 5], [6, 6], [5, 5]], [[9, 9], [9, 8]]]);
+  assert.equal(rings.length, 2);
+  assert.equal(insideRings({ lat: 0.5, lng: 0.5 }, rings), true);
+  assert.equal(insideRings({ lat: 3, lng: 3 }, rings), false);
+  const noisy = Array.from({ length: 721 }, (_, i) => [Math.cos((i * Math.PI) / 360), Math.sin((i * Math.PI) / 360)]);
+  const simple = simplifyRing(noisy, 0.01);
+  assert.ok(simple.length < 60 && simple.length > 8);
+  assert.deepEqual(simple[0].map(String), simple.at(-1).map(String));
+});
+
+test("a technician's place comes from the map, and from what they typed only when there is no map point", () => {
+  assert.deepEqual(book.resolve({ point: { lat: 11.02, lng: 76.97 }, state: "Kerala", district: "Somewhere" }), { state: "Tamil Nadu", district: "Coimbatore", area: "Gandhipuram", placeRef: "11", source: "map" });
+  assert.deepEqual(book.resolve({ state: " tamil  NADU ", district: "COIMBATORE District", locality: "peelamedu" }), { state: "Tamil Nadu", district: "Coimbatore", area: "Peelamedu", placeRef: null, source: "typed" });
+  assert.deepEqual(book.resolve({}), { state: "Not set", district: "Not set", area: "Not set", placeRef: null, source: "none" });
+  // Just over the border the nearest name belongs to the other district, so it is not used.
+  assert.equal(book.nearest({ lat: 11.2, lng: 77.49 }), null);
+  assert.equal(book.place(99), null, "a place without its district is ignored");
+});
+
+test("the shop wins over where the phone was last seen", () => {
+  const row = { latitude: 11, longitude: 77, last_location_update: "2026-11-01" };
+  assert.deepEqual(baseOf(row, { latitude: "10.5", longitude: "76.5", source: "admin" }), { point: { lat: 10.5, lng: 76.5 }, source: "admin" });
+  assert.equal(baseOf(row).source, "last_seen");
+  assert.equal(baseOf({ ...row, last_location_update: null }).source, "signup");
+  assert.deepEqual(baseOf({}), { point: null, source: "none" });
+});
+
+test("what a technician can take is dispatch's own answer: service, vehicle and tow truck", () => {
+  const row = { id: "1", status: "approved", specialties: JSON.stringify(["towing", "flat-tire"]), vehicle_types: JSON.stringify({ car: true, bike: true }), service_area_range: 5, admin_hidden: 1, is_active: 0, current_job_id: "busy", fleet_vehicles: [{ vehicle_type: "flatbed", status: "available" }] };
+  const can = capabilitiesOf(row, ["towing", "flat-tire", "battery"]);
+  assert.ok(can.includes("towing|car|flatbed"));
+  assert.ok(!can.some((key) => key.includes("wheel-lift") || key.includes("heavy-duty")));
+  assert.ok(can.includes("flat-tire|bike"));
+  assert.ok(!can.some((key) => key.startsWith("battery") || key.endsWith("|commercial")));
+  assert.deepEqual(capabilitiesOf({ ...row, fleet_vehicles: [] }, ["towing"]), []);
+});
+
+test("free time is logged-in time minus jobs, hour by hour in India, judged from when they joined", () => {
+  const now = Date.parse("2026-11-29T18:30:00Z"); // midnight in India
+  const ist = (day, hour, minute = 0) => new Date(now - day * 24 * HOUR + hour * HOUR + minute * 60_000).toISOString();
+  const technicians = [{ id: "a", created_at: ist(200, 0) }, { id: "b", created_at: ist(2, 0) }, { id: "c", created_at: ist(9, 0) }];
+  const sessions = [
+    ...Array.from({ length: 28 }, (_, i) => ({ technician_id: "a", login_at: ist(i + 1, 10), logout_at: ist(i + 1, 12) })),
+    { technician_id: "a", login_at: ist(1, 10, 30), logout_at: ist(1, 11) }, // a second phone: the same hour is not counted twice
+    { technician_id: "b", login_at: ist(1, 10), logout_at: ist(1, 11) },
+  ];
+  const jobs = [{ technician_id: "a", accepted_time: ist(1, 10), completed_at: ist(1, 11) }, { technician_id: "a", accepted_time: ist(2, 3), completed_at: ist(2, 4) }];
+  const free = freeShares({ technicians, sessions, jobs, now });
+  assert.equal(free.a[11], 1);
+  assert.equal(free.a[10], Math.round((27 / 28) * 1000) / 1000);
+  assert.equal(free.a[3], 0, "a job while logged out does not make free time negative");
+  assert.equal(free.b[10], 0.5, "joined two days ago");
+  assert.deepEqual(free.c, Array(24).fill(0));
+});
+
+test("demand: the clock runs from dispatch to arrival, and a request is counted where it happened", async () => {
+  const now = Date.parse("2026-11-29T06:00:00Z"), at = (minutes) => new Date(now - 86_400_000 + minutes * 60_000);
+  const near = { location_lat: 11.019, location_lng: 76.973 };
+  const pool = quietPool((sql) => {
+    if (/FROM service_requests/.test(sql)) return [
+      { id: 1, service_type: "car-towing", vehicle_type: "car", technician_id: 7, created_at: at(0), ...near },
+      { id: 2, service_type: "battery", vehicle_type: "Bike", technician_id: null, created_at: at(0), dispatch_exhausted_at: at(9), ...near },
+      { id: 3, service_type: "battery", vehicle_type: "car", technician_id: 8, created_at: at(0), dispatch_exhausted_at: at(9), ...near },
+      { id: 4, service_type: "car-flat-tire", vehicle_type: "car", technician_id: 9, created_at: at(0), ...near },
+      { id: 5, service_type: "towing", vehicle_type: "car", created_at: at(0), location_lat: 20, location_lng: 80 },
+    ];
+    if (/FROM dispatch_offers/.test(sql)) return [{ service_request_id: 1, sent_at: at(2) }, { service_request_id: 4, sent_at: at(1) }];
+    if (/FROM request_timeline/.test(sql)) return [
+      { request_id: 1, event_type: "accepted", created_at: at(3) }, { request_id: 1, event_type: "set_off", created_at: at(6) }, { request_id: 1, event_type: "arrived", created_at: at(27) },
+      { request_id: 3, event_type: "arrived", created_at: at(9000) }, { request_id: 4, event_type: "accepted", created_at: at(3) },
+    ];
+    return [];
+  });
+  const demand = await loadDemand({ pool, book, now });
+  assert.equal(demand.total, 5);
+  assert.equal(demand.placed, 4);
+  assert.deepEqual(demand.byPlace["11"], [
+    { service: "towing", vehicle: "car", none: false, minutes: 25 },
+    { service: "battery", vehicle: "bike", none: true, minutes: null },
+    { service: "battery", vehicle: "car", none: false, minutes: null },
+    { service: "flat-tire", vehicle: "car", none: false, minutes: null },
+  ]);
+  assert.deepEqual(demand.ready, { minutes: 3, jobs: 2 }, "the middle of 4 min (set off) and 2 min (accepted)");
+});
+
+test("road times: one call for many places, kept, and asked again only when the shop moves", async () => {
+  assert.equal(tableUrl({}), "https://router.project-osrm.org/table/v1/driving");
+  assert.equal(tableUrl({ OSRM_URL: "http://osrm.local/route/v1/driving/" }), "http://osrm.local/table/v1/driving");
+  const saved = [];
+  const pool = quietPool((sql, params) => {
+    if (/^INSERT INTO coverage_travel/.test(sql)) { params[0].forEach((row) => saved.push({ technician_id: row[0], place_ref: row[1], origin_key: row[2], seconds: row[3], measured_at: row[5] })); return { affectedRows: params[0].length }; }
+    return saved;
+  });
+  const calls = [];
+  const http = { get: async (url) => { calls.push(url); const n = url.split(";").length; return { status: 200, data: { code: "Ok", durations: [Array.from({ length: n }, (_, i) => (i === n - 1 && n > 2 ? null : i * 60))], distances: [Array.from({ length: n }, () => 1000)] } }; } };
+  const refresher = createTravelRefresher({ http, env: {}, wait: async () => {}, warn: () => {} });
+  const technician = { id: "t", base: { lat: 11.02, lng: 76.97 }, radiusKm: 50 };
+  const first = await refresher.refresh(pool, { technicians: [technician, { id: "u", base: null, radiusKm: 50 }], book });
+  assert.equal(calls.length, 1);
+  assert.ok(first.pairs >= 1);
+  const again = await refresher.refresh(pool, { technicians: [{ ...technician, radiusKm: 2 }], book });
+  assert.equal(again.calls, 0);
+  const moved = { ...technician, base: { lat: 11.1, lng: 77 } };
+  assert.deepEqual((await loadTravel(pool, { technicians: [moved], book })).times, {}, "times from the old shop are not used");
+  await refresher.refresh(pool, { technicians: [moved], book });
+  assert.equal(calls.length, 2);
+  const travel = await loadTravel(pool, { technicians: [technician], book });
+  assert.equal(typeof travel.times.t["11"], "number");
+});
+
+test("road times: a server that keeps failing is left alone", async () => {
+  let calls = 0;
+  const refresher = createTravelRefresher({ http: { get: async () => { calls += 1; throw new Error("down"); } }, env: {}, wait: async () => {}, warn: () => {} });
+  const technicians = Array.from({ length: 9 }, (_, i) => ({ id: String(i), base: { lat: 11.02, lng: 76.97 }, radiusKm: 30 }));
+  const result = await refresher.refresh(quietPool(), { technicians, book });
+  assert.equal(calls, 3);
+  assert.equal(result.failed, 3);
+});
+
+test("live traffic: both times come from one call, and the key is never part of an error", async () => {
+  const seen = [];
+  const provider = createTomTomProvider({ apiKey: "secret-key", http: { get: async (url, options) => { seen.push({ url, options }); return { status: 200, data: { routes: [{ summary: { travelTimeInSeconds: 900, noTrafficTravelTimeInSeconds: 600 } }] } }; } } });
+  assert.deepEqual(await provider({ origin: { lat: 1, lng: 2 }, destination: { lat: 3, lng: 4 } }), { liveSeconds: 900, freeSeconds: 600 });
+  assert.match(seen[0].url, /calculateRoute\/1,2:3,4\/json$/);
+  assert.ok(!seen[0].url.includes("secret-key"));
+  assert.equal(seen[0].options.params.traffic, true);
+  const bad = createTomTomProvider({ apiKey: "secret-key", http: { get: async () => ({ status: 403, data: {} }) } });
+  await assert.rejects(bad({ origin: { lat: 1, lng: 2 }, destination: { lat: 3, lng: 4 } }), (error) => error.status === 403 && !String(error.message).includes("secret-key"));
+  assert.deepEqual(trafficProviders({}).map((item) => item.name), []);
+  assert.deepEqual(trafficProviders({ TOMTOM_API_KEY: "a", MAPPLS_REST_API_KEY: "b" }).map((item) => item.name), ["tomtom", "mappls"]);
+});
+
+test("live traffic: refused providers rest, the daily limit holds, and nothing is made up without one", async () => {
+  let clock = Date.parse("2026-11-29T12:00:00Z"), first = 0, second = 0;
+  const providers = [{ name: "a", route: async () => { first += 1; throw Object.assign(new Error("no"), { status: 429 }); } }, { name: "b", route: async () => { second += 1; return { liveSeconds: 900, freeSeconds: 600 }; } }];
+  const traffic = createTraffic({ providers, now: () => clock, env: { COVERAGE_TRAFFIC_DAILY_LIMIT: "4" }, route: async () => ({ durationMinutes: 12, provider: "osrm" }), warn: () => {} });
+  const to = (n) => ({ lat: 11 + n / 10, lng: 77 });
+  assert.deepEqual(await traffic.exactMinutes([{ lat: 10, lng: 77 }], to(1)), [{ minutes: 15, trafficAware: true, provider: "b" }]);
+  await traffic.exactMinutes([{ lat: 10, lng: 77 }], to(1));
+  assert.deepEqual([first, second], [1, 1], "the second look is cached, the refused provider rests");
+  await traffic.exactMinutes([{ lat: 10, lng: 77 }], to(2));
+  await traffic.exactMinutes([{ lat: 10, lng: 77 }], to(3));
+  const over = await traffic.exactMinutes([{ lat: 10, lng: 77 }], to(4));
+  assert.deepEqual(over, [{ minutes: 12, trafficAware: false, provider: "osrm" }], "over the limit: an honest answer without traffic");
+  clock += 24 * HOUR;
+  assert.equal((await traffic.exactMinutes([{ lat: 10, lng: 77 }], to(5)))[0].trafficAware, true, "a new day");
+  const none = createTraffic({ providers: [], now: () => clock, env: {} });
+  assert.equal(none.configured, false);
+  assert.equal(await none.sample(quietPool(), {}), 0);
+  const loaded = await none.load(quietPool(), book);
+  assert.deepEqual([loaded.configured, loaded.now, loaded.nowByPlace, loaded.measuredAt], [false, {}, {}, null]);
+});
+
+test("live traffic: now is the last hour, each hour of the day is its own history", async () => {
+  const now = Date.parse("2026-11-29T12:30:00Z");
+  const row = (minutesAgo, hour, live, place = 11) => ({ district_ref: 1, place_ref: place, ist_hour: hour, live_seconds: live, free_seconds: 600, provider: "tomtom", measured_at: new Date(now - minutesAgo * 60_000) });
+  const traffic = createTraffic({ providers: [], now: () => now, env: {} });
+  const loaded = await traffic.load(quietPool((sql) => (/FROM coverage_traffic/.test(sql) ? [row(10, 18, 900), row(20, 18, 1200, 12), row(24 * 60, 18, 600), row(8 * 60, 10, 660)] : [])), book);
+  assert.equal(loaded.now["1"], 1.75);
+  assert.equal(loaded.byHour["1"][18], 1.5);
+  assert.equal(loaded.byHour["1"][10], 1.1);
+  assert.equal(loaded.byHour["1"][3], null);
+  assert.equal(loaded.byHour["2"][18], null);
+  assert.deepEqual([loaded.nowByPlace["11"], loaded.nowByPlace["12"]], [1.5, 2]);
+  assert.equal(loaded.provider, "tomtom");
+});
+
+test("places are imported for the districts our own people are in, and a failed one is tried later", async () => {
+  let clock = Date.parse("2026-11-29T00:00:00Z"), broken = true;
+  const districts = [], places = [];
+  const pool = quietPool((sql, params) => {
+    if (/^INSERT INTO coverage_districts/.test(sql)) { districts.push({ osm_ref: params[0], name: params[1], state: params[2], status: "pending" }); return {}; }
+    if (/^INSERT INTO coverage_places/.test(sql)) { places.push(...params[0]); return {}; }
+    if (/SET attempted_at/.test(sql)) { districts.find((d) => d.osm_ref === params[1]).attempted_at = params[0]; return {}; }
+    if (/SET status = 'ready'/.test(sql)) { Object.assign(districts.find((d) => d.osm_ref === params[2]), { status: "ready", outline: params[0], imported_at: params[1] }); return {}; }
+    if (/SET status = IF/.test(sql)) { Object.assign(districts.find((d) => d.osm_ref === params[1]), { status: "failed", last_error: params[0] }); return {}; }
+    if (/FROM coverage_districts/.test(sql)) return districts.map((d) => ({ ...d }));
+    if (/FROM technicians WHERE/.test(sql)) return [{ latitude: 11.02, longitude: 76.97 }, { latitude: 11.03, longitude: 76.98 }, { latitude: 0, longitude: 0 }];
+    return [];
+  });
+  const queries = [];
+  const http = { post: async (url, body) => {
+    const query = new URLSearchParams(body).get("data");
+    queries.push(query);
+    if (/is_in/.test(query)) return { status: 200, data: { elements: [{ id: 96905, tags: { admin_level: "4", name: "தமிழ்நாடு", "name:en": "Tamil Nadu" } }, { id: 1, tags: { admin_level: "5", name: "Coimbatore district" } }] } };
+    if (broken) return url.includes("second") ? { status: 200, data: { elements: [], remark: "runtime error: Query timed out" } } : { status: 504 };
+    if (/out geom/.test(query)) return { status: 200, data: { elements: [{ members: [{ type: "way", geometry: square(10.5, 76.5)[0].map(([lon, lat]) => ({ lat, lon })) }, { type: "node" }] }] } };
+    return { status: 200, data: { elements: [{ id: 11, lat: 11.018, lon: 76.972, tags: { place: "suburb", name: "காந்திபுரம்", "name:en": "Gandhipuram" } }, { id: 12, lat: 11.2, lon: 77.1, tags: { place: "town", name: "Annur" } }, { id: 13, lat: 11, lon: 77, tags: { place: "town" } }] } };
+  } };
+  const importer = createCoverageImporter({ getPool: async () => pool, http, now: () => clock, wait: async () => {}, warn: () => {}, env: {}, urls: ["https://first", "https://second"] });
+  const down = createCoverageImporter({ getPool: async () => pool, http: { post: async () => ({ status: 502 }) }, now: () => clock, wait: async () => {}, warn: () => {}, env: {}, urls: ["https://first"] });
+  assert.deepEqual(await down.sync(), { found: 0, imported: 0, failed: 1 }, "a lookup that got no answer counts as failed, so it is tried again soon");
+  assert.deepEqual(await importer.sync(), { found: 1, imported: 0, failed: 1 });
+  assert.deepEqual([districts[0].name, districts[0].state, districts[0].status], ["Coimbatore", "Tamil Nadu", "failed"]);
+  broken = false;
+  assert.deepEqual(await importer.sync(), { found: 0, imported: 0, failed: 0 }, "not again straight away");
+  clock += 31 * 60_000;
+  assert.deepEqual(await importer.sync(), { found: 0, imported: 1, failed: 0 });
+  assert.deepEqual(places.map((row) => row[2]), ["Gandhipuram", "Annur"]);
+  const before = queries.length;
+  clock += HOUR;
+  await importer.sync();
+  assert.equal(queries.length, before, "nothing is asked again once every point is inside a known district");
+});
+
+test("settings: an admin's numbers are kept, and nonsense is refused", async () => {
+  const saved = new Map();
+  const pool = quietPool((sql, params) => {
+    if (/^INSERT INTO coverage_settings/.test(sql)) { saved.set(params[0], params[1]); return {}; }
+    return [...saved].map(([setting_key, setting_value]) => ({ setting_key, setting_value }));
+  });
+  assert.equal((await getCoverageSettings(pool)).targetMinutes, 25);
+  assert.equal((await getCoverageSettings(pool)).readyMinutes, null);
+  const result = await saveCoverageSettings(pool, { targetMinutes: "30", enough: 3, readyMinutes: 4 }, "ops");
+  assert.deepEqual([result.targetMinutes, result.enough, result.readyMinutes], [30, 3, 4]);
+  assert.equal((await saveCoverageSettings(pool, { readyMinutes: null })).readyMinutes, null);
+  for (const bad of [{ targetMinutes: 0 }, { enough: null }, { goalPercent: 100 }, { enough: "" }, { enough: true }, { nothing: 1 }, { constructor: 1 }, { enough: 2, goalPercent: 10 }]) {
+    assert.ok((await saveCoverageSettings(pool, bad)).error, JSON.stringify(bad));
+  }
+  assert.equal((await getCoverageSettings(pool)).enough, 3, "a refused change saves nothing");
+});

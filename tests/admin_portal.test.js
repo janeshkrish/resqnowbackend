@@ -46,13 +46,14 @@ test("side bar counts come from live jobs, open alerts, applications, payout req
     [/FROM technicians/, [{ n: 4 }]],
     [/FROM withdrawal_requests/, [{ n: 3 }]],
     [/FROM admin_complaints/, [{ n: 5 }]],
+    [/FROM technician_prospects/, [{ n: 6 }]],
   ]);
-  assert.deepEqual(await getNavCounts({ pool }), { live: 8, alerts: 2, applications: 4, payouts: 3, complaints: 5 });
+  assert.deepEqual(await getNavCounts({ pool }), { live: 8, alerts: 2, applications: 4, payouts: 3, complaints: 5, prospects: 6 });
 });
 
 test("a table the database does not have yet counts as nothing, other errors still fail", async () => {
   const missing = fakePool([[/./, () => { throw new Error("Table 'resq.admin_complaints' doesn't exist"); }]]);
-  assert.deepEqual(await getNavCounts({ pool: missing }), { live: 0, alerts: 0, applications: 0, payouts: 0, complaints: 0 });
+  assert.deepEqual(await getNavCounts({ pool: missing }), { live: 0, alerts: 0, applications: 0, payouts: 0, complaints: 0, prospects: 0 });
   const broken = fakePool([[/./, () => { throw new Error("Unknown column 'x'"); }]]);
   await assert.rejects(() => getNavCounts({ pool: broken }), /Unknown column/);
 });
@@ -172,6 +173,7 @@ test("Technicians: right now, on-time, accepts, hours today, dues, hidden and wh
     [/FROM technician_login_sessions/, [{ technician_id: 1, login_at: today(10, 2), logout_at: null }]],
     [/FROM technician_dues/, [{ technician_id: 2, amount: 1240 }]],
     [/FROM job_monitoring_alerts/, [{ technician_id: 2, reason_code: "movement_stationary", reason_text: "Stationary" }]],
+    [/FROM technician_bases|FROM coverage_/, []],
     [/FROM account_notes/, []],
     [/FROM request_timeline/, [
       { request_id: 10, event_type: "accepted", metadata: JSON.stringify({ promisedAt: promised }) }, { request_id: 10, event_type: "arrived", created_at: today(9, 28) },
