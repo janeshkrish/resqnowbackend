@@ -227,12 +227,14 @@ function safeParse(value) {
 }
 
 
-export function resolveTechnicianSignupCredentials({ name, phone, email, password }) {
+export function resolveTechnicianSignupCredentials({ name, phone, email, password }, { passwordRequired = false } = {}) {
   const normalizedEmail = String(email || '').trim().toLowerCase();
   const rawPassword = typeof password === 'string' ? password : '';
   if (!String(name || '').trim()) return { error: 'Shop name is required.' };
   if (!/^\+?[\d\s()-]{10,20}$/.test(String(phone || '').trim())) return { error: 'A valid mobile number is required.' };
   if (normalizedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) return { error: 'Enter a valid email address.' };
+  // Technicians log in with their mobile number and this password.
+  if (passwordRequired && !rawPassword) return { error: 'Set a password. You need it to log in.' };
   if (normalizedEmail && !rawPassword) return { error: 'A password is required when you enter an email.' };
   if (rawPassword && rawPassword.length < 8) return { error: 'Password must be at least 8 characters.' };
   // The existing email column is UNIQUE NOT NULL. A reserved, undeliverable

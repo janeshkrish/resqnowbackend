@@ -11,7 +11,16 @@ import * as mail from "../services/mailer.js";
 import Razorpay from "razorpay";
 import crypto from "crypto";
 import { verifyTechnician, verifyAdmin, signTechnicianToken } from "../middleware/auth.js";
-import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
+import { loginThrottle } from "../services/loginThrottle.js";
+import {
+  PHONE_INVALID,
+  PHONE_TAKEN,
+  byLoginPreference,
+  findTechniciansByPhone,
+  isTechnicianPhoneTaken,
+  loginPhone,
+  technicianLoginAccount,
+} from "../services/technicianLoginPhone.js";
 import { canonicalUploadPath } from "../services/uploadLinks.js";
 import {
   canonicalizeServiceDomain,
@@ -1187,7 +1196,8 @@ router.post("/register", async (req, res) => {
   try {
     const { name, email, password, phone } = req.body;
 
-    const credentials = resolveTechnicianSignupCredentials({ name, phone, email, password });
+    // An admin may add a technician without a password and set it later; someone signing up may not.
+    const credentials = resolveTechnicianSignupCredentials({ name, phone, email, password }, { passwordRequired: true });
     if (credentials.error) return res.status(400).json({ error: credentials.error });
     if (!signupAgreementsAccepted(req.body)) {
       return res.status(400).json({ error: "Accept both agreements before submitting your application." });
@@ -1202,6 +1212,10 @@ router.post("/register", async (req, res) => {
     const [existing] = normalizedEmail ? await pool.query("SELECT id FROM technicians WHERE email = ?", [normalizedEmail]) : [[]];
     if (existing.length > 0) {
       return res.status(409).json({ error: "This email is already registered." });
+    }
+    // The primary number is the technician's log in, so it belongs to one account.
+    if (await isTechnicianPhoneTaken(pool, phone)) {
+      return res.status(409).json({ error: PHONE_TAKEN });
     }
 
     registrationConnection = await pool.getConnection();
@@ -1257,20 +1271,30 @@ router.post("/register", async (req, res) => {
   }
 });
 
-router.post("/login", loginThrottle({ scope: "technician", account: emailFromBody }), async (req, res) => {
+router.post("/login", loginThrottle({ scope: "technician", account: technicianLoginAccount }), async (req, res) => {
   try {
-    const { email, password } = req.body;
-    const normalizedEmail = (email || "").trim().toLowerCase();
-    if (!normalizedEmail || !password) {
-      return res.status(400).json({ error: "Email and password are required." });
+    const { phone, email, password } = req.body;
+    // Technicians log in with their primary mobile number. Apps installed before that still send an email.
+    const byPhone = Boolean(phone);
+    const normalizedPhone = loginPhone(phone);
+    const normalizedEmail = byPhone ? "" : (email || "").trim().toLowerCase();
+    if (!(normalizedPhone || normalizedEmail) || !password) {
+      return res.status(400).json({ error: "Mobile number and password are required." });
     }
-    const rows = await db.query("SELECT * FROM technicians WHERE email = ? LIMIT 1", [normalizedEmail]);
-    const row = rows[0];
-    // Same answer for an unknown email and a wrong password, so sign-in cannot be
-    // used to discover which emails belong to registered technicians.
-    const valid = row ? await bcrypt.compare(String(password), row.password_hash || "") : false;
-    if (!valid) {
-      return res.status(401).json({ error: "Incorrect email or password. Please try again." });
+    const candidates = byPhone
+      ? (await findTechniciansByPhone(await db.getPool(), normalizedPhone)).sort(byLoginPreference)
+      : await db.query("SELECT * FROM technicians WHERE email = ? LIMIT 1", [normalizedEmail]);
+    let row = null;
+    for (const candidate of candidates) {
+      if (await bcrypt.compare(String(password), candidate.password_hash || "")) {
+        row = candidate;
+        break;
+      }
+    }
+    // Same answer for an unknown number and a wrong password, so sign-in cannot be
+    // used to discover which numbers belong to registered technicians.
+    if (!row) {
+      return res.status(401).json({ error: `Incorrect ${byPhone ? "mobile number" : "email"} or password. Please try again.` });
     }
     const status = String(row.status || "").trim().toLowerCase() || "pending";
     const approvalFlagRaw = row.isApproved ?? row.is_approved;
@@ -1430,6 +1454,14 @@ router.patch("/me/profile", verifyTechnician, async (req, res) => {
     }
 
     const existingRow = existingRows[0];
+    // Changing the number changes what they log in with: it must be usable and theirs alone.
+    if (phone && String(phone).trim() !== String(existingRow.phone || "").trim()) {
+      const nextPhone = loginPhone(phone);
+      if (!nextPhone) return res.status(400).json({ code: "phone_invalid", error: PHONE_INVALID });
+      if (nextPhone !== loginPhone(existingRow.phone) && await isTechnicianPhoneTaken(pool, phone, req.technicianId)) {
+        return res.status(409).json({ code: "phone_taken", error: PHONE_TAKEN });
+      }
+    }
     const existingDocuments = sanitizeTechnicianDocuments(existingRow.documents);
     const incomingDocuments = parseObject(documents);
     const nextDocuments = { ...existingDocuments };
@@ -2666,6 +2698,9 @@ router.post("/create", verifyAdmin, async (req, res) => {
     if (existing.length > 0) {
       return res.status(409).json({ error: "This email is already registered." });
     }
+    if (await isTechnicianPhoneTaken(pool, phone)) {
+      return res.status(409).json({ error: PHONE_TAKEN });
+    }
 
     creationConnection = await pool.getConnection();
     await creationConnection.beginTransaction();
@@ -2713,7 +2748,7 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     if (!isRecordId(id)) return res.status(400).json({ error: "Invalid technician id." });
     const body = req.body || {};
     const pool = await db.getPool();
-    const [rows] = await pool.query("SELECT id, email, password_hash FROM technicians WHERE id = ? LIMIT 1", [id]);
+    const [rows] = await pool.query("SELECT id, email, phone, password_hash FROM technicians WHERE id = ? LIMIT 1", [id]);
     const current = rows?.[0];
     if (!current) return res.status(404).json({ error: "Technician not found." });
 
@@ -2725,6 +2760,9 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     if (email && email !== String(current.email || "").toLowerCase()) {
       const [taken] = await pool.query("SELECT id FROM technicians WHERE email = ? AND id <> ?", [email, id]);
       if (taken.length > 0) return res.status(409).json({ error: "This email is already registered." });
+    }
+    if (loginPhone(body.phone) !== loginPhone(current.phone) && await isTechnicianPhoneTaken(pool, body.phone, id)) {
+      return res.status(409).json({ error: PHONE_TAKEN });
     }
     const credentials = { storageEmail: email || current.email };
     const passwordHash = password ? await bcrypt.hash(password, 10) : null;

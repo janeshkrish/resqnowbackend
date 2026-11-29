@@ -9,6 +9,7 @@ import { addClient } from "../sse.js";
 import { signAdminToken, verifyAdmin } from "../middleware/auth.js";
 import { adminEmail as configuredAdminEmail, checkAdminLogin } from "../services/adminCredentials.js";
 import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
+import { PHONE_TAKEN, isTechnicianPhoneTaken, loginPhone } from "../services/technicianLoginPhone.js";
 import { getFrontendUrl } from "../config/network.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "../services/serviceNormalization.js";
 import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.js";
@@ -876,6 +877,10 @@ router.put("/update-technician/:id", async (req, res) => {
     const proprietorName = String(req.body?.proprietor_name ?? existing.proprietor_name ?? "").trim();
     const contactNumber = String(req.body?.contact ?? req.body?.phone ?? existing.phone ?? "").trim();
     const address = String(req.body?.address ?? existing.address ?? "").trim();
+    if (loginPhone(contactNumber) !== loginPhone(existing.phone) && await isTechnicianPhoneTaken(conn, contactNumber, technicianId)) {
+      await conn.rollback();
+      return res.status(409).json({ error: PHONE_TAKEN });
+    }
 
     const incomingServices = normalizeStringArray(req.body?.services ?? req.body?.specialties);
     const currentServices = normalizeStringArray(safeJsonParse(existing.specialties, []));
@@ -980,9 +985,12 @@ router.put("/technicians/:id", async (req, res) => {
     const pool = await db.getPool();
 
     // Check if technician exists
-    const [existing] = await pool.query("SELECT id FROM technicians WHERE id = ?", [id]);
+    const [existing] = await pool.query("SELECT id, phone FROM technicians WHERE id = ?", [id]);
     if (existing.length === 0) {
       return res.status(404).json({ error: "Technician not found." });
+    }
+    if (loginPhone(phone) !== loginPhone(existing[0].phone) && await isTechnicianPhoneTaken(pool, phone, id)) {
+      return res.status(409).json({ error: PHONE_TAKEN });
     }
 
     // Check unique email if changed
