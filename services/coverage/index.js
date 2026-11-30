@@ -111,7 +111,7 @@ export function createCoverage({
       };
     },
     /** Keeps places, roads and traffic current for as long as the server runs. */
-    start({ everyMs = 10 * 60_000, firstMs = 60_000 } = {}) {
+    start({ everyMs = 10 * 60_000, firstMs = 15_000 } = {}) {
       if (String(process.env.COVERAGE_JOBS_ENABLED ?? "true").trim().toLowerCase() === "false") return () => {};
       const first = setTimeout(() => void this.work(), firstMs);
       const timer = setInterval(() => void this.work(), everyMs);

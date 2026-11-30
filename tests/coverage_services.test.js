@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { PointIndex, distanceKm, insideRings, joinRings, simplifyRing, toPoint } from "../services/coverage/geo.js";
 import { baseOf, createPlaceBook } from "../services/coverage/places.js";
 import { createCoverageImporter } from "../services/coverage/importer.js";
+import { placesInTile, tilesFor } from "../services/coverage/tiles.js";
 import { capabilitiesOf, freeShares } from "../services/coverage/supply.js";
 import { loadDemand } from "../services/coverage/demand.js";
 import { createTomTomProvider, createTraffic, trafficProviders } from "../services/coverage/traffic.js";
@@ -207,6 +208,111 @@ test("live traffic: now is the last hour, each hour of the day is its own histor
   assert.equal(loaded.byHour["2"][18], null);
   assert.deepEqual([loaded.nowByPlace["11"], loaded.nowByPlace["12"]], [1.5, 2]);
   assert.equal(loaded.provider, "tomtom");
+});
+
+// A map tile, written the way the tile server writes one.
+const varint = (n) => { const out = []; let rest = n; while (rest > 127) { out.push((rest % 128) + 128); rest = Math.floor(rest / 128); } return Buffer.from([...out, rest]); };
+const bytes = (field, body) => { const data = Buffer.isBuffer(body) ? body : Buffer.from(body); return Buffer.concat([varint(field * 8 + 2), varint(data.length), data]); };
+const number = (field, value) => Buffer.concat([varint(field * 8), varint(value)]);
+const zigzag = (n) => (n < 0 ? -n * 2 - 1 : n * 2);
+const mapTile = (places, layer = "place") => {
+  const keys = ["class", "name", "name:en"], values = [];
+  const features = places.map(({ id, kind, name, en, x, y, type = 1 }) => {
+    const tags = [["class", kind], ["name", name], ["name:en", en]].filter(([, value]) => value).flatMap(([key, value]) => [keys.indexOf(key), values.push(value) - 1]);
+    return bytes(2, Buffer.concat([number(1, id), bytes(2, Buffer.concat(tags.map(varint))), number(3, type), bytes(4, Buffer.concat([varint(9), varint(zigzag(x)), varint(zigzag(y))]))]));
+  });
+  return bytes(3, Buffer.concat([bytes(1, layer), ...features, ...keys.map((key) => bytes(3, key)), ...values.map((value) => bytes(4, bytes(1, value))), number(5, 4096), number(15, 2)]));
+};
+
+test("a map tile gives the named points in it, with OpenStreetMap's own numbers", () => {
+  const tile = Buffer.concat([
+    mapTile([{ id: 99, kind: "road", name: "Not a place", x: 0, y: 0 }], "transportation"),
+    mapTile([
+      { id: 11946840001, kind: "city", name: "கோயம்புத்தூர்", en: "Coimbatore", x: 2048, y: 1024 },
+      { id: 121, kind: "village", name: "Annur", x: -5, y: 4096 },
+      { id: 133, kind: "town", name: "A whole area, not a point", x: 10, y: 10 },
+      { id: 141, kind: "town", name: "A line", x: 10, y: 10, type: 2 },
+    ]),
+  ]);
+  const [at] = tilesFor([[[76.97, 11.01], [76.97, 11.01]]], 12);
+  const found = placesInTile(tile, at);
+  assert.deepEqual(found.map(({ id, name, kind }) => [id, name, kind]), [[1194684000, "Coimbatore", "city"], [12, "Annur", "village"]], "numbers past 32 bits stay whole");
+  assert.ok(Math.abs(found[0].lat - 11.0) < 0.1 && Math.abs(found[0].lng - 76.97) < 0.1);
+  assert.deepEqual(placesInTile(Buffer.alloc(0), at), []);
+  assert.throws(() => placesInTile(Buffer.from([0x1a, 0xff]), at), /could not be read/, "a cut-off file is an error, not a short list");
+});
+
+test("every tile around a border is asked for", () => {
+  const tiles = tilesFor([[[76.6, 10.2], [77.3, 10.2], [77.3, 11.4], [76.6, 11.4], [76.6, 10.2]]], 12);
+  assert.equal(new Set(tiles.map(({ x, y }) => `${x}/${y}`)).size, tiles.length);
+  assert.ok(tiles.length > 80 && tiles.length < 160, String(tiles.length));
+});
+
+const idAt = (url) => { const [, x, y] = /(\d+)\/(\d+)\.pbf$/.exec(url); return (Number(x) * 10_000 + Number(y)) * 10 + 1; };
+const quickServers = ({ reverse, lookup, tiles, tile } = {}) => {
+  const asked = [];
+  return { asked, async get(url, options = {}) {
+    asked.push(`${url}${options.params ? `?${new URLSearchParams(options.params)}` : ""}`);
+    if (url.includes("/reverse")) return reverse ? reverse(options) : { status: 200, data: { osm_type: "relation", osm_id: 1, place_rank: 10, name: "Coimbatore District", address: { state: "Tamil Nadu" } } };
+    if (url.includes("/lookup")) return lookup ? lookup(options) : { status: 200, data: [{ geojson: { type: "MultiPolygon", coordinates: [square(10.9, 76.9, 0.2)] } }] };
+    if (url.endsWith(".pbf")) return tile ? tile(url) : { status: 200, data: mapTile([{ id: idAt(url), kind: "suburb", name: "காந்திபுரம்", en: "Gandhipuram", x: 2048, y: 2048 }, { id: 121, kind: "isolated_dwelling", name: "A hut", x: 2000, y: 2000 }]) };
+    return tiles ? tiles() : { status: 200, data: { tiles: ["https://tiles.test/{z}/{x}/{y}.pbf"] } };
+  }, post: async () => { throw new Error("The slow server was asked"); } };
+};
+const importWorld = () => {
+  const districts = [], places = [];
+  const pool = quietPool((sql, params) => {
+    if (/^INSERT INTO coverage_districts/.test(sql)) { districts.push({ osm_ref: params[0], name: params[1], state: params[2], status: "pending" }); return {}; }
+    if (/^INSERT INTO coverage_places/.test(sql)) { places.push(...params[0]); return {}; }
+    if (/SET attempted_at/.test(sql)) { districts.find((d) => d.osm_ref === params[1]).attempted_at = params[0]; return {}; }
+    if (/SET status = 'ready'/.test(sql)) { Object.assign(districts.find((d) => d.osm_ref === params[2]), { status: "ready", outline: params[0], imported_at: params[1] }); return {}; }
+    if (/SET status = IF/.test(sql)) { Object.assign(districts.find((d) => d.osm_ref === params[1]), { status: "failed", last_error: params[0] }); return {}; }
+    if (/FROM coverage_districts/.test(sql)) return districts.map((d) => ({ ...d }));
+    if (/FROM technicians WHERE/.test(sql)) return [{ latitude: 11.02, longitude: 76.97 }];
+    return [];
+  });
+  return { districts, places, make: (http, extra = {}) => createCoverageImporter({ getPool: async () => pool, http, wait: async () => {}, warn: () => {}, env: {}, urls: ["https://slow"], ...extra }) };
+};
+
+test("the quick servers alone are enough: the district, its border and its places, and the slow one is never asked", async () => {
+  const world = importWorld(), http = quickServers();
+  assert.deepEqual(await world.make(http).sync(), { found: 1, imported: 1, failed: 0 });
+  assert.deepEqual([world.districts[0].name, world.districts[0].state, world.districts[0].status], ["Coimbatore", "Tamil Nadu", "ready"]);
+  assert.ok(world.places.length >= 1);
+  assert.ok(world.places.every((row) => row[2] === "Gandhipuram" && row[3] === "suburb"), "a hut is not a place people know");
+  assert.equal(JSON.parse(world.districts[0].outline).length, 1);
+  assert.ok(http.asked.some((url) => /reverse.*zoom=6/.test(url)) && http.asked.some((url) => /lookup.*osm_ids=R1/.test(url)));
+});
+
+test("places outside the border are left out, even when they are on the same tile", async () => {
+  const world = importWorld();
+  const http = quickServers({ lookup: () => ({ status: 200, data: [{ geojson: { type: "Polygon", coordinates: square(10.9, 76.9, 0.02) } }] }), tile: () => ({ status: 200, data: mapTile([{ id: 211, kind: "town", name: "Over the border", x: 4095, y: 10 }]) }), tiles: () => ({ status: 200, data: { tiles: ["https://tiles.test/{z}/{x}/{y}.pbf"] } }) });
+  const result = await world.make(http).sync();
+  assert.deepEqual([result.imported, result.failed], [0, 1]);
+  assert.match(world.districts[0].last_error, /No places were found/);
+});
+
+test("a tile that will not come fails the district, so half a list is never shown as the whole; an empty tile is fine", async () => {
+  const broken = importWorld();
+  assert.equal((await broken.make(quickServers({ tile: () => ({ status: 503 }) })).sync()).failed, 1);
+  assert.match(broken.districts[0].last_error, /A map tile did not answer \(503\); .*OpenStreetMap did not answer/);
+  let first = true;
+  const once = importWorld();
+  const flaky = quickServers();
+  const get = flaky.get.bind(flaky);
+  flaky.get = async (url, options) => { if (url.endsWith(".pbf") && first) { first = false; return { status: 500 }; } return get(url, options); };
+  assert.equal((await once.make(flaky).sync()).imported, 1, "one bad answer is asked again");
+  const sea = importWorld();
+  let n = 0;
+  const withSea = quickServers({ tile: (url) => { n += 1; return n % 2 ? { status: 204, data: "" } : { status: 200, data: mapTile([{ id: idAt(url), kind: "town", name: "Port", x: 2048, y: 2048 }]) }; } });
+  assert.equal((await sea.make(withSea).sync()).imported, 1);
+});
+
+test("a point that is in no district is not filed under a state", async () => {
+  const world = importWorld();
+  const http = quickServers({ reverse: () => ({ status: 200, data: { osm_type: "relation", osm_id: 96905, place_rank: 8, name: "Tamil Nadu", address: { state: "Tamil Nadu" } } }) });
+  assert.deepEqual(await world.make(http).sync(), { found: 0, imported: 0, failed: 1 });
+  assert.equal(world.districts.length, 0);
 });
 
 test("places are imported for the districts our own people are in, and a failed one is tried later", async () => {
