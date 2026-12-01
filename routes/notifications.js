@@ -68,7 +68,8 @@ router.post("/unregister-token", authenticateAny, async (req, res) => {
       return res.status(400).json({ error: "FCM token is required." });
     }
 
-    await notificationService.removeToken(token);
+    // Same answer whether or not the token was this account's: nothing to learn by probing.
+    await notificationService.removeToken(token, req.deviceUser);
     return res.json({ success: true, message: "Token removed successfully." });
   } catch (error) {
     console.error("[Notifications] unregister-token failed:", error);

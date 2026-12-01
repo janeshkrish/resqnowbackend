@@ -221,10 +221,18 @@ class NotificationService {
     );
   }
 
-  async removeToken(token) {
-    if (!token) return;
+  /**
+   * Remove a device's push registration, only for the account it belongs to
+   * (launch checklist #15): logging out stops that account's notifications on the
+   * phone, and nobody can switch off someone else's.
+   */
+  async removeToken(token, { userId, userType } = {}) {
+    if (!token || !userId || !userType) return;
     const pool = await getPool();
-    await pool.query("DELETE FROM device_tokens WHERE token = ?", [token]);
+    await pool.query(
+      "DELETE FROM device_tokens WHERE token = ? AND user_id = ? AND user_type = ?",
+      [token, userId, userType]
+    );
   }
 
   async resolveDistanceText(userId, userType, data, pool) {
