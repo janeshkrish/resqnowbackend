@@ -15,7 +15,7 @@ import { coverage } from "./services/coverage/index.js";
 import { createAppAnalyticsRouter } from './routes/appAnalytics.js';
 import { createPublicPageVisitsRouter, createAdminPageVisitsRouter } from './routes/pageVisits.js';
 import { startPageVisitMaintenance } from './services/pageVisitService.js';
-import { startAppAnalyticsMaintenance } from './services/appAnalyticsService.js';
+import { appAnalyticsEnabled, appAnalyticsService, startAppAnalyticsMaintenance } from './services/appAnalyticsService.js';
 import usersRouter from "./routes/users.js";
 import authRouter from "./routes/auth.js";
 import serviceRequestsRouter from "./routes/service_requests.js";
@@ -459,6 +459,8 @@ async function startServer() {
       startTechnicianActivityMonitor();
       startFuelPriceSync();
       coverage.start();
+      // Not waited for: if it fails, only analytics is affected, and it tries again by itself.
+      if (appAnalyticsEnabled()) void appAnalyticsService.prepare();
       dbState.ready = true;
     } catch (error) {
       dbState.ready = false;

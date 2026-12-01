@@ -22,11 +22,20 @@ export function createAppAnalyticsRouter({store=appAnalyticsService,customerGuar
  router.use((e,_req,res,_next)=>failure(res,{status:e.status===413?413:400}));
  return router;
 }
-export function createAppAnalyticsAdminRouter({store=appAnalyticsService,guard=verifyAdmin,enabled=appAnalyticsEnabled,now=Date.now}={}){
+const websiteDownload=async()=>(await import('./public.js')).getAndroidDownloadState();
+export function createAppAnalyticsAdminRouter({store=appAnalyticsService,guard=verifyAdmin,enabled=appAnalyticsEnabled,download=websiteDownload,now=Date.now}={}){
  const router=Router();router.use(guard);
+ // Counts need four things in a row. The page is told about each, so "no numbers" always comes with the reason.
+ const setup=async()=>({collection:enabled(),storage:store.storage?.()??'ready',download:await Promise.resolve().then(download).catch(()=>({state:'unknown'}))});
+ const prepared=async()=>store.prepare?store.prepare():true;
  const read=method=>async(req,res)=>{
-  if(!enabled())return res.json({state:'disabled'});
-  try{const q=validateAnalyticsQuery(req.query);const result=await store[method]({...q,now:now()});res.json({...result,health:store.health?.()});}catch(e){failure(res,e);}
+  try{
+   const extra=async()=>method==='getInstallSummary'?{setup:await setup()}:{};
+   if(!enabled())return res.json({state:'disabled',...await extra()});
+   const q=validateAnalyticsQuery(req.query);
+   if(!await prepared())return res.json({state:'preparing',...await extra()});
+   const result=await store[method]({...q,now:now()});res.json({...result,health:store.health?.(),...await extra()});
+  }catch(e){failure(res,e);}
  };
  router.get('/summary',read('getInstallSummary'));router.get('/',read('listInstallations'));return router;
 }

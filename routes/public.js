@@ -534,6 +534,15 @@ router.get("/android-app/status", async (_req, res) => {
     }
 });
 
+/** Whether the website's Download button would give someone the app right now, for the admin's App installs page. */
+export async function getAndroidDownloadState({ env = process.env, releaseService = androidReleaseService, resolve = resolveAndroidApkPath } = {}) {
+    if (env.ANDROID_RELEASE_DOWNLOADS_ENABLED === 'true') {
+        const result = await releaseService.getRelease({ purpose: 'website' });
+        return result.state === 'ready' ? { state: 'ready', version: result.release.versionName ?? null } : { state: 'unavailable', reason: 'no_release' };
+    }
+    return resolve()?.apkPath ? { state: 'ready', version: null } : { state: 'unavailable', reason: 'no_file' };
+}
+
 export async function handleAndroidApkDownload(req, res, { headOnly = false, analytics = appAnalyticsService, releaseService = androidReleaseService, releaseFetch = globalThis.fetch } = {}) {
     try {
         if (process.env.ANDROID_RELEASE_DOWNLOADS_ENABLED === 'true') {
