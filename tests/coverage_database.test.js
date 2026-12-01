@@ -167,6 +167,19 @@ test("real DB: exact arrival times for one place, nearest technicians first", { 
     const { body } = await call("GET", `/arrivals?lat=11.018&lng=76.972&ids=${uuid(2)},${uuid(1)},${uuid(77)}`);
     assert.deepEqual(body.rows.map((row) => [row.technicianId, row.driveMinutes, row.trafficAware]), [[uuid(1), 10, true], [uuid(2), 10, true]]);
     assert.deepEqual(asked, [11.03, 11.2]);
+    const usage = async () => (await pool.query("SELECT rounds, opened FROM coverage_traffic_usage"))[0].map((row) => [Number(row.rounds), Number(row.opened)]);
+    assert.deepEqual(await usage(), [[0, 2]], "what was asked is counted");
+    // The day's count outlives the server, and a round of measuring adds to the same row.
+    let n = 0;
+    const later = createTraffic({ env: {}, providers: [{ name: "tomtom", route: async () => { n += 1; return { liveSeconds: 600, freeSeconds: 500 }; } }] });
+    const book = { districts: [{ ref: "1", status: "ready" }], places: [{ ref: "11", districtRef: "1", kind: "suburb", lat: 11.018, lng: 76.972 }, { ref: "12", districtRef: "1", kind: "town", lat: 11.233, lng: 77.106 }] };
+    const data = { technicians: [{ base: { lat: 11.1, lng: 77 } }], book, demand: { byPlace: {} } };
+    await pool.execute("UPDATE coverage_traffic_usage SET rounds = 449");
+    assert.equal(await later.sample(pool, data), 1, "one was left");
+    assert.deepEqual([n, await usage()], [1, [[450, 2]]]);
+    assert.equal(await createTraffic({ env: {}, providers: [{ name: "tomtom", route: async () => { n += 1; return { liveSeconds: 600, freeSeconds: 500 }; } }] }).sample(pool, data), 0);
+    assert.equal(n, 1);
+    assert.deepEqual(await usage(), [[450, 2]]);
     assert.equal((await call("GET", "/arrivals?lat=0&lng=0")).status, 400);
   } finally { server.close(); }
 }));

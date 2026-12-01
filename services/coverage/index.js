@@ -9,11 +9,10 @@ import { forgetOldProspects, markJoined } from "./prospects.js";
 import { getCoverageSettings } from "./settings.js";
 import { iso, rows } from "./store.js";
 import { loadSupply } from "./supply.js";
-import { createTraffic } from "./traffic.js";
+import { ROUND_MS, createTraffic } from "./traffic.js";
 import { createTravelRefresher, loadTravel } from "./travel.js";
 
 const SNAPSHOT_MS = 30_000;
-const TRAFFIC_MS = 30 * 60_000;
 const PLACES_MS = 6 * 3_600_000;
 const NEAR_LIMIT = 8;
 
@@ -69,7 +68,8 @@ export function createCoverage({
     }
     const data = await facts(pool);
     await travel.refresh(pool, data);
-    if (now() - trafficAt >= TRAFFIC_MS) {
+    // A minute early is on time: waiting for the next pass would make every round ten minutes late.
+    if (now() - trafficAt >= ROUND_MS - 60_000) {
       trafficAt = now();
       await traffic.sample(pool, data);
     }
@@ -106,7 +106,7 @@ export function createCoverage({
         .map((technician) => ({ technician, origin: from === "live" ? technician.live : technician.base }))
         .filter(({ origin }) => origin).map((item) => ({ ...item, km: distanceKm(item.origin, point) }))
         .sort((a, b) => a.km - b.km).slice(0, NEAR_LIMIT);
-      const minutes = await traffic.exactMinutes(near.map(({ origin }) => origin), point);
+      const minutes = await traffic.exactMinutes(near.map(({ origin }) => origin), point, pool);
       return {
         at: new Date(now()).toISOString(), readyMinutes: settings.readyMinutes,
         rows: near.map(({ technician, km }, i) => ({ technicianId: technician.id, km: Math.round(km * 10) / 10, driveMinutes: minutes[i] ? Math.round(minutes[i].minutes * 10) / 10 : null, trafficAware: Boolean(minutes[i]?.trafficAware), provider: minutes[i]?.provider ?? null })),

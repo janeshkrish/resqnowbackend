@@ -80,6 +80,15 @@ export const coverage_traffic = `CREATE TABLE IF NOT EXISTS coverage_traffic (
   INDEX idx_coverage_traffic_measured (measured_at)
 )`;
 
+// How many times a traffic service was asked today, so a restart does not start the day's allowance again.
+export const coverage_traffic_usage = `CREATE TABLE IF NOT EXISTS coverage_traffic_usage (
+  id ${uuid} NOT NULL PRIMARY KEY,
+  ist_day DATE NOT NULL,
+  rounds INT UNSIGNED NOT NULL DEFAULT 0,
+  opened INT UNSIGNED NOT NULL DEFAULT 0,
+  UNIQUE KEY uniq_coverage_traffic_usage_day (ist_day)
+)`;
+
 // People we are talking to. Everything here is what they told us; only Google's place ID is Google's.
 export const technician_prospects = `CREATE TABLE IF NOT EXISTS technician_prospects (
   id ${uuid} NOT NULL PRIMARY KEY,

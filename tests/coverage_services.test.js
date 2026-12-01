@@ -6,7 +6,7 @@ import { createCoverageImporter } from "../services/coverage/importer.js";
 import { placesInTile, tilesFor } from "../services/coverage/tiles.js";
 import { capabilitiesOf, freeShares, loadSupply } from "../services/coverage/supply.js";
 import { loadDemand } from "../services/coverage/demand.js";
-import { createTomTomProvider, createTraffic, trafficProviders } from "../services/coverage/traffic.js";
+import { createTomTomProvider, createTraffic, roundAllowance, trafficProviders } from "../services/coverage/traffic.js";
 import { createTravelRefresher, loadTravel, tableUrl } from "../services/coverage/travel.js";
 import { getCoverageSettings, saveCoverageSettings } from "../services/coverage/settings.js";
 
@@ -178,7 +178,7 @@ test("live traffic: both times come from one call, and the key is never part of 
 test("live traffic: refused providers rest, the daily limit holds, and nothing is made up without one", async () => {
   let clock = Date.parse("2026-11-29T12:00:00Z"), first = 0, second = 0;
   const providers = [{ name: "a", route: async () => { first += 1; throw Object.assign(new Error("no"), { status: 429 }); } }, { name: "b", route: async () => { second += 1; return { liveSeconds: 900, freeSeconds: 600 }; } }];
-  const traffic = createTraffic({ providers, now: () => clock, env: { COVERAGE_TRAFFIC_DAILY_LIMIT: "4" }, route: async () => ({ durationMinutes: 12, provider: "osrm" }), warn: () => {} });
+  const traffic = createTraffic({ providers, now: () => clock, env: { COVERAGE_TRAFFIC_DAILY_LIMIT: "16" }, route: async () => ({ durationMinutes: 12, provider: "osrm" }), warn: () => {} });
   const to = (n) => ({ lat: 11 + n / 10, lng: 77 });
   assert.deepEqual(await traffic.exactMinutes([{ lat: 10, lng: 77 }], to(1)), [{ minutes: 15, trafficAware: true, provider: "b" }]);
   await traffic.exactMinutes([{ lat: 10, lng: 77 }], to(1));
@@ -217,6 +217,93 @@ test("live traffic: one odd road does not end the round, and a service that neve
   assert.deepEqual(loaded.problems, [{ provider: "mappls", reason: "silent", at: "2026-11-29T12:00:00.000Z" }]);
   assert.equal(await dead.sample(pool, data), 0);
   assert.equal(n, 5, "left alone for a while");
+});
+
+// A day of the coverage job on a made-up map: seven districts, one of them too far from anyone.
+const DAY = 24 * HOUR;
+const trafficWorld = () => {
+  const districts = Array.from({ length: 7 }, (_, i) => ({ ref: String(i + 1), status: "ready" }));
+  const places = districts.flatMap(({ ref }, d) => Array.from({ length: 40 }, (_, i) => ({ ref: `${ref}${String(i).padStart(2, "0")}`, districtRef: ref, kind: i === 0 ? "city" : i < 6 ? "town" : "village", lat: 11 + d + (i % 8) / 100, lng: 77 + Math.floor(i / 8) / 100 })));
+  const technicians = districts.slice(0, 6).map((_, d) => ({ base: { lat: 11.1 + d, lng: 77.1 } }));
+  const kept = [], usage = new Map();
+  const pool = quietPool((sql, params) => {
+    if (/^INSERT INTO coverage_traffic \(/.test(sql)) kept.push({ district: params[0], place: params[1], day: params[2], hour: params[3], at: params[7].getTime() });
+    if (/^INSERT INTO coverage_traffic_usage/.test(sql)) { const old = usage.get(params[0]) || { rounds: 0, opened: 0 }; usage.set(params[0], { rounds: Math.max(old.rounds, params[1]), opened: Math.max(old.opened, params[2]) }); }
+    if (/FROM coverage_traffic_usage/.test(sql)) return usage.has(params[0]) ? [usage.get(params[0])] : [];
+    if (/COUNT\(\*\) AS n FROM coverage_traffic WHERE ist_day/.test(sql)) return [{ n: kept.filter((row) => row.day === params[0]).length }];
+    if (/MAX\(measured_at\)/.test(sql)) { const last = new Map(); for (const row of kept) if (row.at >= params[0].getTime()) last.set(row.place, Math.max(last.get(row.place) || 0, row.at)); return [...last].map(([place_ref, at]) => ({ place_ref, last_at: new Date(at) })); }
+    return [];
+  });
+  return { data: { technicians, book: { districts, places }, demand: { byPlace: {} } }, kept, usage, pool };
+};
+
+test("live traffic: the day's allowance lasts until midnight, more on busy roads, and every district and place has its turn", async () => {
+  const { data, kept, usage, pool } = trafficWorld();
+  let clock = Date.parse("2026-12-01T18:30:00Z"), calls = 0; // midnight in India
+  const start = clock, traffic = createTraffic({ providers: [{ name: "tomtom", route: async () => { calls += 1; return { liveSeconds: 900, freeSeconds: 600 }; } }], now: () => clock, env: {}, route: async () => ({ durationMinutes: 9, provider: "osrm" }), warn: () => {} });
+  for (; clock < start + DAY; clock += 30 * 60_000) await traffic.sample(pool, data);
+  assert.ok(calls <= 450 && calls >= 430, `${calls} of 450`);
+  const inHours = (from, to) => kept.filter((row) => row.hour >= from && row.hour < to).length / (to - from);
+  assert.ok(inHours(17, 21) > inHours(11, 17) && inHours(11, 17) > 2 * inHours(0, 6), JSON.stringify([inHours(17, 21), inHours(11, 17), inHours(0, 6)]));
+  for (let at = start + HOUR; at < start + DAY; at += HOUR) assert.ok(kept.some((row) => row.at <= at && row.at > at - 75 * 60_000), `traffic at ${new Date(at).toISOString()}`);
+  for (const ref of ["1", "2", "3", "4", "5", "6"]) {
+    for (let hour = 6; hour < 23; hour += 1) assert.ok(kept.some((row) => row.district === ref && row.hour === hour), `district ${ref} at ${hour}`);
+    const own = kept.filter((row) => row.district === ref), times = (place) => own.filter((row) => row.place === place).length;
+    assert.equal(new Set(own.map((row) => row.place)).size, 24, "every wanted place had a turn");
+    assert.ok(times(`${ref}00`) >= times(`${ref}20`), "the town people know at least as often as a village");
+  }
+  assert.ok(!kept.some((row) => row.district === "7"), "nothing is spent on a place nobody could reach");
+  clock = start + DAY - 60_000;
+  assert.deepEqual((await traffic.load(pool, { districts: [], places: [], place: () => null })).today, { limit: 450, asked: calls });
+  assert.equal((await traffic.exactMinutes([{ lat: 10, lng: 77 }], { lat: 11, lng: 77 }, pool))[0].trafficAware, true, "opening a place works at the end of the day");
+  assert.deepEqual(usage.get("2026-12-02"), { rounds: calls - 1, opened: 1 });
+});
+
+test("live traffic: a restart keeps today's count, does not measure twice, and opening places cannot use the rounds' share", async () => {
+  const { data, kept, usage, pool } = trafficWorld();
+  let clock = Date.parse("2026-12-02T03:30:00Z"), calls = 0;
+  const server = () => createTraffic({ providers: [{ name: "tomtom", route: async () => { calls += 1; return { liveSeconds: 900, freeSeconds: 600 }; } }], now: () => clock, env: {}, route: async () => ({ durationMinutes: 9, provider: "osrm" }), warn: () => {} });
+  const first = await server().sample(pool, data);
+  assert.ok(first > 5);
+  clock += 60_000;
+  assert.equal(await server().sample(pool, data), 0, "restarted a minute later");
+  // Restarting every half hour until midnight still keeps to the allowance.
+  for (clock += 29 * 60_000; clock < Date.parse("2026-12-02T18:30:00Z"); clock += 30 * 60_000) await server().sample(pool, data);
+  assert.ok(calls <= 450, String(calls));
+  assert.equal(usage.get("2026-12-02").rounds, calls);
+  // Deployed in the middle of a day that was counted the old way: the rows it wrote are counted.
+  const old = trafficWorld();
+  for (let i = 0; i < 449; i += 1) old.kept.push({ district: "1", place: "100", day: "2026-12-03", hour: 1, at: Date.parse("2026-12-02T20:00:00Z") });
+  clock = Date.parse("2026-12-03T06:00:00Z");
+  assert.equal(await server().sample(old.pool, old.data), 1);
+  // An admin opening place after place uses the share kept for that, and no more.
+  const busy = trafficWorld(), admin = server();
+  let aware = 0;
+  for (let i = 0; i < 200; i += 1) aware += (await admin.exactMinutes([{ lat: 10, lng: 77 }], { lat: 11 + i / 100, lng: 77 }, busy.pool))[0].trafficAware ? 1 : 0;
+  assert.equal(aware, 150);
+  assert.ok(await admin.sample(busy.pool, busy.data) > 5);
+  assert.equal(kept.length, calls - 1 - 150 - busy.kept.length);
+});
+
+test("live traffic: a late start does not pour the day into a few rounds, and a broken count never stops the pages", async () => {
+  const at = (text) => Date.parse(`2026-12-02T${text}:00Z`);
+  assert.equal(roundAllowance({ left: 0, limit: 450, now: at("06:00") }), 0);
+  assert.ok(roundAllowance({ left: 450, limit: 450, now: at("17:30") }) <= 21, "eleven at night, with everything left");
+  assert.equal(roundAllowance({ left: 1, limit: 450, now: at("20:00") }), 1);
+  assert.ok(roundAllowance({ left: 450, limit: 450, now: at("20:00") }) <= 3, "at night");
+  const said = [], { data } = trafficWorld();
+  const broken = { query: async () => { throw new Error("connection lost"); }, execute: async () => { throw new Error("connection lost"); } };
+  const traffic = createTraffic({ providers: [{ name: "tomtom", route: async () => ({ liveSeconds: 900, freeSeconds: 600 }) }], now: () => at("06:00"), env: {}, warn: (line) => said.push(line) });
+  assert.equal((await traffic.exactMinutes([{ lat: 10, lng: 77 }], { lat: 11, lng: 77 }, broken))[0].minutes, 15);
+  assert.equal(said.length, 2);
+  await assert.rejects(traffic.sample(broken, data), /connection lost/);
+  // The service that is down costs no more than it must, and the other one's answers still count.
+  const { data: own, pool, usage } = trafficWorld();
+  let dead = 0;
+  const two = createTraffic({ providers: [{ name: "tomtom", route: async () => { dead += 1; throw Object.assign(new Error("no"), { status: 403 }); } }, { name: "mappls", route: async () => ({ liveSeconds: 900, freeSeconds: 600 }) }], now: () => at("06:00"), env: {}, warn: () => {} });
+  const saved = await two.sample(pool, own);
+  assert.equal(dead, 1);
+  assert.equal(usage.get("2026-12-02").rounds, saved + 1);
 });
 
 test("live traffic: refused and out of quota are told apart, and an answer clears it", async () => {
