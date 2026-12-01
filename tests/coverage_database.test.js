@@ -141,7 +141,14 @@ test("real DB: the map answers from what is in the database, for admins only", {
     assert.deepEqual(body.travel.times, { [uuid(1)]: { 11: 120 } }, "times measured from another shop are left out");
     assert.equal(body.traffic.now["1"], 1.5);
     assert.equal(body.traffic.configured, false);
-    assert.deepEqual([body.settings.targetMinutes, body.settings.readyMinutes, body.settings.readySetByAdmin], [25, 3, false]);
+    assert.deepEqual([body.settings.targetMinutes, body.settings.readyMinutes, body.settings.readySetByAdmin, body.settings.usualRadiusKm], [25, null, false, 40]);
+    assert.deepEqual(body.settings.readyMeasured, { minutes: null, jobs: 1, needed: 10 }, "one job says nothing yet");
+    assert.deepEqual(one.blocked, []);
+    assert.equal(two.blocked.length > 0, two.can.length === 0, JSON.stringify([two.can, two.blocked]));
+    await call("PUT", "/settings", { readyMinJobs: 1 });
+    const known = (await call("GET", "/map")).body.settings;
+    assert.deepEqual([known.readyMinutes, known.readyMeasured], [3, { minutes: 3, jobs: 1, needed: 1 }]);
+    assert.equal((await call("PUT", "/settings", { usualRadiusKm: 60 })).body.usualRadiusKm, 60);
     assert.equal((await call("PUT", "/settings", { targetMinutes: 30, readyMinutes: 6 })).body.targetMinutes, 30);
     assert.equal((await call("PUT", "/settings", { targetMinutes: 999 })).status, 400);
     const again = (await call("GET", "/map")).body;

@@ -47,6 +47,6 @@ export async function loadDemand({ pool, book, now = Date.now() }) {
   return {
     days: DEMAND_DAYS, total: requests.length, placed,
     byPlace: Object.fromEntries(places),
-    ready: { minutes: middle == null ? null : Math.round(middle * 10) / 10, jobs: ready.length },
+    ready: { middle: middle == null ? null : Math.round(middle * 10) / 10, jobs: ready.length },
   };
 }

@@ -10,13 +10,44 @@ const clean = (value) => String(value ?? "").replace(/\s+/g, " ").trim().replace
 /** "COIMBATORE " and "coimbatore district" are one place in a list. */
 const title = (value) => clean(value).toLowerCase().replace(/(^|[\s(-])(\p{L})/gu, (_, gap, letter) => gap + letter.toUpperCase());
 
+// What people would use to say which one they mean, best first.
+const KNOWN = ["city", "town", "suburb", "quarter"];
+const ANCHOR_KM = 15;
+
+/**
+ * Two places in a district can have one name ("1st Block"). Each is told apart by the best-known place near it,
+ * so a filter never takes both. The same place always gets the same name: it depends on nothing but the list.
+ */
+export function tellApart(list) {
+  const key = (place, name = place.name) => `${place.districtRef}|${name.toLowerCase()}`;
+  const groups = new Map();
+  for (const place of list) { const id = key(place); if (!groups.has(id)) groups.set(id, []); groups.get(id).push(place); }
+  const shared = [...groups.values()].filter((group) => group.length > 1);
+  if (!shared.length) return list;
+  const anchors = new PointIndex(list.filter((place) => KNOWN.includes(place.kind) && groups.get(key(place)).length === 1));
+  const taken = new Set([...groups.keys()].filter((id) => groups.get(id).length === 1));
+  const renamed = new Map();
+  for (const group of shared) {
+    for (const place of [...group].sort((a, b) => Number(a.ref) - Number(b.ref))) {
+      const near = anchors.within(place, ANCHOR_KM).filter(({ item }) => item.districtRef === place.districtRef)
+        .map(({ item, distance }) => ({ item, score: distance + KNOWN.indexOf(item.kind) * 0.5 })).sort((a, b) => a.score - b.score)[0]?.item;
+      const base = near ? `${place.name} (near ${near.name})` : place.name;
+      let name = base;
+      for (let n = 2; taken.has(key(place, name)); n += 1) name = near ? `${place.name} ${n} (near ${near.name})` : `${place.name} ${n}`;
+      taken.add(key(place, name));
+      renamed.set(place.ref, name);
+    }
+  }
+  return list.map((place) => (renamed.has(place.ref) ? { ...place, name: renamed.get(place.ref) } : place));
+}
+
 export function createPlaceBook({ districts, places }) {
   const ready = districts.map((row) => ({ ref: String(row.osm_ref), name: row.name, state: row.state, status: row.status, outline: parseJson(row.outline, []) || [] }));
   const byRef = new Map(ready.map((district) => [district.ref, district]));
-  const list = places.filter((row) => byRef.has(String(row.district_ref))).map((row) => {
+  const list = tellApart(places.filter((row) => byRef.has(String(row.district_ref))).map((row) => {
     const district = byRef.get(String(row.district_ref));
     return { ref: String(row.osm_ref), name: row.name, kind: row.kind, lat: Number(row.latitude), lng: Number(row.longitude), district: district.name, state: district.state, districtRef: district.ref };
-  });
+  }));
   const index = new PointIndex(list);
   const byPlace = new Map(list.map((place) => [place.ref, place]));
   const byName = new Map(ready.map((district) => [title(district.name), district]));

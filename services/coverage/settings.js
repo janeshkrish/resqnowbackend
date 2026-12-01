@@ -7,6 +7,8 @@ const RULES = {
   goalPercent: { value: 90, min: 50, max: 99 },
   enough: { value: 2, min: 1, max: 20 },
   defaultRadiusKm: { value: 10, min: 1, max: 200 }, // when a technician has not set one
+  usualRadiusKm: { value: 40, min: 5, max: 500 }, // further than this is pointed out: it makes everywhere look served
+  readyMinJobs: { value: 10, min: 1, max: 200 }, // fewer jobs than this say nothing about how long setting off takes
   placeReachKm: { value: 4, min: 1, max: 20 }, // how far around a place counts as somewhere people need help
   prospectKeepDays: { value: 180, min: 30, max: 1095 },
 };

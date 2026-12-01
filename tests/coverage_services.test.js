@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PointIndex, distanceKm, insideRings, joinRings, simplifyRing, toPoint } from "../services/coverage/geo.js";
-import { baseOf, createPlaceBook } from "../services/coverage/places.js";
+import { baseOf, createPlaceBook, tellApart } from "../services/coverage/places.js";
 import { createCoverageImporter } from "../services/coverage/importer.js";
 import { placesInTile, tilesFor } from "../services/coverage/tiles.js";
-import { capabilitiesOf, freeShares } from "../services/coverage/supply.js";
+import { capabilitiesOf, freeShares, loadSupply } from "../services/coverage/supply.js";
 import { loadDemand } from "../services/coverage/demand.js";
 import { createTomTomProvider, createTraffic, trafficProviders } from "../services/coverage/traffic.js";
 import { createTravelRefresher, loadTravel, tableUrl } from "../services/coverage/travel.js";
@@ -125,7 +125,7 @@ test("demand: the clock runs from dispatch to arrival, and a request is counted 
     { service: "battery", vehicle: "car", none: false, minutes: null },
     { service: "flat-tire", vehicle: "car", none: false, minutes: null },
   ]);
-  assert.deepEqual(demand.ready, { minutes: 3, jobs: 2 }, "the middle of 4 min (set off) and 2 min (accepted)");
+  assert.deepEqual(demand.ready, { middle: 3, jobs: 2 }, "the middle of 4 min (set off) and 2 min (accepted)");
 });
 
 test("road times: one call for many places, kept, and asked again only when the shop moves", async () => {
@@ -194,6 +194,83 @@ test("live traffic: refused providers rest, the daily limit holds, and nothing i
   assert.equal(await none.sample(quietPool(), {}), 0);
   const loaded = await none.load(quietPool(), book);
   assert.deepEqual([loaded.configured, loaded.now, loaded.nowByPlace, loaded.measuredAt], [false, {}, {}, null]);
+});
+
+test("live traffic: one odd road does not end the round, and a service that never answers is said to be silent", async () => {
+  let clock = Date.parse("2026-11-29T12:00:00Z"), n = 0;
+  const said = [];
+  const people = [{ base: { lat: 11.1, lng: 77.0 } }];
+  const places = Array.from({ length: 24 }, (_, i) => ({ ref: String(100 + i), districtRef: "1", kind: "town", lat: 11.15 + i / 1000, lng: 77.05 }));
+  const data = { technicians: people, book: { districts: [{ ref: "1", status: "ready" }], places }, demand: { byPlace: {} } };
+  const saved = [];
+  const pool = quietPool((sql, params) => { if (/^INSERT INTO coverage_traffic/.test(sql)) saved.push(params); return []; });
+  const odd = createTraffic({ providers: [{ name: "a", route: async () => { n += 1; if (n === 1) throw new Error("no route"); return { liveSeconds: 900, freeSeconds: 600 }; } }], now: () => clock, env: {}, warn: (line) => said.push(line) });
+  assert.equal(await odd.sample(pool, data), 7, "eight journeys, one without a road");
+  assert.equal(said.length, 0);
+  const dead = createTraffic({ providers: [{ name: "mappls", route: async () => { n += 1; throw new Error("secret-free"); } }], now: () => clock, env: {}, warn: (line) => said.push(line) });
+  n = 0;
+  assert.equal(await dead.sample(pool, data), 0);
+  assert.equal(n, 5, "it stops after five, not after every place on the map");
+  assert.equal(said.length, 1);
+  const loaded = await dead.load(quietPool(), book);
+  assert.deepEqual([loaded.configured, loaded.providers], [true, ["mappls"]]);
+  assert.deepEqual(loaded.problems, [{ provider: "mappls", reason: "silent", at: "2026-11-29T12:00:00.000Z" }]);
+  assert.equal(await dead.sample(pool, data), 0);
+  assert.equal(n, 5, "left alone for a while");
+});
+
+test("live traffic: refused and out of quota are told apart, and an answer clears it", async () => {
+  let clock = Date.parse("2026-11-29T12:00:00Z"), status = 403;
+  const traffic = createTraffic({ providers: [{ name: "tomtom", route: async () => { if (status) throw Object.assign(new Error("no"), { status }); return { liveSeconds: 900, freeSeconds: 600 }; } }], now: () => clock, env: {}, route: async () => { throw new Error("none"); }, warn: () => {} });
+  const ask = (i) => traffic.exactMinutes([{ lat: 10, lng: 77 }], { lat: 11 + i / 10, lng: 77 });
+  const reason = async () => (await traffic.load(quietPool(), book)).problems.map((item) => item.reason);
+  assert.deepEqual(await reason(), [], "not asked yet is not a problem");
+  await ask(1);
+  assert.deepEqual(await reason(), ["refused"]);
+  clock += 16 * 60_000; status = 429;
+  await ask(2);
+  assert.deepEqual(await reason(), ["quota"]);
+  clock += 16 * 60_000; status = 0;
+  await ask(3);
+  assert.deepEqual(await reason(), []);
+});
+
+test("two places with one name are told apart by a better-known place near each, the same way every time", () => {
+  const place = (ref, name, kind, lat, lng, districtRef = "1") => ({ ref, name, kind, lat, lng, districtRef });
+  const list = [place("1", "Koramangala", "suburb", 12.93, 77.62), place("2", "Jayanagar", "suburb", 12.925, 77.58), place("3", "1st Block", "suburb", 12.931, 77.621), place("4", "1st Block", "suburb", 12.926, 77.581),
+    place("5", "1st block", "neighbourhood", 12.9262, 77.5812), place("6", "Alone", "village", 12.99, 77.7), place("7", "1st Block", "suburb", 11, 77, "2"), place("8", "Far", "village", 20, 70), place("9", "Far", "village", 21, 71)];
+  const names = (items) => Object.fromEntries(items.map((item) => [item.ref, item.name]));
+  const told = names(tellApart(list));
+  assert.deepEqual(told, { 1: "Koramangala", 2: "Jayanagar", 3: "1st Block (near Koramangala)", 4: "1st Block (near Jayanagar)", 5: "1st block 2 (near Jayanagar)", 6: "Alone", 7: "1st Block", 8: "Far", 9: "Far 2" });
+  assert.deepEqual(names(tellApart([...list].reverse())), told, "the order they were read in changes nothing");
+  const seen = new Set(tellApart(list).map((item) => `${item.districtRef}|${item.name.toLowerCase()}`));
+  assert.equal(seen.size, list.length);
+  assert.equal(list[2].name, "1st Block", "what was given is not changed");
+});
+
+test("a technician dispatch would offer nothing to is told why, in dispatch's own words", () => {
+  const row = { service_type: "towing", specialties: JSON.stringify(["towing"]), vehicle_types: JSON.stringify({ car: true }) };
+  const why = (extra) => { const refused = []; const can = capabilitiesOf({ ...row, ...extra }, ["towing", "flat-tire"], refused); return [can.length > 0, [...new Set(refused.flat())]]; };
+  const [none, missing] = why({ fleet_vehicles: [] });
+  assert.equal(none, false);
+  assert.ok(missing.includes("tow_truck_profile_missing"));
+  assert.ok(!missing.includes("service_mismatch"), "a service they never offered is not a reason");
+});
+
+test("the reason is the job they come closest to, not every vehicle and truck they do not have", async () => {
+  const base = { status: "approved", service_type: "towing", specialties: JSON.stringify(["towing"]), vehicle_types: JSON.stringify({ car: true }), created_at: new Date("2026-01-01") };
+  const people = [{ ...base, id: "a" }, { ...base, id: "b" }, { ...base, id: "c" }, { ...base, id: "d", service_type: null, specialties: null }, { ...base, id: "e", service_area_range: 300 }];
+  const fleet = [{ technician_id: "b", vehicle_type: "flatbed", status: "maintenance" }, { technician_id: "c", vehicle_type: "flatbed", status: "available" }];
+  const answer = (sql) => (/FROM technicians WHERE/.test(sql) ? people : /technician_fleet_vehicles/.test(sql) ? fleet : []);
+  const pool = { execute: async (sql) => [answer(sql)], query: async (sql) => [answer(sql)] };
+  const { technicians } = await loadSupply({ pool, book, settings: { defaultRadiusKm: 10 }, now: Date.parse("2026-12-01T00:00:00Z") });
+  const by = Object.fromEntries(technicians.map((item) => [item.id, item]));
+  assert.deepEqual(by.a.blocked, ["tow_truck_profile_missing"]);
+  assert.deepEqual(by.b.blocked.filter((code) => /vehicle_mismatch|profile_missing/.test(code)), [], "a truck that is off the road is not a missing one");
+  assert.ok(by.b.blocked.includes("tow_truck_unavailable"));
+  assert.ok(by.c.can.length > 0);
+  assert.deepEqual([by.c.blocked, by.d.blocked], [[], ["service_profile_missing"]]);
+  assert.equal(by.e.radiusKm, 300, "a radius is passed on as it is, never quietly cut down");
 });
 
 test("live traffic: now is the last hour, each hour of the day is its own history", async () => {

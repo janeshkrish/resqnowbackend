@@ -41,9 +41,11 @@ export function createCoverage({
       rows(pool, "SELECT osm_ref, name, state, status, last_error, imported_at FROM coverage_districts"),
       rows(pool, "SELECT place_ref, COUNT(*) AS n FROM technician_prospects WHERE stage NOT IN ('joined', 'no', 'dnc') AND place_ref IS NOT NULL GROUP BY place_ref"),
     ]);
+    // A few jobs, often our own trials, would say technicians set off in seconds: measured only once there are enough.
+    const measured = { minutes: demand.ready.jobs >= settings.readyMinJobs ? demand.ready.middle : null, jobs: demand.ready.jobs, needed: settings.readyMinJobs };
     return {
       generatedAt: new Date(now()).toISOString(),
-      settings: { ...settings, readyMinutes: settings.readyMinutes ?? demand.ready.minutes, readyMeasured: demand.ready, readySetByAdmin: settings.readyMinutes != null },
+      settings: { ...settings, readyMinutes: settings.readyMinutes ?? measured.minutes, readyMeasured: measured, readySetByAdmin: settings.readyMinutes != null },
       services, districts: book.districts, places: book.places.map(({ ref, name, kind, lat, lng, districtRef }) => ({ ref, name, kind, lat, lng, districtRef })),
       technicians, demand: { days: demand.days, total: demand.total, placed: demand.placed, byPlace: demand.byPlace },
       travel: roads, traffic: live,

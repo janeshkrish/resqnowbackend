@@ -12,6 +12,8 @@ const HISTORY_DAYS = 28;
 const BACKOFF_MS = 15 * 60_000;
 const NEAR_KM = 6;
 const EXACT_TTL_MS = 3 * 60_000;
+// So many journeys in a row without an answer is not one odd road: the service is down, or refusing us.
+const GIVE_UP_AFTER = 5;
 
 export class TrafficUnavailable extends Error {}
 
@@ -62,6 +64,8 @@ export function trafficProviders(env = process.env) {
 export function createTraffic({ env = process.env, providers = trafficProviders(env), now = () => Date.now(), route = getRoute, warn = console.warn } = {}) {
   const dailyLimit = Math.max(0, Number(env.COVERAGE_TRAFFIC_DAILY_LIMIT || 600) || 0);
   const rest = new Map();
+  const misses = new Map();
+  const problems = new Map();
   const exact = new Map();
   let spent = { day: 0, calls: 0 };
   let working = null;
@@ -83,18 +87,26 @@ export function createTraffic({ env = process.env, providers = trafficProviders(
       try {
         const result = await provider.route({ origin, destination });
         working = provider.name;
+        misses.delete(provider.name);
+        problems.delete(provider.name);
         return { ...result, provider: provider.name };
       } catch (error) {
-        // Refused or out of quota: leave it alone for a while. A single odd route is not held against it.
-        if ([401, 402, 403, 429].includes(error?.status)) {
-          rest.set(provider.name, now() + BACKOFF_MS);
-          if (working === provider.name) working = null;
-          warn(`[coverage] ${provider.name} traffic is unavailable (HTTP ${error.status}); trying again in ${BACKOFF_MS / 60_000} min.`);
-        }
+        // Refused or out of quota: leave it alone for a while. A single odd route is not held against it, several in a row are.
+        const refused = [401, 402, 403].includes(error?.status), quota = error?.status === 429, missed = (misses.get(provider.name) || 0) + 1;
+        misses.set(provider.name, missed);
+        if (!refused && !quota && missed < GIVE_UP_AFTER) continue;
+        misses.delete(provider.name);
+        rest.set(provider.name, now() + BACKOFF_MS);
+        problems.set(provider.name, { provider: provider.name, reason: refused ? "refused" : quota ? "quota" : "silent", at: now() });
+        if (working === provider.name) working = null;
+        warn(`[coverage] ${provider.name} traffic is unavailable (${error?.status ? `HTTP ${error.status}` : error?.message || "no answer"}); trying again in ${BACKOFF_MS / 60_000} min.`);
       }
     }
     return null;
   }
+
+  /** Nobody left to ask for now: today's calls are spent, or every service is being left alone. */
+  const closed = () => (spent.day === istDayStart(now()) && spent.calls >= dailyLimit) || providers.every((provider) => (rest.get(provider.name) || 0) > now());
 
   async function sampleRun(pool, { technicians, book, demand, perDistrict }) {
     const based = technicians.filter((technician) => technician.base);
@@ -111,7 +123,7 @@ export function createTraffic({ env = process.env, providers = trafficProviders(
         const near = based.map((technician) => ({ technician, km: distanceKm(technician.base, place) })).filter(({ km }) => km > 1).sort((a, b) => a.km - b.km)[0];
         if (!near || near.km > 40) continue;
         const result = await live(near.technician.base, place);
-        if (!result) return saved;
+        if (!result) { if (closed()) return saved; continue; }
         await pool.execute(
           "INSERT INTO coverage_traffic (district_ref, place_ref, ist_day, ist_hour, live_seconds, free_seconds, provider, measured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           [district.ref, place.ref, new Date(istDayStart(now()) + 330 * 60_000).toISOString().slice(0, 10), istHour(now()), result.liveSeconds, result.freeSeconds, result.provider, at]
@@ -151,7 +163,8 @@ export function createTraffic({ env = process.env, providers = trafficProviders(
         if (measuredAt == null || at > measuredAt) { measuredAt = at; provider = row.provider; }
       }
       return {
-        configured: providers.length > 0, provider, measuredAt: measuredAt == null ? null : new Date(measuredAt).toISOString(),
+        configured: providers.length > 0, providers: providers.map(({ name }) => name), problems: [...problems.values()].map((item) => ({ ...item, at: new Date(item.at).toISOString() })),
+        provider, measuredAt: measuredAt == null ? null : new Date(measuredAt).toISOString(),
         now: Object.fromEntries(book.districts.map((district) => [district.ref, ratio(nowMap.get(district.ref))]).filter(([, value]) => value != null)),
         byHour: Object.fromEntries(book.districts.map((district) => [district.ref, Array.from({ length: 24 }, (_, hour) => ratio(hourMap.get(`${district.ref}|${hour}`)))])),
         nowByPlace: Object.fromEntries(book.places.map((place) => {

@@ -26,7 +26,7 @@ export async function loadServices(pool, technicians) {
  * What a technician would be offered, asked of dispatch itself so the map can never disagree with it:
  * the same checks, for someone on duty, free, and standing where the customer is.
  */
-export function capabilitiesOf(row, services) {
+export function capabilitiesOf(row, services, refused = null) {
   const here = { lat: 11, lng: 77 };
   const ready = { ...row, status: "approved", is_active: 1, is_available: 1, current_job_id: null, admin_hidden: 0, latitude: here.lat, longitude: here.lng };
   const can = [];
@@ -37,6 +37,7 @@ export function capabilitiesOf(row, services) {
       const { reasons } = jobDispatchService.evaluateTechnicianForRequest(ready, criteria);
       // Which plug a charging customer needs is only known when they ask, so it does not rule anyone out here.
       if (reasons.every((reason) => /^ev_(connector|brand)/.test(reason))) can.push([service, vehicle, truck].filter(Boolean).join("|"));
+      else if (refused && !reasons.includes("service_mismatch")) refused.push(reasons);
     }
   }
   return can;
@@ -117,12 +118,15 @@ export async function loadSupply({ pool, book, settings, now = Date.now() }) {
     const live = toPoint(row.current_lat ?? row.latitude, row.current_lng ?? row.longitude);
     const place = book.resolve({ point, state: row.state, district: row.district, locality: row.locality, region: row.region });
     const radius = Number(row.service_area_range);
-    const can = capabilitiesOf(row, services);
+    // Someone dispatch would offer nothing to: say why, in dispatch's own words, from the jobs they come closest to.
+    const refused = [], can = capabilitiesOf(row, services, refused);
+    const closest = refused.reduce((min, reasons) => Math.min(min, reasons.length), Infinity);
+    const blocked = can.length ? [] : own.length ? [...new Set(refused.filter((reasons) => reasons.length === closest).flat())] : ["service_profile_missing"];
     return {
       id: row.id, name: row.name, owner: row.proprietor_name || null, phoneMasked: maskPhone(row.phone),
       base: point, baseSource: source, live, liveAt: iso(row.last_location_update), ...place,
       radiusKm: radius > 0 ? radius : settings.defaultRadiusKm, radiusSet: radius > 0,
-      services: own, can, trucks: [...new Set(can.filter((key) => key.startsWith(`${TOWING}|`)).map((key) => key.split("|")[2]))],
+      services: own, can, blocked, trucks: [...new Set(can.filter((key) => key.startsWith(`${TOWING}|`)).map((key) => key.split("|")[2]))],
       now: row.current_job_id != null ? "job" : Number(row.is_active) && Number(row.is_available) ? "free" : Number(row.is_active) ? "duty" : "off",
       hidden: Boolean(Number(row.admin_hidden)), free: free[String(row.id)],
     };
