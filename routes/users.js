@@ -335,7 +335,7 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
     const normalizedEmail = (email || "").trim().toLowerCase();
     const clientIp = req.ip || req.connection.remoteAddress;
 
-    console.log(`[AUTH OTP-VERIFY] Attempt from ${clientIp} for ${normalizedEmail}`);
+    console.log(`[AUTH OTP-VERIFY] Attempt from ${clientIp} for ${maskEmail(normalizedEmail)}`);
 
     if (!normalizedEmail || !otp || !name || !password) {
       console.warn(`[AUTH OTP-VERIFY] Missing fields from ${clientIp}`);
@@ -351,20 +351,20 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
     );
 
     if (otps.length === 0) {
-      console.warn(`[AUTH OTP-VERIFY] Invalid or expired OTP from ${clientIp} for ${normalizedEmail}`);
+      console.warn(`[AUTH OTP-VERIFY] Invalid or expired OTP from ${clientIp} for ${maskEmail(normalizedEmail)}`);
       return res.status(400).json({ error: "Invalid or expired OTP." });
     }
 
     const validOtp = await bcrypt.compare(otp, otps[0].otp_hash);
     if (!validOtp) {
-      console.warn(`[AUTH OTP-VERIFY] Wrong OTP from ${clientIp} for ${normalizedEmail}`);
+      console.warn(`[AUTH OTP-VERIFY] Wrong OTP from ${clientIp} for ${maskEmail(normalizedEmail)}`);
       return res.status(400).json({ error: "Invalid OTP." });
     }
 
     // Double check user existence
     const [existing] = await pool.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
     if (existing.length > 0) {
-      console.warn(`[AUTH OTP-VERIFY] User already exists from ${clientIp} for ${normalizedEmail}`);
+      console.warn(`[AUTH OTP-VERIFY] User already exists from ${clientIp} for ${maskEmail(normalizedEmail)}`);
       return res.status(409).json({ error: "User already registered." });
     }
 
@@ -386,7 +386,7 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
       email: normalizedEmail,
     });
 
-    console.log(`[AUTH OTP-VERIFY] ✅ Success - User created for ${normalizedEmail} from ${clientIp}`);
+    console.log(`[AUTH OTP-VERIFY] ✅ Success - User created for ${maskEmail(normalizedEmail)} from ${clientIp}`);
 
     res.status(201).json({
       token,
@@ -415,7 +415,7 @@ router.post('/login', loginThrottle({ scope: "user", account: emailFromBody }), 
     const rawPassword = String(password || "");
     const clientIp = req.ip || req.connection.remoteAddress;
 
-    console.log(`[AUTH LOGIN] Attempt from ${clientIp} for ${normalizedEmail}`);
+    console.log(`[AUTH LOGIN] Attempt from ${clientIp} for ${maskEmail(normalizedEmail)}`);
 
     if (!normalizedEmail || !rawPassword) {
       console.warn(`[AUTH LOGIN] Missing credentials from ${clientIp}`);
@@ -450,29 +450,29 @@ router.post('/login', loginThrottle({ scope: "user", account: emailFromBody }), 
     const [user] = await db.query("SELECT * FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
 
     if (!user) {
-      console.warn(`[AUTH LOGIN] User not found: ${normalizedEmail} from ${clientIp}`);
+      console.warn(`[AUTH LOGIN] User not found: ${maskEmail(normalizedEmail)} from ${clientIp}`);
       return res.status(401).json({ error: "Invalid email or password." });
     }
 
     // Check Verify
     if (!user.is_verified) {
-      console.warn(`[AUTH LOGIN] User not verified: ${normalizedEmail} from ${clientIp}`);
+      console.warn(`[AUTH LOGIN] User not verified: ${maskEmail(normalizedEmail)} from ${clientIp}`);
       return res.status(403).json({ error: "Account not verified." });
     }
 
     if (!user.password_hash) {
-      console.warn(`[AUTH LOGIN] User has no password (Google auth only): ${normalizedEmail} from ${clientIp}`);
+      console.warn(`[AUTH LOGIN] User has no password (Google auth only): ${maskEmail(normalizedEmail)} from ${clientIp}`);
       return res.status(401).json({ error: "Please login with Google." });
     }
 
     const valid = await bcrypt.compare(rawPassword, user.password_hash);
     if (!valid) {
-      console.warn(`[AUTH LOGIN] Invalid password for ${normalizedEmail} from ${clientIp}`);
+      console.warn(`[AUTH LOGIN] Invalid password for ${maskEmail(normalizedEmail)} from ${clientIp}`);
       return res.status(401).json({ error: "Invalid email or password." });
     }
 
     const token = signUserToken(user.id, user.email, user.auth_version || 0);
-    console.log(`[AUTH LOGIN] ✅ Success for ${normalizedEmail} from ${clientIp}`);
+    console.log(`[AUTH LOGIN] ✅ Success for ${maskEmail(normalizedEmail)} from ${clientIp}`);
 
     res.json({
       token,

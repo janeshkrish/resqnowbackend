@@ -1388,7 +1388,8 @@ router.post('/confirm', verifyUser, async (req, res) => {
             .digest('hex');
 
         if (expected !== razorpay_signature) {
-            console.log('PAYMENT VERIFY FAILED: signature mismatch', { expected, supplied: razorpay_signature });
+            // Never log the signatures themselves (checklist #11).
+            console.log('PAYMENT VERIFY FAILED: signature mismatch', { razorpay_order_id, razorpay_payment_id });
             paymentDiag("confirm_signature_mismatch", { requestId, userId: req.user.userId, razorpay_order_id, razorpay_payment_id });
             return res.status(400).json({ error: 'Invalid signature' });
         }

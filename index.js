@@ -64,6 +64,7 @@ import { signUploadLinksInJson } from "./services/uploadLinks.js";
 import { mountCredentialSessions } from './middleware/credentialSessions.js';
 import { createPasswordRecoveryRouter } from './routes/passwordRecovery.js';
 import { ensurePasswordRecoverySchema } from './models/recoverySchema.js';
+import { ensureGoogleLoginSchema } from './services/googleLogin.js';
 import { reconcileTechnicianAvailability } from "./services/technicianStateService.js";
 import {
   startOperationsCommandCenterMonitor,
@@ -204,6 +205,7 @@ async function bootstrapDatabase() {
   }
 
   await ensurePasswordRecoverySchema(await getPool());
+  await ensureGoogleLoginSchema(await getPool());
   await seedInitialServiceConfig();
 
   const { backfillMarketplaceWalletCredits } = await import("./services/marketplaceWalletService.js");
@@ -277,7 +279,7 @@ function createApp() {
     res.on("finish", () => {
       const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
       console.log(
-        `[${new Date().toISOString()}] ${requestId} ${req.method} ${req.originalUrl} ` +
+        `[${new Date().toISOString()}] ${requestId} ${req.method} ${req.originalUrl.split("?")[0]} ` +
         `status=${res.statusCode} duration_ms=${durationMs.toFixed(1)} origin=${origin}`
       );
     });
@@ -293,7 +295,8 @@ function createApp() {
   });
 
   app.use("/api", (req, _res, next) => {
-    console.log("API HIT:", req.method, req.originalUrl);
+    // The path only: query strings can carry Google codes and other one-time secrets (checklist #11).
+    console.log("API HIT:", req.method, req.originalUrl.split("?")[0]);
     next();
   });
 
