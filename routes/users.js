@@ -11,6 +11,7 @@ import { adminEmail as configuredAdminEmail, checkAdminLogin } from "../services
 import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
 import { sendEventEmail } from "../utils/eventEmail.js";
 import { handlePhoneLogin } from "../services/phoneLogin.js";
+import { parseSettingsValue } from "../utils/notificationSettings.js";
 
 const router = Router();
 
@@ -32,7 +33,9 @@ const DEFAULT_USER_SETTINGS = Object.freeze({
   notifications: {
     service_updates_email: true,
     marketing_email: true,
-    push_alerts: false
+    // Kept only so older app versions still read a value; trip_alerts is the switch (#18).
+    push_alerts: false,
+    trip_alerts: true
   },
   navigation: {
     mobile_bottom_nav_enabled: true,
@@ -45,20 +48,9 @@ const DEFAULT_USER_SETTINGS = Object.freeze({
 
 const isPlainObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 
-const parseSettings = (value) => {
-  if (!value) return {};
-  if (typeof value === "string") {
-    try {
-      const parsed = JSON.parse(value);
-      return isPlainObject(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  return isPlainObject(value) ? value : {};
-};
+const parseSettings = parseSettingsValue;
 
-const normalizeUserSettings = (existingValue, patchValue = null) => {
+export const normalizeUserSettings = (existingValue, patchValue = null) => {
   const existing = parseSettings(existingValue);
   const patch = parseSettings(patchValue);
 
@@ -91,7 +83,13 @@ const normalizeUserSettings = (existingValue, patchValue = null) => {
   merged.appearance.force_dark_mode = !!merged.appearance.force_dark_mode;
   merged.notifications.service_updates_email = !!merged.notifications.service_updates_email;
   merged.notifications.marketing_email = !!merged.notifications.marketing_email;
-  merged.notifications.push_alerts = !!merged.notifications.push_alerts;
+  // An older app version flips push_alerts; treat that flip as the trip alerts switch.
+  const patchNotifications = isPlainObject(patch.notifications) ? patch.notifications : {};
+  if (typeof patchNotifications.push_alerts === "boolean" && !("trip_alerts" in patchNotifications)) {
+    merged.notifications.trip_alerts = patchNotifications.push_alerts;
+  }
+  merged.notifications.trip_alerts = merged.notifications.trip_alerts !== false;
+  merged.notifications.push_alerts = merged.notifications.trip_alerts;
   merged.navigation.mobile_bottom_nav_enabled = merged.navigation.mobile_bottom_nav_enabled !== false;
   merged.navigation.auto_hide_bottom_nav = merged.navigation.auto_hide_bottom_nav !== false;
 

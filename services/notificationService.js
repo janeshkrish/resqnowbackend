@@ -1,5 +1,6 @@
 import admin from "firebase-admin";
 import { getPool } from "../db.js";
+import { tripAlertsOn } from "../utils/notificationSettings.js";
 
 const JOB_ALERT_TITLE = "\uD83D\uDEA8 New Job Alert";
 
@@ -290,6 +291,18 @@ class NotificationService {
     }
   }
 
+  /** False only when the customer switched trip alerts off. A failed lookup still sends. */
+  async customerWantsTripAlerts(userId, pool) {
+    if (!pool || !userId) return true;
+    try {
+      const [rows] = await pool.query("SELECT settings FROM users WHERE id = ? LIMIT 1", [userId]);
+      return tripAlertsOn(rows?.[0]?.settings);
+    } catch (error) {
+      console.warn(`[NotificationService] Alert setting unavailable for user ${userId}:`, error?.message || error);
+      return true;
+    }
+  }
+
   async buildPayload(userId, userType, event, data = {}, pool) {
     const jobId = normalizeText(data?.jobId || data?.requestId || data?.id);
     const basePath = jobId ? `/job/${encodeURIComponent(jobId)}` : "/technician/dashboard";
@@ -541,6 +554,9 @@ class NotificationService {
         ? NO_TECHNICIAN_COPY
         : customerTripCopy(status, trip.technicianName, trip.serviceType);
       if (!copy) return null;
+      // The customer's "Alerts on this phone" switch (checklist #18). The app still shows
+      // every update while it is open; only the phone notification is skipped.
+      if (!(await this.customerWantsTripAlerts(userId, pool))) return null;
       const requestPath = requestId ? `/service-tracking/${encodeURIComponent(requestId)}` : "/";
       const requestLink = frontendBaseUrl ? `${frontendBaseUrl}${requestPath}` : undefined;
 

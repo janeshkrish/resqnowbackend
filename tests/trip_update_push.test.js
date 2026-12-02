@@ -58,7 +58,8 @@ test("details already in the event are used without a database lookup", async ()
   }, db);
   assert.equal(payload.data.title, "Work in progress");
   assert.equal(payload.data.body, "Meena is working on your vehicle.");
-  assert.equal(db.queries.length, 0);
+  // Only the alert switch is read; the trip details came with the event.
+  assert.deepEqual(db.queries.map((q) => q.sql), ["SELECT settings FROM users WHERE id = ? LIMIT 1"]);
 });
 
 test("a failed lookup never holds the push back", async () => {
