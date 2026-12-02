@@ -18,6 +18,7 @@ import { requiredTowTruckType, evaluateTowTruckCapability, loadTechnicianFleetVe
 import { createPricedDispatchOffer, dispatchOfferPricingFields } from "./dispatchOfferService.js";
 import { buildDispatchPricingSnapshot, readDispatchPricingSnapshot, customerPricingView } from "./dispatchPricingService.js";
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport, loadChargingServiceProfiles } from "./vehicleServiceCompatibility.js";
+import { parseServicePoint } from "../utils/coordinates.js";
 
 
 /**
@@ -103,8 +104,10 @@ function getDistanceFromLatLonInKm(lat1, lon1, lat2, lon2) {
 
 export const jobDispatchService = {
     buildRequestCriteria(jobRequest, radiusKm = null) {
-        const userLat = Number(jobRequest.location_lat);
-        const userLng = Number(jobRequest.location_lng);
+        // Checklist #17: a missing or impossible job location is "invalid_job_location", never 0,0.
+        const jobPoint = parseServicePoint(jobRequest.location_lat, jobRequest.location_lng);
+        const userLat = jobPoint ? jobPoint.lat : NaN;
+        const userLng = jobPoint ? jobPoint.lng : NaN;
         const reqRawType = normalizeText((jobRequest.service_type || "").replace(/^(car|bike|ev|commercial)-/i, ""));
         const reqType = canonicalizeDomain(reqRawType);
         const vehiclePolicy = getVehicleServicePolicy(jobRequest);

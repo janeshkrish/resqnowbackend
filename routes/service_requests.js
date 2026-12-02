@@ -54,6 +54,7 @@ import {
 import { sendEventEmail } from "../utils/eventEmail.js";
 import { recordRequestEvent, recordStatusChange } from "../services/requestEvents.js";
 import { getVehicleServicePolicy, chargingCompatibility } from '../services/vehicleServiceCompatibility.js';
+import { DROP_LOCATION_ERROR, PICKUP_LOCATION_ERROR, parseServicePoint } from '../utils/coordinates.js';
 
 const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "");
 const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "");
@@ -324,6 +325,12 @@ router.post("/", verifyUser, async (req, res) => {
         if (!service_type || !address) {
             return res.status(400).json({ error: "Service type and address are required." });
         }
+        // Checklist #17: a booking needs a real pickup point inside the service area. A missing
+        // one used to become 0,0 and search for technicians in the ocean.
+        const pickupPoint = parseServicePoint(location_lat, location_lng);
+        if (!pickupPoint) {
+            return res.status(400).json({ code: "invalid_pickup_location", error: PICKUP_LOCATION_ERROR });
+        }
 
         const rawService = String(service_type || "").trim();
         const rawVehicle = String(vehicle_type || "").trim();
@@ -413,8 +420,8 @@ router.post("/", verifyUser, async (req, res) => {
             }
             const tLat = Number(tech.latitude);
             const tLng = Number(tech.longitude);
-            const uLat = Number(location_lat);
-            const uLng = Number(location_lng);
+            const uLat = pickupPoint.lat;
+            const uLng = pickupPoint.lng;
             if (Number.isFinite(tLat) && Number.isFinite(tLng) && Number.isFinite(uLat) && Number.isFinite(uLng)) {
                 const dist = getDistanceFromLatLonInKm(uLat, uLng, tLat, tLng);
                 directDistanceKm = dist;
@@ -430,6 +437,9 @@ router.post("/", verifyUser, async (req, res) => {
             const incomingDropAddress = dropAddress || dropLocation || drop_address;
             const incomingDropLat = dropLat ?? dropLatitude ?? drop_latitude;
             const incomingDropLng = dropLng ?? dropLongitude ?? drop_longitude;
+            if (!parseServicePoint(incomingDropLat, incomingDropLng)) {
+                return res.status(400).json({ code: "invalid_drop_location", error: DROP_LOCATION_ERROR });
+            }
             try {
                 towingQuote = await buildTowingQuote({
                     pool,
@@ -440,8 +450,8 @@ router.post("/", verifyUser, async (req, res) => {
                     vehicleSubtype,
                     towTruckType,
                     pickupAddress: address,
-                    pickupLat: location_lat,
-                    pickupLng: location_lng,
+                    pickupLat: pickupPoint.lat,
+                    pickupLng: pickupPoint.lng,
                     dropAddress: incomingDropAddress,
                     dropLat: incomingDropLat,
                     dropLng: incomingDropLng,
@@ -535,10 +545,10 @@ router.post("/", verifyUser, async (req, res) => {
                 req.body.contact_email || null,
                 contact_phone || null,
                 storedDescription,
-                location_lat || null,
-                location_lng || null,
-                location_lat || null,
-                location_lng || null,
+                pickupPoint.lat,
+                pickupPoint.lng,
+                pickupPoint.lat,
+                pickupPoint.lng,
                 towingQuote?.drop?.address || null,
                 towingQuote?.drop?.lat ?? null,
                 towingQuote?.drop?.lng ?? null,
@@ -639,8 +649,8 @@ router.post("/", verifyUser, async (req, res) => {
                 const { jobDispatchService } = await import("../services/jobDispatchService.js");
                 const fallbackJobRequest = {
                     id: newRequestId,
-                    location_lat,
-                    location_lng,
+                    location_lat: pickupPoint.lat,
+                    location_lng: pickupPoint.lng,
                     service_type: canonicalServiceType,
                     vehicle_type: inferredVehicle,
                     address: pickupAddressForDb,
@@ -694,8 +704,8 @@ router.post("/", verifyUser, async (req, res) => {
                         locationDistance: Number.isFinite(directDistanceKm) ? `${directDistanceKm.toFixed(1)} km` : "Nearby",
                         vehicleType: inferredVehicle,
                         location: {
-                            lat: location_lat,
-                            lng: location_lng,
+                            lat: pickupPoint.lat,
+                            lng: pickupPoint.lng,
                             address: pickupAddressForDb
                         },
                         address: pickupAddressForDb,

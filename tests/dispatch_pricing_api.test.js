@@ -196,7 +196,7 @@ test("concurrent posts and a lost response recover one booking and dispatch per 
   const previousRedisUrl = process.env.REDIS_URL;
   delete process.env.REDIS_URL;
   const matcher = mock.method(jobDispatchService, "findTopTechnicians", async () => []);
-  const body = { service_type: "car-battery", vehicle_type: "car", address: "Pickup", amount: 777, idempotencyKey: "retry-for-a-booking" };
+  const body = { service_type: "car-battery", vehicle_type: "car", address: "Pickup", location_lat: 13.0827, location_lng: 80.2707, amount: 777, idempotencyKey: "retry-for-a-booking" };
   const handler = serviceRoutes.default.stack.find(entry => entry.route?.path === '/' && entry.route.methods.post).route.stack.at(-1).handle;
   async function post(payload, userId = 3) {
     const res = response();
@@ -225,7 +225,7 @@ test("a retry repairs a booking committed before its dispatch handoff", async ()
   const previousRedisUrl = process.env.REDIS_URL;
   delete process.env.REDIS_URL;
   const matcher = mock.method(jobDispatchService, "findTopTechnicians", async () => []);
-  const body = { service_type: "car-battery", vehicle_type: "car", address: "Pickup", amount: 777, idempotencyKey: "postcommit" };
+  const body = { service_type: "car-battery", vehicle_type: "car", address: "Pickup", location_lat: 13.0827, location_lng: 80.2707, amount: 777, idempotencyKey: "postcommit" };
   const handler = serviceRoutes.default.stack.find(entry => entry.route?.path === '/' && entry.route.methods.post).route.stack.at(-1).handle;
   const post = async () => {
     const res = response();
@@ -253,7 +253,7 @@ for (const [service, vehicle, subtype, port, code] of [
     const handler = serviceRoutes.default.stack.find(entry => entry.route?.path === '/' && entry.route.methods.post).route.stack.at(-1).handle;
     const res = response();
     await handler({ user: { userId: 3 }, body: { service_type: service, vehicle_type: vehicle, vehicle_subtype: subtype,
-      address: 'Simulated pickup', details: { answers: port ? [{ id: 'port', question: 'Port', label: port, value: port }] : [] } } }, res);
+      address: 'Simulated pickup', location_lat: 13.0827, location_lng: 80.2707, details: { answers: port ? [{ id: 'port', question: 'Port', label: port, value: port }] : [] } } }, res);
     assert.equal(res.statusCode, 400);
     assert.equal(res.body.code, code);
     assert.equal(state.executions.length, 0);
@@ -336,3 +336,28 @@ for (const serviceType of ["car-battery", "car-towing"]) {
     assert.equal(state.request.status, "assigned");
   });
 }
+
+// Launch checklist #17: a booking needs a real pickup point inside the service area.
+for (const [label, lat, lng] of [["no location", undefined, undefined], ["an empty location", "", ""], ["0,0", 0, 0],
+  ["text", "abc", "def"], ["a point outside India", 40.7128, -74.006], ["an impossible point", 200, 80]]) {
+  test(`booking with ${label} as the pickup is refused before database writes`, async () => {
+    const handler = serviceRoutes.default.stack.find(entry => entry.route?.path === '/' && entry.route.methods.post).route.stack.at(-1).handle;
+    const res = response();
+    await handler({ user: { userId: 3 }, body: { service_type: "car-battery", vehicle_type: "car", address: "Pickup", location_lat: lat, location_lng: lng, amount: 777 } }, res);
+    assert.equal(res.statusCode, 400);
+    assert.equal(res.body.code, "invalid_pickup_location");
+    assert.equal(res.body.error, "Please pick your location on the map.");
+    assert.equal(state.executions.length, 0);
+  });
+}
+
+test("a towing booking with a drop point in the ocean is refused before database writes", async () => {
+  state.creating = true;
+  const handler = serviceRoutes.default.stack.find(entry => entry.route?.path === '/' && entry.route.methods.post).route.stack.at(-1).handle;
+  const res = response();
+  await handler({ user: { userId: 3 }, body: { service_type: "car-towing", vehicle_type: "car", address: "Pickup road, Chennai",
+    location_lat: 13.0827, location_lng: 80.2707, dropAddress: "Workshop road", dropLat: 0, dropLng: 0 } }, res);
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.code, "invalid_drop_location");
+  assert.equal(state.executions.length, 0);
+});

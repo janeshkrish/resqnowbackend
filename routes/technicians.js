@@ -66,6 +66,7 @@ import { ensureCoverageSchema } from "../models/coverageSchema.js";
 import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport } from '../services/vehicleServiceCompatibility.js';
+import { parseServicePoint } from "../utils/coordinates.js";
 
 
 const router = Router();
@@ -2454,11 +2455,13 @@ router.patch("/status", verifyTechnician, async (req, res) => {
 router.patch("/location", verifyTechnician, async (req, res) => {
   try {
     const { latitude, longitude } = req.body;
-    const parsedLat = Number(latitude);
-    const parsedLng = Number(longitude);
-    if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) {
-      return res.status(400).json({ error: "latitude and longitude must be valid numbers." });
+    // Checklist #17: empty values used to become 0,0 and put the technician in the ocean.
+    const point = parseServicePoint(latitude, longitude);
+    if (!point) {
+      return res.status(400).json({ error: "latitude and longitude must be a real location in the service area." });
     }
+    const parsedLat = point.lat;
+    const parsedLng = point.lng;
     const pool = await db.getPool();
     const conn = await pool.getConnection();
     try {
