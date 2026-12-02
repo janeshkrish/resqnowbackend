@@ -54,6 +54,9 @@
   "overrides": {
     "geoip-lite": {
       "ip-address": "^10.7.6"
+    },
+    "engine.io-client": {
+      "ws": "^8.23.1"
     }
   }
 }
