@@ -142,10 +142,18 @@ test("missing, made-up, altered or expired states are refused before Google is a
   assert.deepEqual(googleCalls, [], "Google was never asked for a refused sign-in");
 }));
 
-test("the website must send a challenge; a bad challenge is refused", () => withServer(async ({ startLogin }) => {
-  assert.equal((await startLogin()).res.status, 400);
-  assert.equal((await startLogin({ platform: "web" })).res.status, 400);
+test("a bad challenge is refused", () => withServer(async ({ startLogin }) => {
   assert.equal((await startLogin({ challenge: "short" })).res.status, 400);
+}));
+
+test("an out-of-date copy of the website is sent back to the login page to load the latest version", () => withServer(async ({ startLogin }) => {
+  for (const ask of [{}, { platform: "web" }]) {
+    const { res, data, state } = await startLogin(ask);
+    assert.equal(res.status, 200, "old pages follow data.url; an error would leave them stuck");
+    assert.equal(data.url, "https://www.resqnow.test/login?error=google_page_updated");
+    assert.equal(data.reloadRequired, true);
+    assert.equal(state, null, "no Google sign-in is started for it");
+  }
 }));
 
 test("the new app gets a one-time code in the resqnow:// address", () => withServer(async ({ startLogin, callback, exchange }) => {

@@ -137,9 +137,14 @@ export function createAuthRouter({
         if (challenge && !isChallenge(challenge)) {
             return res.status(400).json({ error: "Google sign-in could not start. Please try again." });
         }
-        // The website always uses the safe way; an old copy of the page must reload first.
+        // The website always uses the safe way. A copy of the page saved before that (a phone
+        // tab, the home-screen app) sends no challenge: instead of a Google link it gets our
+        // login page, so following the link loads the latest website, which then asks the
+        // person to tap Continue with Google again. No sign-in is started for it.
         if (!challenge && !isLegacyApp(platform, challenge)) {
-            return res.status(400).json({ error: "Please reload the page and try Google sign-in again." });
+            const target = new URL("/login", `${getFrontendUrl()}/`);
+            target.searchParams.set("error", "google_page_updated");
+            return res.json({ url: target.toString(), reloadRequired: true });
         }
         const state = createState({ platform, challenge, now: now() });
         res.json({ url: google.authUrl({ state }), redirectUri: getRedirectUri() });
