@@ -156,6 +156,83 @@ test("All requests: tab counts, arrival against the promise, work time, margin a
   assert.equal(high.total, 1);
 });
 
+test("Customers: the numbers at the top, each customer's area, the areas missing technicians and the requests nobody took", async () => {
+  const DAY = 86_400_000;
+  const square = JSON.stringify([[[76.5, 10.5], [77.5, 10.5], [77.5, 11.5], [76.5, 11.5], [76.5, 10.5]]]);
+  const near = (lat, lng) => ({ location_lat: lat + 0.001, location_lng: lng + 0.001 });
+  const SULUR = near(11.025, 77.125), ANNUR = near(11.233, 77.106), GANDHIPURAM = near(11.018, 76.972);
+  const pool = fakePool([
+    [/FROM users WHERE LOWER/, [
+      { id: 41, full_name: "Asha Raman", created_at: at(NOW - 100 * DAY) },
+      { id: 42, full_name: "Ramya S", phone: "+919700000231", created_at: today(9) },
+      { id: 43, full_name: "Murugan P", created_at: at(NOW - 3 * DAY) },
+      { id: 44, full_name: "Selvi R", created_at: at(NOW - 20 * DAY) },
+      { id: 45, full_name: "Gokul T", created_at: at(NOW - 45 * DAY) },
+      { id: 46, full_name: "Dinesh V", created_at: at(NOW - DAY - 3_600_000) },
+      { id: 47, full_name: "Kavya N", created_at: at(NOW - 10 * DAY) },
+    ]],
+    [/FROM service_requests sr LEFT JOIN technicians/, [
+      { id: 5502, user_id: 41, status: "on-the-way", technician_id: 8, created_at: at(NOW - 3_600_000), ...GANDHIPURAM },
+      { id: 5506, user_id: 42, status: "pending", created_at: today(10), dispatch_exhausted_at: today(10, 5), no_technician_at: today(10, 5), ...SULUR },
+      { id: 5491, user_id: 43, status: "cancelled", created_at: at(NOW - 2 * DAY), no_technician_at: at(NOW - 2 * DAY), ...SULUR },
+      { id: 5471, user_id: 44, status: "completed", technician_id: 9, technician_name: "Arun K", created_at: at(NOW - 5 * DAY), no_technician_at: at(NOW - 5 * DAY), ...ANNUR },
+      { id: 5470, user_id: 47, status: "accepted", technician_id: 9, technician_name: "Arun K", created_at: at(NOW - 6 * DAY), no_technician_at: at(NOW - 6 * DAY), ...ANNUR },
+      { id: 5300, user_id: 45, status: "cancelled", created_at: at(NOW - 100 * DAY), no_technician_at: at(NOW - 100 * DAY), ...SULUR },
+    ]],
+    [/FROM payments p JOIN service_requests/, []],
+    [/FROM user_vehicles/, []],
+    [/FROM technicians WHERE/, [
+      { id: 8, latitude: 11.0185, longitude: 76.9725 },
+      { id: 9, district: "Coimbatore", locality: "Annur" },
+    ]],
+    [/FROM technician_bases/, []],
+    [/FROM coverage_districts/, [{ osm_ref: 1, name: "Coimbatore", state: "Tamil Nadu", status: "ready", outline: square }]],
+    [/FROM coverage_places/, [
+      { osm_ref: 11, district_ref: 1, name: "Gandhipuram", kind: "suburb", latitude: 11.018, longitude: 76.972 },
+      { osm_ref: 12, district_ref: 1, name: "Annur", kind: "town", latitude: 11.233, longitude: 77.106 },
+      { osm_ref: 13, district_ref: 1, name: "Sulur", kind: "town", latitude: 11.025, longitude: 77.125 },
+    ]],
+    [/FROM request_timeline/, (params) => [{ request_id: 5471 }].filter((row) => params.includes(row.request_id))],
+  ]);
+  const list = await listCustomers({ pool, query: {}, now: NOW });
+  assert.deepEqual(list.numbers, { all: 7, today: 1, todayBefore: 1, week: 3, weekBefore: 1, month: 5, monthBefore: 1, asked: 6 });
+  assert.equal(list.counts.missed, 4);
+  assert.deepEqual(list.areas.map(({ name, customers, requests, missed, technicians, cover }) => [name, customers, requests, missed, technicians, cover]), [
+    ["Sulur", 3, 2, 2, 0, "none"],
+    ["Annur", 2, 2, 2, 1, "few"],
+    ["Gandhipuram", 1, 1, 0, 1, "ok"],
+  ]);
+  assert.equal(list.unknownArea, 1);
+  const by = (id) => list.rows.find((row) => row.id === id);
+  // Where they last asked for help, even when that was longer ago than 90 days.
+  assert.deepEqual(by(45).area, { ref: "13", name: "Sulur", district: "Coimbatore", state: "Tamil Nadu" });
+  assert.equal(by(46).area, null);
+  assert.equal(by(42).lastRequestMissed, true);
+  assert.equal(by(44).lastRequestMissed, false, "a technician took it in the end");
+
+  const sulur = await listCustomers({ pool, query: { area: "13" }, now: NOW });
+  assert.deepEqual(sulur.rows.map((row) => row.id).sort(), [42, 43, 45]);
+  assert.equal(sulur.counts.all, 3);
+  assert.equal(sulur.counts.missed, 2);
+  assert.equal(sulur.numbers.all, 7, "the numbers at the top do not follow the filters");
+  assert.deepEqual((await listCustomers({ pool, query: { area: "unknown" }, now: NOW })).rows.map((row) => row.id), [46]);
+
+  const missed = await listCustomers({ pool, query: { tab: "missed" }, now: NOW });
+  assert.equal(missed.tab, "missed");
+  assert.deepEqual(missed.rows, []);
+  assert.deepEqual(missed.missed.map((row) => [row.id, row.outcome, row.technician, row.area?.name]), [
+    [5506, "waiting", null, "Sulur"], [5491, "cancelled", null, "Sulur"], [5471, "given", "Arun K", "Annur"], [5470, "found", "Arun K", "Annur"],
+  ]);
+  assert.deepEqual(missed.missed[0].customer, { id: 42, name: "Ramya S", phoneMasked: by(42).phoneMasked });
+
+  const joinedToday = await listCustomers({ pool, query: { joined: "today" }, now: NOW });
+  assert.deepEqual(joinedToday.rows.map((row) => row.id), [42]);
+  assert.equal(joinedToday.counts.missed, 1);
+  assert.deepEqual((await listCustomers({ pool, query: { joined: "asked", tab: "all" }, now: NOW })).total, 6);
+  assert.equal((await listCustomers({ pool, query: { tab: "missed", search: "ramya" }, now: NOW })).total, 1);
+  assert.equal((await listCustomers({ pool, query: { tab: "missed", search: "5471" }, now: NOW })).missed[0].id, 5471);
+});
+
 test("Technicians: right now, on-time, accepts, hours today, dues, hidden and who needs a look", async () => {
   const promised = new Date(today(9, 30)).toISOString();
   const pool = fakePool([
@@ -207,18 +284,31 @@ test("Customers: plan, live request, spend and tabs; one customer's totals and h
       { id: 41, full_name: "Asha Raman", phone: "+919876543210", created_at: at(NOW - 100 * 86_400_000), subscription: "smart_care" },
       { id: 42, full_name: "Priya M", created_at: at(NOW - 3_600_000), subscription: "free" },
     ]],
-    [/GROUP BY sr.user_id/, [{ user_id: 41, requests: 3, spent: 1010, cancelled: 0, last_at: at(NOW - 3_600_000) }]],
-    [/SELECT user_id, id FROM service_requests/, [{ user_id: 41, id: 5502 }]],
+    [/FROM service_requests sr LEFT JOIN technicians/, [
+      { id: 5318, user_id: 41, status: "completed", created_at: at(NOW - 20 * 86_400_000), technician_id: 7 },
+      { id: 5400, user_id: 41, status: "cancelled", created_at: at(NOW - 5 * 86_400_000) },
+      { id: 5502, user_id: 41, status: "on-the-way", created_at: at(NOW - 3_600_000), technician_id: 7 },
+    ]],
+    [/FROM payments p JOIN service_requests/, [{ user_id: 41, spent: 1010 }]],
     [/FROM user_vehicles/, [{ user_id: 41, type: "truck" }, { user_id: 41, type: "car" }]],
+    [/FROM technicians WHERE/, []],
+    [/FROM technician_bases|FROM coverage_/, []],
   ]);
   const list = await listCustomers({ pool, query: {}, now: NOW });
-  assert.deepEqual(list.counts, { all: 2, active: 1, members: 1, live: 1 });
+  assert.deepEqual(list.counts, { all: 2, active: 1, members: 1, live: 1, missed: 0 });
   assert.equal(list.joinedThisMonth, 1);
   const asha = list.rows.find((row) => row.id === 41);
   assert.equal(asha.plan, "smart_care");
   assert.equal(asha.liveRequestId, 5502);
   assert.equal(asha.spent, 1010);
+  assert.equal(asha.requests, 3);
+  assert.equal(asha.cancelled, 1);
+  assert.equal(asha.lastRequestAt, at(NOW - 3_600_000).toISOString());
+  assert.equal(asha.area, null, "no places imported yet, so nobody has an area");
   assert.equal(list.rows.find((row) => row.id === 42).plan, null);
+  // A payment split in two used to count the request twice: spend is summed per payment, requests per request.
+  assert.match(pool.seen.find(({ sql }) => /FROM payments p/.test(sql)).sql, /JOIN service_requests sr ON sr.id = p.service_request_id/);
+  assert.ok(!pool.seen.some(({ sql }) => /LEFT JOIN payments/.test(sql)));
 
   const one = fakePool([
     [/FROM users WHERE id/, [{ id: 41, full_name: "Asha Raman", firebase_uid: "abc", created_at: at(NOW) }]],

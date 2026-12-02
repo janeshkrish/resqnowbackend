@@ -340,7 +340,8 @@ const WAITING_FOR_TECHNICIAN = "LOWER(COALESCE(status, '')) = 'pending' AND tech
  */
 export async function markDispatchExhausted(pool, requestId, { sockets = socketService } = {}) {
   const [result] = await pool.execute(
-    `UPDATE service_requests SET dispatch_exhausted_at = UTC_TIMESTAMP(3)
+    // no_technician_at is never cleared: the admin's record of where nobody came, after the customer tries again.
+    `UPDATE service_requests SET dispatch_exhausted_at = UTC_TIMESTAMP(3), no_technician_at = COALESCE(no_technician_at, UTC_TIMESTAMP(3))
       WHERE id = ? AND ${WAITING_FOR_TECHNICIAN} AND dispatch_exhausted_at IS NULL`,
     [requestId]
   );

@@ -855,6 +855,9 @@ export async function ensureBookingIdempotencySchema(pool) {
   await addIndexIfNotExists(pool, "service_requests", "idx_booking_dispatch_pending", "booking_dispatch_pending, id");
   // Set when dispatch ran out of technicians (checklist #10); NULL while searching.
   await addColumnIfNotExists(pool, "service_requests", "dispatch_exhausted_at DATETIME(3) NULL");
+  // When dispatch first found no technician. Never cleared, so admins can see where technicians are missing.
+  await addColumnIfNotExists(pool, "service_requests", "no_technician_at DATETIME(3) NULL");
+  await pool.query("UPDATE service_requests SET no_technician_at = dispatch_exhausted_at WHERE no_technician_at IS NULL AND dispatch_exhausted_at IS NOT NULL");
   const indexName = "uq_service_request_user_attempt";
   await addUniqueIndexIfNotExists(pool, "service_requests", indexName, "user_id, idempotency_key");
   const [index] = await pool.query(
@@ -864,7 +867,8 @@ export async function ensureBookingIdempotencySchema(pool) {
   if (index.map(entry => entry.column_name).join(",") !== "user_id,idempotency_key" ||
       index.some(entry => Number(entry.non_unique) !== 0) || !await columnExists(pool, "service_requests", "booking_payload_hash") ||
       !await columnExists(pool, "service_requests", "booking_dispatch_pending") ||
-      !await columnExists(pool, "service_requests", "dispatch_exhausted_at")) {
+      !await columnExists(pool, "service_requests", "dispatch_exhausted_at") ||
+      !await columnExists(pool, "service_requests", "no_technician_at")) {
     throw new Error("Missing booking idempotency schema on service_requests.");
   }
 }

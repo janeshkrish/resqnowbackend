@@ -5,6 +5,7 @@ import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceN
 import { istDayStart, istHour, istWeekday } from "./istTime.js";
 import { loadBases } from "./coverage/bases.js";
 import { NOT_SET, baseOf, loadPlaceBook } from "./coverage/places.js";
+import { toPoint } from "./coverage/geo.js";
 
 // What the redesigned admin portal reads: Today, search, the request / technician / customer lists,
 // reports and the smaller lookups. Every number comes from the database; nothing is invented.
@@ -448,57 +449,165 @@ export async function listTechnicians({ pool, query = {}, now = Date.now() }) {
   };
 }
 
-/** GET /customers — everyone, with their requests, spend, plan and anything live. */
+/** How far back "No technician found" and an area's requests look. */
+export const NO_TECHNICIAN_DAYS = 90;
+const JOINED = ["today", "week", "month", "asked"];
+
+/** What happened to a request after dispatch found nobody. */
+function afterNoTechnician(row, handed) {
+  if (row.technician_id != null) return handed ? "given" : "found";
+  if (CANCELLED.includes(lower(row.status))) return "cancelled";
+  if (lower(row.status) === "pending") return row.dispatch_exhausted_at != null ? "waiting" : "searching";
+  return "closed";
+}
+
+/**
+ * GET /customers — everyone, with their requests, spend, plan, anything live and the area they are in.
+ * A customer's area is where they last asked for help, on the coverage map's places; nobody else has one.
+ * The numbers at the top count everyone, whatever the filters. `joined` narrows to one of them, `area` to
+ * one place (a place ref, or "unknown"), and the "missed" tab lists requests that found no technician.
+ */
 export async function listCustomers({ pool, query = {}, now = Date.now() }) {
-  const [users, stats, live, vehicles] = await Promise.all([
+  const since = now - NO_TECHNICIAN_DAYS * DAY;
+  const [users, requests, spend, vehicles, techs, bases, book] = await Promise.all([
     rows(pool, "SELECT id, full_name, email, phone, created_at, subscription, status FROM users WHERE LOWER(COALESCE(role, 'user')) NOT IN ('admin')"),
-    rows(pool, `SELECT sr.user_id, COUNT(*) AS requests, MAX(sr.created_at) AS last_at,
-                       SUM(CASE WHEN LOWER(COALESCE(p.status, '')) IN (${placeholders(PAID_PAYMENT)}) THEN p.amount ELSE 0 END) AS spent,
-                       SUM(CASE WHEN LOWER(COALESCE(sr.status, '')) IN ('cancelled', 'rejected') THEN 1 ELSE 0 END) AS cancelled
-                FROM service_requests sr LEFT JOIN payments p ON p.service_request_id = sr.id
-                GROUP BY sr.user_id`, PAID_PAYMENT),
-    rows(pool, `SELECT user_id, id FROM service_requests WHERE LOWER(COALESCE(status, '')) IN (${placeholders(ACTIVE_STATUSES)})`, ACTIVE_STATUSES),
+    rows(pool, `SELECT sr.id, sr.user_id, sr.status, sr.service_type, sr.vehicle_type, sr.technician_id, sr.location_lat, sr.location_lng, sr.created_at,
+                       sr.dispatch_exhausted_at, sr.no_technician_at, t.name AS technician_name
+                FROM service_requests sr LEFT JOIN technicians t ON t.id = sr.technician_id`),
+    // One row per paid payment, so a request paid in two parts is one request and both amounts.
+    rows(pool, `SELECT sr.user_id, SUM(p.amount) AS spent FROM payments p JOIN service_requests sr ON sr.id = p.service_request_id
+                WHERE LOWER(COALESCE(p.status, '')) IN (${placeholders(PAID_PAYMENT)}) GROUP BY sr.user_id`, PAID_PAYMENT),
     rows(pool, "SELECT user_id, type FROM user_vehicles"),
+    rows(pool, "SELECT id, state, district, locality, region, latitude, longitude, last_location_update FROM technicians WHERE LOWER(COALESCE(status, '')) = 'approved'"),
+    loadBases(pool),
+    loadPlaceBook(pool, { now }),
   ]);
-  const statMap = new Map(stats.map((row) => [String(row.user_id), row]));
-  const liveMap = new Map(live.map((row) => [String(row.user_id), row.id]));
+  const missedIds = requests.filter((row) => row.no_technician_at != null && toMs(row.created_at) >= since && row.technician_id != null).map((row) => row.id);
+  const handed = new Set(missedIds.length
+    ? (await rows(pool, `SELECT DISTINCT request_id FROM request_timeline WHERE event_type = 'technician_assigned' AND request_id IN (${placeholders(missedIds)})`, missedIds)).map((row) => String(row.request_id))
+    : []);
+
+  // Places: each request where it was asked for, each technician where their shop is.
+  const placed = new Map();
+  const placeOf = (lat, lng) => {
+    const point = toPoint(lat, lng);
+    if (!point) return null;
+    const key = `${point.lat.toFixed(4)},${point.lng.toFixed(4)}`;
+    if (!placed.has(key)) placed.set(key, book.nearest(point));
+    return placed.get(key);
+  };
+  const areaOf = (place) => (place ? { ref: place.ref, name: place.name, district: place.district, state: place.state } : null);
+  const byName = new Map(book.places.map((place) => [`${lower(place.district)}|${lower(place.name)}`, place]));
+  const areas = new Map();
+  const tally = (place) => {
+    if (!areas.has(place.ref)) areas.set(place.ref, { ...areaOf(place), customers: 0, requests: 0, missed: 0, technicians: 0 });
+    return areas.get(place.ref);
+  };
+  for (const tech of techs) {
+    const where = book.resolve({ point: baseOf(tech, bases.get(String(tech.id))).point, state: tech.state, district: tech.district, locality: tech.locality, region: tech.region });
+    const place = where.placeRef ? book.place(where.placeRef) : byName.get(`${lower(where.district)}|${lower(where.area)}`);
+    if (place) tally(place).technicians += 1;
+  }
+
+  const mine = new Map();
+  const missed = [];
+  for (const row of requests) {
+    const key = String(row.user_id);
+    if (!mine.has(key)) mine.set(key, { requests: 0, cancelled: 0, last: null, lastAt: null, live: null, placed: null, placedAt: null });
+    const me = mine.get(key), at = toMs(row.created_at) ?? 0, place = placeOf(row.location_lat, row.location_lng);
+    me.requests += 1;
+    if (isCancelled(row.status)) me.cancelled += 1;
+    if (me.lastAt == null || at > me.lastAt) { me.lastAt = at; me.last = row; }
+    if (isLive(row.status) && (me.live == null || at > (toMs(me.live.created_at) ?? 0))) me.live = row;
+    if (place && (me.placedAt == null || at > me.placedAt)) { me.placedAt = at; me.placed = place; }
+    if (at < since) continue;
+    if (place) tally(place).requests += 1;
+    if (row.no_technician_at == null) continue;
+    if (place) tally(place).missed += 1;
+    missed.push({ row, place, at: toMs(row.no_technician_at) ?? at });
+  }
+  const spentMap = new Map(spend.map((row) => [String(row.user_id), num(row.spent)]));
   const vehicleMap = new Map();
   for (const row of vehicles) {
     const key = String(row.user_id);
     if (!vehicleMap.has(key)) vehicleMap.set(key, []);
     vehicleMap.get(key).push(canonicalizeVehicleFamily(row.type) || lower(row.type) || "car");
   }
-  const monthStart = now - 30 * DAY;
+  const phones = new Map(users.map((user) => [String(user.id), String(user.phone || "").replace(/\D/g, "")]));
   const list = users.map((user) => {
-    const stat = statMap.get(String(user.id));
+    const me = mine.get(String(user.id));
     const plan = user.subscription && lower(user.subscription) !== "free" ? user.subscription : null;
+    if (me?.placed) tally(me.placed).customers += 1;
     return {
       id: user.id, name: user.full_name || null, email: user.email || null, phoneMasked: maskPhone(user.phone), joinedAt: iso(user.created_at),
       plan, status: user.status || null, vehicles: vehicleMap.get(String(user.id)) || [],
-      requests: num(stat?.requests), cancelled: num(stat?.cancelled), spent: num(stat?.spent), lastRequestAt: iso(stat?.last_at),
-      liveRequestId: liveMap.get(String(user.id)) ?? null,
+      requests: me?.requests || 0, cancelled: me?.cancelled || 0, spent: spentMap.get(String(user.id)) || 0, lastRequestAt: me?.lastAt ? new Date(me.lastAt).toISOString() : null,
+      liveRequestId: me?.live?.id ?? null,
+      area: areaOf(me?.placed),
+      // Their last request found no technician, and nobody has taken it since.
+      lastRequestMissed: Boolean(me?.last?.no_technician_at != null && me.last.technician_id == null),
     };
   });
+
+  // The numbers at the top: everyone, and who joined against the same stretch just before.
+  const dayStart = istDayStart(now);
+  const joinedIn = (from, to) => list.filter((row) => { const ms = toMs(row.joinedAt); return ms != null && ms >= from && ms < to; }).length;
+  const numbers = {
+    all: list.length,
+    today: joinedIn(dayStart, now + 1), todayBefore: joinedIn(dayStart - DAY, now - DAY + 1),
+    week: joinedIn(now - 7 * DAY, now + 1), weekBefore: joinedIn(now - 14 * DAY, now - 7 * DAY),
+    month: joinedIn(now - 30 * DAY, now + 1), monthBefore: joinedIn(now - 60 * DAY, now - 30 * DAY),
+    asked: list.filter((row) => row.requests > 0).length,
+  };
+  const joinedSince = { today: dayStart, week: now - 7 * DAY, month: now - 30 * DAY };
+  const joined = JOINED.includes(query.joined) ? query.joined : null;
+  const area = query.area ? String(query.area) : null;
+  const inJoined = (row) => !joined || (joined === "asked" ? row.requests > 0 : (toMs(row.joinedAt) ?? -Infinity) >= joinedSince[joined]);
+  const inArea = (place) => !area || (area === "unknown" ? !place : place?.ref === area);
+
+  const text = lower(query.search);
+  const digits = text.replace(/\D/g, "");
+  const found = (row) => !text || [row.name, row.email, String(row.id)].some((value) => lower(value).includes(text))
+    || (digits.length >= 4 && phones.get(String(row.id))?.includes(digits));
+  const filtered = list.filter((row) => inJoined(row) && inArea(row.area) && found(row));
+  const people = new Map(list.map((row) => [String(row.id), row]));
+  const missedRows = missed.filter(({ row, place }) => {
+    const who = people.get(String(row.user_id));
+    return inArea(place) && (!who || inJoined(who)) && (!text || String(row.id) === text || (who && found(who)));
+  });
+
+  const monthStart = now - 30 * DAY;
   const tabs = {
     all: () => true, active: (row) => row.lastRequestAt && Date.parse(row.lastRequestAt) >= monthStart,
     members: (row) => Boolean(row.plan), live: (row) => row.liveRequestId != null,
   };
-  const tab = tabs[query.tab] ? query.tab : "all";
-  const text = lower(query.search);
-  let filtered = list;
-  if (text) {
-    const digits = text.replace(/\D/g, "");
-    filtered = filtered.filter((row) => [row.name, row.email, String(row.id)].some((value) => lower(value).includes(text))
-      || (digits.length >= 4 && users.find((user) => user.id === row.id)?.phone?.replace(/\D/g, "").includes(digits)));
-  }
-  const shown = filtered.filter(tabs[tab]).sort((a, b) => (Date.parse(b.joinedAt || 0) || 0) - (Date.parse(a.joinedAt || 0) || 0));
+  const tab = tabs[query.tab] || query.tab === "missed" ? query.tab : "all";
   const page = clampInt(query.page, 1, 1, 10_000);
   const limit = clampInt(query.limit, 20, 5, 100);
+  const shown = tab === "missed"
+    ? missedRows.sort((a, b) => b.at - a.at).map(({ row, place, at }) => {
+      const who = people.get(String(row.user_id));
+      return {
+        id: row.id, at: new Date(at).toISOString(), service: row.service_type || null, vehicle: canonicalizeVehicleFamily(row.vehicle_type) || null,
+        customer: { id: row.user_id, name: who?.name ?? null, phoneMasked: who?.phoneMasked ?? null }, area: areaOf(place),
+        outcome: afterNoTechnician(row, handed.has(String(row.id))), technician: row.technician_name || null,
+      };
+    })
+    : filtered.filter(tabs[tab]).sort((a, b) => (Date.parse(b.joinedAt || 0) || 0) - (Date.parse(a.joinedAt || 0) || 0));
+  const cover = (row) => (row.technicians === 0 ? "none" : row.missed > 0 ? "few" : "ok");
   return {
-    counts: Object.fromEntries(Object.entries(tabs).map(([key, test]) => [key, filtered.filter(test).length])),
-    joinedThisMonth: list.filter((row) => row.joinedAt && Date.parse(row.joinedAt) >= monthStart).length,
-    total: shown.length, page, limit, totalPages: Math.max(1, Math.ceil(shown.length / limit)),
-    rows: shown.slice((page - 1) * limit, page * limit),
+    numbers,
+    counts: { ...Object.fromEntries(Object.entries(tabs).map(([key, test]) => [key, filtered.filter(test).length])), missed: missedRows.length },
+    joinedThisMonth: numbers.month,
+    // Every area with customers or requests, most missed first: the By area view, the area list and its summary.
+    areas: [...areas.values()].filter((row) => row.customers || row.requests)
+      .map((row) => ({ ...row, cover: cover(row) }))
+      .sort((a, b) => b.missed - a.missed || b.requests - a.requests || b.customers - a.customers || a.name.localeCompare(b.name)),
+    unknownArea: list.filter((row) => !row.area).length,
+    noTechnicianDays: NO_TECHNICIAN_DAYS,
+    tab, total: shown.length, page, limit, totalPages: Math.max(1, Math.ceil(shown.length / limit)),
+    rows: tab === "missed" ? [] : shown.slice((page - 1) * limit, page * limit),
+    missed: tab === "missed" ? shown.slice((page - 1) * limit, page * limit) : [],
   };
 }
 

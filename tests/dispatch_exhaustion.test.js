@@ -40,6 +40,7 @@ function fakePool(row) {
       if (sql.startsWith("UPDATE service_requests SET dispatch_exhausted_at = UTC_TIMESTAMP(3)")) {
         if (!matches(sql, args)) return [{ affectedRows: 0 }];
         row.dispatch_exhausted_at = new Date();
+        if (/no_technician_at = COALESCE\(no_technician_at, UTC_TIMESTAMP\(3\)\)/.test(sql)) row.no_technician_at ??= row.dispatch_exhausted_at;
         return [{ affectedRows: 1 }];
       }
       if (sql.startsWith("UPDATE service_requests SET dispatch_exhausted_at = NULL")) {
@@ -129,6 +130,20 @@ test("the customer can try again: the mark is cleared and dispatch restarts thro
   assert.equal(pool.row.booking_dispatch_pending, 1, "the 15-second recovery sweep will finish it if the handoff fails");
   assert.deepEqual(delivered, [REQUEST]);
   assert.equal(sockets.user[0].data.dispatchOutcome, "searching");
+});
+
+test("the record that nobody came stays after the customer tries again, and keeps the first time", async () => {
+  const pool = fakePool(pendingRow());
+  const sockets = fakeSockets();
+  await markDispatchExhausted(pool, REQUEST, { sockets });
+  const first = pool.row.no_technician_at;
+  assert.ok(first instanceof Date);
+  await retryExhaustedDispatch({ pool, requestId: REQUEST, userId: OWNER, sockets, deliver: async () => {} });
+  assert.equal(pool.row.dispatch_exhausted_at, null);
+  assert.equal(pool.row.no_technician_at, first, "trying again does not clear it");
+  await new Promise((resolve) => { setTimeout(resolve, 5); });
+  assert.deepEqual(await markDispatchExhausted(pool, REQUEST, { sockets }), { marked: true });
+  assert.equal(pool.row.no_technician_at, first, "a second time with nobody keeps the first time");
 });
 
 test("try again works even if the immediate handoff fails (the recovery sweep picks it up)", async () => {
