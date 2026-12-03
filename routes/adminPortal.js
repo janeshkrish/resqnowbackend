@@ -7,6 +7,7 @@ import { ensureAdminExtendedSchema } from "../services/adminExtendedSchema.js";
 import { getMonitoringRules } from "../services/operationsCommandCenterService.js";
 import { getDispatchSettings } from "../services/dispatchQueueService.js";
 import * as portal from "../services/adminPortalService.js";
+import { coverage as defaultCoverage } from "../services/coverage/index.js";
 import { createAppAnalyticsAdminRouter } from './appAnalytics.js';
 
 // Reads for the redesigned admin portal. Every action (assign, refund, approve, pay out…) keeps
@@ -16,6 +17,7 @@ export function createAdminPortalRouter({
   guard = verifyAdmin,
   ensureSchema = ensureAdminExtendedSchema,
   now = () => Date.now(),
+  coverage = defaultCoverage,
 } = {}) {
   const router = Router();
   router.use(guard);
@@ -44,7 +46,7 @@ export function createAdminPortalRouter({
   router.get("/requests", read("requests", (pool, req) => portal.listRequests({ pool, query: req.query, now: now() })));
   router.get("/technicians", read("technicians", (pool, req) => portal.listTechnicians({ pool, query: req.query, now: now() })));
   router.get("/technicians/:id/payouts", read("technicianPayouts", (pool, req) => (id(req) ? portal.getTechnicianPayouts({ pool, technicianId: id(req) }) : { notFound: true })));
-  router.get("/customers", read("customers", (pool, req) => portal.listCustomers({ pool, query: req.query, now: now() })));
+  router.get("/customers", read("customers", (pool, req) => portal.listCustomers({ pool, query: req.query, now: now(), coverageMap: () => coverage.map(pool) })));
   router.get("/customers/:id", read("customer", async (pool, req) => {
     await ensureSchema();
     const customer = id(req) ? await portal.getCustomer({ pool, customerId: id(req) }) : null;

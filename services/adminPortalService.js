@@ -5,7 +5,7 @@ import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceN
 import { istDayStart, istHour, istWeekday } from "./istTime.js";
 import { loadBases } from "./coverage/bases.js";
 import { NOT_SET, baseOf, loadPlaceBook } from "./coverage/places.js";
-import { toPoint } from "./coverage/geo.js";
+import { distanceKm, toPoint } from "./coverage/geo.js";
 
 // What the redesigned admin portal reads: Today, search, the request / technician / customer lists,
 // reports and the smaller lookups. Every number comes from the database; nothing is invented.
@@ -466,8 +466,10 @@ function afterNoTechnician(row, handed) {
  * A customer's area is where they last asked for help, on the coverage map's places; nobody else has one.
  * The numbers at the top count everyone, whatever the filters. `joined` narrows to one of them, `area` to
  * one place (a place ref, or "unknown"), and the "missed" tab lists requests that found no technician.
+ * `coverageMap` gives the coverage map's own technicians and settings, so an area counts as covered here
+ * exactly when it does on the map: by who can reach it, not only who has a shop inside it.
  */
-export async function listCustomers({ pool, query = {}, now = Date.now() }) {
+export async function listCustomers({ pool, query = {}, now = Date.now(), coverageMap = null }) {
   const since = now - NO_TECHNICIAN_DAYS * DAY;
   const [users, requests, spend, vehicles, techs, bases, book] = await Promise.all([
     rows(pool, "SELECT id, full_name, email, phone, created_at, subscription, status FROM users WHERE LOWER(COALESCE(role, 'user')) NOT IN ('admin')"),
@@ -482,6 +484,11 @@ export async function listCustomers({ pool, query = {}, now = Date.now() }) {
     loadBases(pool),
     loadPlaceBook(pool, { now }),
   ]);
+  // Without the map (it failed, or nobody passed it) areas fall back to who is based there.
+  const map = coverageMap ? await coverageMap().catch((error) => { console.warn(`[admin.portal.customers] coverage map unavailable: ${error?.message || error}`); return null; }) : null;
+  const reachers = map ? (map.technicians || []).filter((tech) => !tech.hidden && tech.base && tech.can?.length) : null;
+  const enough = Math.max(1, Number(map?.settings?.enough) || 2);
+  const reachOf = (place) => (reachers ? reachers.filter((tech) => distanceKm(tech.base, place) <= tech.radiusKm).length : null);
   const missedIds = requests.filter((row) => row.no_technician_at != null && toMs(row.created_at) >= since && row.technician_id != null).map((row) => row.id);
   const handed = new Set(missedIds.length
     ? (await rows(pool, `SELECT DISTINCT request_id FROM request_timeline WHERE event_type = 'technician_assigned' AND request_id IN (${placeholders(missedIds)})`, missedIds)).map((row) => String(row.request_id))
@@ -500,7 +507,7 @@ export async function listCustomers({ pool, query = {}, now = Date.now() }) {
   const byName = new Map(book.places.map((place) => [`${lower(place.district)}|${lower(place.name)}`, place]));
   const areas = new Map();
   const tally = (place) => {
-    if (!areas.has(place.ref)) areas.set(place.ref, { ...areaOf(place), customers: 0, requests: 0, missed: 0, technicians: 0 });
+    if (!areas.has(place.ref)) areas.set(place.ref, { ...areaOf(place), customers: 0, requests: 0, missed: 0, technicians: 0, reach: reachOf(place) });
     return areas.get(place.ref);
   };
   for (const tech of techs) {
@@ -594,7 +601,11 @@ export async function listCustomers({ pool, query = {}, now = Date.now() }) {
       };
     })
     : filtered.filter(tabs[tab]).sort((a, b) => (Date.parse(b.joinedAt || 0) || 0) - (Date.parse(a.joinedAt || 0) || 0));
-  const cover = (row) => (row.technicians === 0 ? "none" : row.missed > 0 ? "few" : "ok");
+  // No one can reach it; fewer than the map's "enough" can, or a request there found nobody; or enough.
+  const cover = (row) => {
+    const reach = row.reach ?? row.technicians;
+    return reach === 0 ? "none" : (row.reach != null && reach < enough) || row.missed > 0 ? "few" : "ok";
+  };
   return {
     numbers,
     counts: { ...Object.fromEntries(Object.entries(tabs).map(([key, test]) => [key, filtered.filter(test).length])), missed: missedRows.length },
@@ -604,6 +615,9 @@ export async function listCustomers({ pool, query = {}, now = Date.now() }) {
       .map((row) => ({ ...row, cover: cover(row) }))
       .sort((a, b) => b.missed - a.missed || b.requests - a.requests || b.customers - a.customers || a.name.localeCompare(b.name)),
     unknownArea: list.filter((row) => !row.area).length,
+    // Of those, the ones who did ask, but never from somewhere with a location.
+    unknownAsked: list.filter((row) => !row.area && row.requests > 0).length,
+    enough,
     noTechnicianDays: NO_TECHNICIAN_DAYS,
     tab, total: shown.length, page, limit, totalPages: Math.max(1, Math.ceil(shown.length / limit)),
     rows: tab === "missed" ? [] : shown.slice((page - 1) * limit, page * limit),

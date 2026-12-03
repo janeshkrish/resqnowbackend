@@ -156,8 +156,8 @@ test("All requests: tab counts, arrival against the promise, work time, margin a
   assert.equal(high.total, 1);
 });
 
-test("Customers: the numbers at the top, each customer's area, the areas missing technicians and the requests nobody took", async () => {
-  const DAY = 86_400_000;
+const DAY = 86_400_000;
+function customersPool() {
   const square = JSON.stringify([[[76.5, 10.5], [77.5, 10.5], [77.5, 11.5], [76.5, 11.5], [76.5, 10.5]]]);
   const near = (lat, lng) => ({ location_lat: lat + 0.001, location_lng: lng + 0.001 });
   const SULUR = near(11.025, 77.125), ANNUR = near(11.233, 77.106), GANDHIPURAM = near(11.018, 76.972);
@@ -194,6 +194,11 @@ test("Customers: the numbers at the top, each customer's area, the areas missing
     ]],
     [/FROM request_timeline/, (params) => [{ request_id: 5471 }].filter((row) => params.includes(row.request_id))],
   ]);
+  return pool;
+}
+
+test("Customers: the numbers at the top, each customer's area, the areas missing technicians and the requests nobody took", async () => {
+  const pool = customersPool();
   const list = await listCustomers({ pool, query: {}, now: NOW });
   assert.deepEqual(list.numbers, { all: 7, today: 1, todayBefore: 1, week: 3, weekBefore: 1, month: 5, monthBefore: 1, asked: 6 });
   assert.equal(list.counts.missed, 4);
@@ -203,6 +208,7 @@ test("Customers: the numbers at the top, each customer's area, the areas missing
     ["Gandhipuram", 1, 1, 0, 1, "ok"],
   ]);
   assert.equal(list.unknownArea, 1);
+  assert.equal(list.unknownAsked, 0, "Dinesh has not asked for help at all");
   const by = (id) => list.rows.find((row) => row.id === id);
   // Where they last asked for help, even when that was longer ago than 90 days.
   assert.deepEqual(by(45).area, { ref: "13", name: "Sulur", district: "Coimbatore", state: "Tamil Nadu" });
@@ -231,6 +237,38 @@ test("Customers: the numbers at the top, each customer's area, the areas missing
   assert.deepEqual((await listCustomers({ pool, query: { joined: "asked", tab: "all" }, now: NOW })).total, 6);
   assert.equal((await listCustomers({ pool, query: { tab: "missed", search: "ramya" }, now: NOW })).total, 1);
   assert.equal((await listCustomers({ pool, query: { tab: "missed", search: "5471" }, now: NOW })).missed[0].id, 5471);
+});
+
+test("Customers by area: covered the way the coverage map says, by who can reach it, not only who is based there", async () => {
+  const pool = customersPool();
+  const tech = (id, lat, lng, radiusKm, over = {}) => ({ id, base: { lat, lng }, radiusKm, can: ["battery|car"], hidden: false, ...over });
+  const technicians = [
+    tech(8, 11.018, 76.972, 20), // Gandhipuram, reaches Sulur (about 17 km) but not Annur (about 25 km)
+    tech(9, 11.233, 77.106, 5), // Annur, only Annur
+    tech(10, 11.025, 77.125, 50, { hidden: true }), // hidden from customers: dispatch skips them
+    tech(11, 11.025, 77.125, 50, { can: [] }), // gets no jobs
+    tech(12, 11.025, 77.125, 50, { base: null }), // no shop known
+  ];
+  const map = (enough) => async () => ({ technicians, settings: { enough } });
+  const rowsOf = (list) => list.areas.map(({ name, missed, technicians: based, reach, cover }) => [name, missed, based, reach, cover]);
+
+  const one = await listCustomers({ pool, query: {}, now: NOW, coverageMap: map(1) });
+  assert.deepEqual(rowsOf(one), [
+    // Nobody is based in Sulur, yet Gandhipuram's technician reaches it: not "No technician", but two requests still found nobody.
+    ["Sulur", 2, 0, 1, "few"],
+    ["Annur", 2, 1, 1, "few"],
+    ["Gandhipuram", 0, 1, 1, "ok"],
+  ]);
+  assert.equal(one.enough, 1);
+  // With "enough" at 2 on the coverage map, one technician is too few here as well.
+  const two = await listCustomers({ pool, query: {}, now: NOW, coverageMap: map(2) });
+  assert.equal(two.areas.find((row) => row.name === "Gandhipuram").cover, "few");
+  // Nobody reaches it at all: No technician.
+  const far = await listCustomers({ pool, query: {}, now: NOW, coverageMap: async () => ({ technicians: [tech(8, 11.018, 76.972, 1)], settings: { enough: 1 } }) });
+  assert.deepEqual(rowsOf(far).map(([name, , , reach, cover]) => [name, reach, cover]), [["Sulur", 0, "none"], ["Annur", 0, "none"], ["Gandhipuram", 1, "ok"]]);
+  // The map failing does not break the page: areas fall back to who is based there.
+  const failed = await listCustomers({ pool, query: {}, now: NOW, coverageMap: async () => { throw new Error("map down"); } });
+  assert.deepEqual(rowsOf(failed).map(([name, , , reach, cover]) => [name, reach, cover]), [["Sulur", null, "none"], ["Annur", null, "few"], ["Gandhipuram", null, "ok"]]);
 });
 
 test("Technicians: right now, on-time, accepts, hours today, dues, hidden and who needs a look", async () => {
@@ -305,6 +343,8 @@ test("Customers: plan, live request, spend and tabs; one customer's totals and h
   assert.equal(asha.cancelled, 1);
   assert.equal(asha.lastRequestAt, at(NOW - 3_600_000).toISOString());
   assert.equal(asha.area, null, "no places imported yet, so nobody has an area");
+  assert.equal(list.unknownArea, 2);
+  assert.equal(list.unknownAsked, 1, "Asha asked three times, never with a location");
   assert.equal(list.rows.find((row) => row.id === 42).plan, null);
   // A payment split in two used to count the request twice: spend is summed per payment, requests per request.
   assert.match(pool.seen.find(({ sql }) => /FROM payments p/.test(sql)).sql, /JOIN service_requests sr ON sr.id = p.service_request_id/);
