@@ -1,11 +1,13 @@
 import axios from 'axios';
 import { distanceMeters } from './liveTrackingContract.js';
 import { OSM_ATTRIBUTION, getStationPositioner } from './stationPositions.js';
+import { openFromRanges, searchTomTomPlaces } from './tomtomPlaces.js';
 
-// Nearby EV charging stations and fuel pumps for the customer radar, from Mappls.
-// Mappls is called only from here with the server-side key; the browser gets
-// normalized places. Fields Mappls does not return stay undefined: nothing
-// about a place (plugs, power, hours, availability) is inferred.
+// Nearby EV charging stations and fuel pumps for the customer radar, from TomTom's
+// place search when the server has a TomTom key, otherwise from Mappls. Either is
+// called only from here with the server-side key; the browser gets normalized
+// places. Fields the provider does not return stay undefined: nothing about a
+// place (plugs, power, hours, availability) is inferred.
 
 const DEFAULT_NEARBY_URL = 'https://search.mappls.com/search/places/nearby/json';
 const DEFAULT_PLACE_DETAILS_URL = 'https://place.mappls.com/O2O/entity/place-details';
@@ -64,8 +66,13 @@ const boundedNumber = (value, fallback, min, max) => {
 
 export function getEvChargingConfig(env = process.env, kind = 'ev') {
   const prefix = KINDS[kind].envPrefix;
+  const tomtomKey = String(env.TOMTOM_API_KEY || '').trim();
+  const chosen = String(env.RADAR_PLACES_PROVIDER || '').trim().toLowerCase();
   return {
     kind,
+    // TomTom unless the server has no TomTom key or is told to use Mappls.
+    provider: chosen === 'mappls' || !tomtomKey ? 'mappls' : 'tomtom',
+    tomtomKey,
     apiKey: String(env.MAPPLS_REST_API_KEY || '').trim(),
     nearbyUrl: String(env.MAPPLS_NEARBY_URL || DEFAULT_NEARBY_URL).trim(),
     placeDetailsUrl: String(env.MAPPLS_PLACE_DETAILS_URL || DEFAULT_PLACE_DETAILS_URL).trim().replace(/\/+$/, ''),
@@ -281,7 +288,23 @@ export function createEvChargingService({
   const needsDetails = (station) =>
     station.latitude === undefined || station.longitude === undefined || (kind === 'ev' && station.connectorTypes === undefined);
 
+  const provider = config.provider === 'tomtom' ? 'tomtom' : 'mappls';
+
+  // TomTom returns each place's position, plugs and hours in one answer, so no details are fetched.
+  async function searchTomTom(center, radiusMeters) {
+    const { status, places } = await searchTomTomPlaces({
+      http, apiKey: config.tomtomKey, kind, center, radiusMeters,
+      timeoutMs: config.timeoutMs, detectBrand, fallbackName: KINDS[kind].fallbackName,
+    });
+    if (status !== 200) {
+      warn(`[Radar] TomTom ${kind} search failed (${status}).`);
+      throw new EvChargingError(unavailable, 502, `${kind}_search_failed`, { providerStatus: status });
+    }
+    return places;
+  }
+
   async function loadArea(center, radiusMeters) {
+    if (provider === 'tomtom') return searchTomTom(center, radiusMeters);
     const stations = await searchNearby(center, radiusMeters);
     const enriched = await Promise.all(stations.map(async (station, index) => {
       if (index >= config.detailsLimit || !needsDetails(station)) return station;
@@ -299,7 +322,7 @@ export function createEvChargingService({
    * for the same area make a single Mappls call.
    */
   async function findStations({ lat, lng, radiusMeters }) {
-    if (!config.apiKey) {
+    if (!(provider === 'tomtom' ? config.tomtomKey : config.apiKey)) {
       throw new EvChargingError(`${KINDS[kind].label} search is not configured.`, 503, `${kind}_search_unavailable`);
     }
     const origin = { lat: Number(lat), lng: Number(lng) };
@@ -342,7 +365,7 @@ export function createEvChargingService({
     const exact = (station) => station.latitude !== undefined && station.longitude !== undefined && station.positionSource !== 'osm';
     const results = stations
       .map((station) => {
-        const { providerDistanceMeters, ...rest } = station;
+        const { providerDistanceMeters, openRanges, ...rest } = station;
         const distance = exact(station)
           ? Math.round(distanceMeters(origin, { lat: station.latitude, lng: station.longitude }))
           : providerDistanceMeters;
@@ -351,7 +374,7 @@ export function createEvChargingService({
           latitude: rest.latitude ?? null,
           longitude: rest.longitude ?? null,
           distance,
-          isOpen: openStatusFromHours(rest.openingHours?.[0], now()),
+          isOpen: openRanges ? openFromRanges(openRanges, now()) : openStatusFromHours(rest.openingHours?.[0], now()),
           // No live occupancy source yet; kept explicit so one can be added later.
           availability: kind === 'ev' ? { status: 'unknown' } : undefined,
         });
@@ -360,7 +383,7 @@ export function createEvChargingService({
 
     const fromOsm = results.some((station) => station.positionSource === 'osm');
     return withoutUndefined({
-      source: 'mappls',
+      source: provider,
       radiusMeters: radius,
       stations: results,
       total: results.length,
