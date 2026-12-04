@@ -39,7 +39,7 @@ test("the day starts at midnight in India", () => {
   assert.equal(new Date(DAY_START).toISOString(), "2026-10-13T18:30:00.000Z");
 });
 
-test("side bar counts come from live jobs, open alerts, applications, payout requests and complaints", async () => {
+test("side bar counts come from live jobs, open alerts, applications, payout requests, complaints and password requests", async () => {
   const pool = fakePool([
     [/FROM service_requests/, [{ n: 8 }]],
     [/FROM job_monitoring_alerts/, [{ n: 2 }]],
@@ -47,13 +47,14 @@ test("side bar counts come from live jobs, open alerts, applications, payout req
     [/FROM withdrawal_requests/, [{ n: 3 }]],
     [/FROM admin_complaints/, [{ n: 5 }]],
     [/FROM technician_prospects/, [{ n: 6 }]],
+    [/FROM technician_password_requests WHERE status = 'open'/, [{ n: 7 }]],
   ]);
-  assert.deepEqual(await getNavCounts({ pool }), { live: 8, alerts: 2, applications: 4, payouts: 3, complaints: 5, prospects: 6 });
+  assert.deepEqual(await getNavCounts({ pool }), { live: 8, alerts: 2, applications: 4, payouts: 3, complaints: 5, prospects: 6, passwordRequests: 7 });
 });
 
 test("a table the database does not have yet counts as nothing, other errors still fail", async () => {
   const missing = fakePool([[/./, () => { throw new Error("Table 'resq.admin_complaints' doesn't exist"); }]]);
-  assert.deepEqual(await getNavCounts({ pool: missing }), { live: 0, alerts: 0, applications: 0, payouts: 0, complaints: 0, prospects: 0 });
+  assert.deepEqual(await getNavCounts({ pool: missing }), { live: 0, alerts: 0, applications: 0, payouts: 0, complaints: 0, prospects: 0, passwordRequests: 0 });
   const broken = fakePool([[/./, () => { throw new Error("Unknown column 'x'"); }]]);
   await assert.rejects(() => getNavCounts({ pool: broken }), /Unknown column/);
 });

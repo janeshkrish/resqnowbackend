@@ -10,6 +10,7 @@ import * as appAnalytics from "./appAnalytics.js";
 import * as recovery from "./recovery.js";
 import * as pageVisit from "./pageVisit.js";
 import * as coverage from "./coverage.js";
+import * as passwordHelp from "./passwordHelp.js";
 
 export const TABLES = Object.freeze({
   ...identity,
@@ -24,4 +25,5 @@ export const TABLES = Object.freeze({
   ...recovery,
   ...pageVisit,
   ...coverage,
+  ...passwordHelp,
 });

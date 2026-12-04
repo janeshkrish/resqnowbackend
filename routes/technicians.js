@@ -10,8 +10,10 @@ import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
 import Razorpay from "razorpay";
 import crypto from "crypto";
-import { verifyTechnician, verifyAdmin, signTechnicianToken } from "../middleware/auth.js";
+import { verifyTechnician, verifyTechnicianChoosingPassword, verifyAdmin, signTechnicianToken } from "../middleware/auth.js";
 import { loginThrottle } from "../services/loginThrottle.js";
+import { technicianPasswordHelp } from "../services/passwordHelpDefault.js";
+import { technicianPasswordState } from "../services/technicianPasswordHelp.js";
 import {
   PHONE_INVALID,
   PHONE_TAKEN,
@@ -1299,6 +1301,11 @@ router.post("/login", loginThrottle({ scope: "technician", account: technicianLo
     if (!row) {
       return res.status(401).json({ error: `Incorrect ${byPhone ? "mobile number" : "email"} or password. Please try again.` });
     }
+    // A temporary password from the office works for a day, and only to choose their own password.
+    const passwordState = technicianPasswordState(row);
+    if (passwordState === "temporary_expired") {
+      return res.status(401).json({ status: "temporary_expired", error: "This temporary password has expired. Ask ResQNow for a new one." });
+    }
     const status = String(row.status || "").trim().toLowerCase() || "pending";
     const approvalFlagRaw = row.isApproved ?? row.is_approved;
     const approvalFlag = typeof approvalFlagRaw === "string"
@@ -1324,6 +1331,18 @@ router.post("/login", loginThrottle({ scope: "technician", account: technicianLo
         error: "Your account is pending admin approval.",
       });
     }
+    if (passwordState === "must_change") {
+      // Apps from before this change cannot show the new-password screen; the website can.
+      if (req.body?.canChooseNewPassword !== true) {
+        return res.status(403).json({
+          status: "password_change_required",
+          error: "Open www.resqnow.org/technician/login on your phone to choose your new password, or update the ResQNow app.",
+        });
+      }
+      res.set("Cache-Control", "no-store");
+      const token = signTechnicianToken(row.id, row.email, row.auth_version || 0, { mustChangePassword: true });
+      return res.json({ mustChangePassword: true, token, name: row.proprietor_name || row.name || null });
+    }
     try {
       await markTechnicianLogin({
         technicianId: row.id,
@@ -1345,13 +1364,67 @@ router.post("/login", loginThrottle({ scope: "technician", account: technicianLo
       login_reminder_sent_at: null,
     });
     const token = signTechnicianToken(row.id, row.email, row.auth_version || 0);
+    void technicianPasswordHelp.closeOnLogin(row.id);
     return res.json({ token, technician });
   } catch (err) {
     return res.status(500).json({ error: err.message || "Login failed." });
   }
 });
 
-router.post("/logout", verifyTechnician, async (req, res) => {
+const answerNoSoonerThan = (started, ms = 300) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms - (Date.now() - started))));
+
+// Forgot password: the office calls the technician back on the number on their record.
+// Every number gets the same answer, in the same time, so this cannot tell who is a technician.
+router.post("/password-help", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const started = Date.now();
+  try {
+    await technicianPasswordHelp.ask({ phone: req.body?.phone, ip: req.ip });
+    await answerNoSoonerThan(started);
+    return res.status(202).json({ ok: true });
+  } catch (error) {
+    await answerNoSoonerThan(started);
+    if (!error.statusCode) console.error("[Password help] ask failed:", error?.message || error);
+    return res.status(error.statusCode || 503).json({ error: error.statusCode ? error.message : "Please try again in a moment." });
+  }
+});
+
+// A new password: required after a temporary one, or any time from Me. Other phones are logged out;
+// this phone gets a fresh login.
+router.post(
+  "/me/password",
+  verifyTechnicianChoosingPassword,
+  loginThrottle({ scope: "technician-password", account: (req) => req.technicianId }),
+  async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      const changed = await technicianPasswordHelp.changePassword({
+        technicianId: req.technicianId,
+        currentPassword: req.body?.currentPassword,
+        newPassword: req.body?.newPassword,
+        keepPushToken: req.body?.pushToken,
+      });
+      if (changed.wasTemporary) {
+        await markTechnicianLogin({
+          technicianId: changed.id,
+          source: req.body?.source || req.get("x-client-platform") || "web",
+          metadata: { ip: req.ip || null, userAgent: req.get("user-agent") || null, via: "temporary_password" },
+        }).catch((trackingError) => console.error("[Technician login tracking] failed:", trackingError?.message || trackingError));
+      }
+      const rows = await db.query("SELECT * FROM technicians WHERE id = ? LIMIT 1", [changed.id]);
+      const token = signTechnicianToken(changed.id, changed.email, changed.authVersion);
+      return res.json({ token, technician: rows[0] ? rowToTechnician(rows[0]) : null });
+    } catch (error) {
+      if (!error.statusCode) console.error("[Password help] change failed:", error?.message || error);
+      return res.status(error.statusCode || 503).json({
+        ...(error.code ? { status: error.code } : {}),
+        error: error.statusCode ? error.message : "Please try again in a moment.",
+      });
+    }
+  }
+);
+
+router.post("/logout", verifyTechnicianChoosingPassword, async (req, res) => {
   try {
     await markTechnicianLogout({
       technicianId: req.technicianId,

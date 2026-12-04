@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS technicians (
   auth_version INT UNSIGNED NOT NULL DEFAULT 0,
   recovery_email VARCHAR(255) NULL,
   recovery_email_verified_at DATETIME(3) NULL,
+  password_must_change TINYINT(1) NOT NULL DEFAULT 0,
+  password_temp_expires_at DATETIME(3) NULL,
   address VARCHAR(512),
   region VARCHAR(255),
   district VARCHAR(255),

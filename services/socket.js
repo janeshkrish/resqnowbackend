@@ -39,6 +39,8 @@ export function authenticateSocketToken(token) {
     const role = String(payload?.role || payload?.type || 'user').trim().toLowerCase();
     const id = payload?.id ?? payload?.userId ?? payload?.technicianId ?? payload?.email;
     if (!id || !['user', 'technician', 'admin'].includes(role)) throw new SocketAuthError();
+    // A temporary-password login cannot receive jobs: it may only choose a new password.
+    if (payload?.pwc) throw new SocketAuthError();
     return {
       id: String(id),
       email: String(payload?.email || ''),

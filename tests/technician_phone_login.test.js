@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, mock, test } from "node:test";
 import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
 import mysql from "mysql2/promise";
 import * as db from "../db.js";
 import techniciansRouter from "../routes/technicians.js";
@@ -69,7 +70,8 @@ function handler(path, method, router = techniciansRouter) {
   return route.route.stack.at(-1).handle;
 }
 async function call(path, method, req, router) {
-  const res = { statusCode: 200, body: null, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
+  const res = { statusCode: 200, body: null, headers: {}, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; },
+    set(name, value) { this.headers[name] = value; return this; } };
   await handler(path, method, router)({ get: () => "", query: {}, params: {}, ...req }, res);
   return res;
 }
@@ -230,4 +232,38 @@ test("an admin cannot move a technician to another technician's number, from any
   const short = await call("/technicians/:id", "put", { params: { id: "7" }, body: { name: "Arun", email: "arun@example.test", phone: "9777777777" } }, adminRouter);
   assert.equal(short.statusCode, 409);
   assert.equal(state.technicians[0].phone, "+91 98431 22760");
+});
+
+test("a temporary password from the office: only to choose their own, and only for a day", async () => {
+  const soon = new Date(Date.now() + 3600e3);
+  state.technicians = [arun({ password_must_change: 1, password_temp_expires_at: soon, proprietor_name: "Arun Kumar" })];
+  // Apps from before this change cannot show the new-password screen: they are told where to go.
+  const old = await login({ phone: "9843122760", password: "right-password" });
+  assert.equal(old.statusCode, 403);
+  assert.equal(old.body.status, "password_change_required");
+  assert.match(old.body.error, /resqnow\.org\/technician\/login/);
+  assert.equal(old.body.token, undefined);
+
+  const res = await login({ phone: "9843122760", password: "right-password", canChooseNewPassword: true });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.mustChangePassword, true);
+  assert.equal(res.body.name, "Arun Kumar");
+  assert.equal(res.body.technician, undefined, "nothing about the account until the password is chosen");
+  assert.equal(jwt.decode(res.body.token).pwc, 1);
+  assert.equal(res.headers["Cache-Control"], "no-store");
+
+  state.technicians = [arun({ password_must_change: 1, password_temp_expires_at: new Date(Date.now() - 1000) })];
+  const expired = await login({ phone: "9843122760", password: "right-password", canChooseNewPassword: true });
+  assert.equal(expired.statusCode, 401);
+  assert.equal(expired.body.status, "temporary_expired");
+  // A wrong password is still just wrong, whatever kind the right one is.
+  assert.equal((await login({ phone: "9843122760", password: "nope", canChooseNewPassword: true })).body.status, undefined);
+});
+
+test("an ordinary login is a full login", async () => {
+  state.technicians = [arun()];
+  const res = await login({ phone: "9843122760", password: "right-password", canChooseNewPassword: true });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.mustChangePassword, undefined);
+  assert.equal(jwt.decode(res.body.token).pwc, undefined);
 });

@@ -64,6 +64,7 @@ import { signUploadLinksInJson } from "./services/uploadLinks.js";
 import { mountCredentialSessions } from './middleware/credentialSessions.js';
 import { createPasswordRecoveryRouter } from './routes/passwordRecovery.js';
 import { ensurePasswordRecoverySchema } from './models/recoverySchema.js';
+import { ensurePasswordHelpSchema } from './models/passwordHelpSchema.js';
 import { ensureGoogleLoginSchema } from './services/googleLogin.js';
 import { reconcileTechnicianAvailability } from "./services/technicianStateService.js";
 import {
@@ -205,6 +206,7 @@ async function bootstrapDatabase() {
   }
 
   await ensurePasswordRecoverySchema(await getPool());
+  await ensurePasswordHelpSchema({ getPool });
   await ensureGoogleLoginSchema(await getPool());
   await seedInitialServiceConfig();
 

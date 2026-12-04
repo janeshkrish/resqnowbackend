@@ -9,6 +9,7 @@ import { getDispatchSettings } from "../services/dispatchQueueService.js";
 import * as portal from "../services/adminPortalService.js";
 import { coverage as defaultCoverage } from "../services/coverage/index.js";
 import { createAppAnalyticsAdminRouter } from './appAnalytics.js';
+import { technicianPasswordHelp } from "../services/passwordHelpDefault.js";
 
 // Reads for the redesigned admin portal. Every action (assign, refund, approve, pay out…) keeps
 // using the existing admin endpoints; this router only adds the views those endpoints lacked.
@@ -18,6 +19,7 @@ export function createAdminPortalRouter({
   ensureSchema = ensureAdminExtendedSchema,
   now = () => Date.now(),
   coverage = defaultCoverage,
+  passwordHelp = technicianPasswordHelp,
 } = {}) {
   const router = Router();
   router.use(guard);
@@ -57,6 +59,32 @@ export function createAdminPortalRouter({
     if (!id(req)) return { notFound: true };
     return portal.addCustomerNote({ pool, customerId: id(req), note: req.body?.note, adminId: adminActorId(req) });
   }));
+  // Forgot password: call them on the number on their record, check it is them, give a temporary password.
+  // Answers carry the reason a step cannot be done; the temporary password is never kept or logged.
+  const act = (name, fn) => async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      return res.json(await fn(req));
+    } catch (error) {
+      if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message });
+      console.error(`[admin.portal.${name}] failed:`, error?.message || error);
+      return res.status(500).json({ error: "That did not work. Try again." });
+    }
+  };
+  const who = (req) => ({ by: req.adminEmail || null, adminId: adminActorId(req) });
+  const requestId = (req) => {
+    const value = id(req);
+    if (!value) throw Object.assign(new Error("Not found."), { statusCode: 404 });
+    return value;
+  };
+  router.get("/password-requests", act("passwordRequests", (req) => passwordHelp.list({ status: req.query.status === "done" ? "done" : "open" })));
+  router.post("/password-requests/:id/no-answer", act("passwordNoAnswer", (req) => passwordHelp.noAnswer({ id: requestId(req) })));
+  router.post("/password-requests/:id/temporary-password", act("passwordTemporary", (req) =>
+    passwordHelp.giveTemporaryPassword({ requestId: requestId(req), checked: req.body?.checked === true, ...who(req) })));
+  router.post("/password-requests/:id/close", act("passwordClose", (req) =>
+    passwordHelp.close({ id: requestId(req), reason: String(req.body?.reason || ""), ...who(req) })));
+  router.post("/technicians/:id/temporary-password", act("technicianTemporaryPassword", (req) =>
+    passwordHelp.giveTemporaryPassword({ technicianId: requestId(req), checked: req.body?.checked === true, ...who(req) })));
   router.get("/reports", read("reports", (pool, req) => portal.getReports({ pool, days: req.query.days, now: now() })));
   router.get("/services/stats", read("serviceStats", (pool) => portal.getServiceStats({ pool, now: now() })));
   router.get("/prices/medians", read("priceMedians", (pool) => portal.getPriceMedians({ pool })));

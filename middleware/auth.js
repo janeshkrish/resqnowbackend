@@ -15,7 +15,16 @@ function resolveTokenRole(payload) {
   return String(payload?.role || payload?.type || "").trim().toLowerCase();
 }
 
+// A login with a temporary password can do one thing: choose the technician's own password.
 export function verifyTechnician(req, res, next) {
+  return checkTechnician(req, res, next, false);
+}
+
+export function verifyTechnicianChoosingPassword(req, res, next) {
+  return checkTechnician(req, res, next, true);
+}
+
+function checkTechnician(req, res, next, choosingPassword) {
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith("Bearer ")) {
     console.log("[Auth] No token provided");
@@ -29,7 +38,11 @@ export function verifyTechnician(req, res, next) {
       console.log(`[Auth] Forbidden: Expected technician, got ${role || "unknown"}`);
       return res.status(403).json({ error: "Forbidden" });
     }
+    if (payload.pwc && !choosingPassword) {
+      return res.status(403).json({ status: "password_change_required", error: "Choose your new password first." });
+    }
     req.technicianId = payload.id || payload.technicianId;
+    req.technicianMustChangePassword = Boolean(payload.pwc);
     req.technicianEmail = payload.email;
     next();
   } catch (err) {
@@ -91,8 +104,10 @@ export function verifyAdmin(req, res, next) {
   }
 }
 
-export function signTechnicianToken(id, email, authVersion = 0) {
-  return jwt.sign({ id, email, type: "technician", role: "technician", sv: Number(authVersion) }, getJwtSecret(), { expiresIn: "7d" });
+/** mustChangePassword: a login with a temporary password, good for 30 minutes and only to choose a new one. */
+export function signTechnicianToken(id, email, authVersion = 0, { mustChangePassword = false } = {}) {
+  const claims = { id, email, type: "technician", role: "technician", sv: Number(authVersion), ...(mustChangePassword ? { pwc: 1 } : {}) };
+  return jwt.sign(claims, getJwtSecret(), { expiresIn: mustChangePassword ? "30m" : "7d" });
 }
 
 export async function signAdminToken(email) {

@@ -58,17 +58,19 @@ async function rows(pool, sql, params = []) {
 
 /** Counts for the side bar: live jobs, open alerts, waiting applications, payout requests and open complaints. */
 export async function getNavCounts({ pool }) {
-  const [live, alerts, applications, payouts, complaints, prospects] = await Promise.all([
+  const [live, alerts, applications, payouts, complaints, prospects, passwordRequests] = await Promise.all([
     rows(pool, `SELECT COUNT(*) AS n FROM service_requests WHERE LOWER(COALESCE(status, '')) IN (${placeholders(ACTIVE_STATUSES)})`, ACTIVE_STATUSES),
     rows(pool, "SELECT COUNT(*) AS n FROM job_monitoring_alerts WHERE is_active = 1"),
     rows(pool, "SELECT COUNT(*) AS n FROM technicians WHERE LOWER(COALESCE(status, 'pending')) = 'pending'"),
     rows(pool, "SELECT COUNT(*) AS n FROM withdrawal_requests WHERE LOWER(COALESCE(status, 'pending')) IN ('pending', 'processing')"),
     rows(pool, "SELECT COUNT(*) AS n FROM admin_complaints WHERE LOWER(COALESCE(status, 'open')) <> 'resolved'"),
     rows(pool, "SELECT COUNT(*) AS n FROM technician_prospects WHERE stage NOT IN ('joined', 'no', 'dnc')"),
+    rows(pool, "SELECT COUNT(*) AS n FROM technician_password_requests WHERE status = 'open'"),
   ]);
   return {
     live: num(live[0]?.n), alerts: num(alerts[0]?.n), applications: num(applications[0]?.n),
     payouts: num(payouts[0]?.n), complaints: num(complaints[0]?.n), prospects: num(prospects[0]?.n),
+    passwordRequests: num(passwordRequests[0]?.n),
   };
 }
 

@@ -139,7 +139,7 @@ test("users, technicians and admin credential routes are all throttled", async (
     import("../routes/admin.js"),
   ]);
   assert.deepEqual(throttledRoutes(users).sort(), ["/login", "/verify-otp"]);
-  assert.deepEqual(throttledRoutes(technicians), ["/login"]);
+  assert.deepEqual(throttledRoutes(technicians), ["/login", "/me/password"]);
   assert.deepEqual(throttledRoutes(admin), ["/login"]);
 });
 
