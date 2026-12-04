@@ -20,6 +20,7 @@ import { FuelPriceError, getFuelPriceService } from "../services/fuelPriceServic
 import { getServicePrices } from "../services/servicePrices.js";
 import { EvChargingError, getEvChargingService, getFuelStationService } from "../services/evChargingService.js";
 import { getVehiclePhotoService } from "../services/vehiclePhotoService.js";
+import { getMapTileService, MapTileError } from "../services/mapTiles.js";
 
 const router = Router();
 router.use(createAndroidUpdatesRouter());
@@ -303,6 +304,35 @@ router.get("/location-search", locationSearchLimiter, async (req, res) => {
     } catch (error) {
         const normalized = normalizeLocationProviderError(error);
         return res.status(normalized.statusCode).json(normalized.payload);
+    }
+});
+
+// A screenful of map is about 20 tiles, and panning asks for more, so this allows plenty for one person.
+const mapTileLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: Number(process.env.MAP_TILE_RATE_LIMIT_PER_MINUTE || 600),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many map requests. Please try again shortly." },
+});
+
+/**
+ * GET /api/public/map-tiles/:z/:x/:y.png
+ * The live radar's map, from TomTom, with the key kept on the server (services/mapTiles.js).
+ */
+router.get("/map-tiles/:z/:x/:y.png", mapTileLimiter, async (req, res) => {
+    try {
+        const tile = await getMapTileService().tile(req.params);
+        res.set("Content-Type", tile.contentType);
+        res.set("Cache-Control", tile.cacheControl);
+        return res.send(tile.body);
+    } catch (error) {
+        if (error instanceof MapTileError) {
+            if (error.statusCode >= 500) console.warn(`[Map Tiles] ${error.code}`);
+            return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        }
+        console.error("[Map Tiles] Unexpected failure");
+        return res.status(500).json({ error: "The map didn't load. Try again.", code: "map_tiles_failed" });
     }
 });
 
