@@ -64,19 +64,44 @@ export function openFromRanges(openRanges, nowMs) {
   return openRanges.some(([from, to]) => nowMs >= from && nowMs < to);
 }
 
-/** EV details from a TomTom `chargingPark`: plug types, AC/DC and the highest power. */
+const currentOf = (connector) => {
+  const current = String(connector?.currentType || '').toUpperCase();
+  return current.startsWith('AC') ? 'AC' : current === 'DC' ? 'DC' : undefined;
+};
+const powerOf = (connector) => {
+  const power = Number(connector?.ratedPowerKW);
+  return Number.isFinite(power) && power > 0 ? Math.round(power * 10) / 10 : undefined;
+};
+
+/**
+ * EV details from a TomTom `chargingPark`: plug types, AC/DC, the highest power, and each kind
+ * of plug with its own power and how many there are (fastest first), so a driver can see which
+ * plug gives what. A plug TomTom gives no type for is left out of that list.
+ */
 export function chargingFromTomTom(chargingPark) {
-  const connectors = Array.isArray(chargingPark?.connectors) ? chargingPark.connectors : [];
-  const powers = connectors.map((connector) => Number(connector?.ratedPowerKW)).filter((power) => Number.isFinite(power) && power > 0);
-  const types = unique(connectors.map((connector) => {
-    const current = String(connector?.currentType || '').toUpperCase();
-    return current.startsWith('AC') ? 'AC' : current === 'DC' ? 'DC' : null;
-  })).sort();
-  const plugs = unique(connectors.map((connector) => plugFromTomTom(connector?.connectorType)));
+  const list = Array.isArray(chargingPark?.connectors) ? chargingPark.connectors : [];
+  const powers = list.map(powerOf).filter(Boolean);
+  const types = unique(list.map(currentOf)).sort();
+  const plugs = unique(list.map((connector) => plugFromTomTom(connector?.connectorType)));
+  const groups = new Map();
+  for (const connector of list) {
+    const type = plugFromTomTom(connector?.connectorType);
+    if (!type) continue;
+    const kw = powerOf(connector);
+    const current = currentOf(connector);
+    const key = `${type}|${current ?? ''}|${kw ?? ''}`;
+    const group = groups.get(key) ?? { type, current, kw, count: 0 };
+    group.count += 1;
+    groups.set(key, group);
+  }
+  const connectors = [...groups.values()]
+    .map((group) => Object.fromEntries(Object.entries(group).filter(([, value]) => value !== undefined)))
+    .sort((left, right) => (right.kw ?? 0) - (left.kw ?? 0));
   return {
     chargingTypes: types.length ? types : undefined,
     connectorTypes: plugs.length ? plugs : undefined,
     chargingPower: powers.length ? Math.max(...powers) : undefined,
+    connectors: connectors.length ? connectors : undefined,
   };
 }
 

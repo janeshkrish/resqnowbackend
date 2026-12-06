@@ -73,6 +73,7 @@ test('EV chargers come from TomTom with their plugs, power, hours and exact dist
   assert.deepEqual(station.connectorTypes, ['CCS2', 'Type 2']);
   assert.deepEqual(station.chargingTypes, ['AC', 'DC']);
   assert.equal(station.chargingPower, 60);
+  assert.deepEqual(station.connectors, [{ type: 'CCS2', current: 'DC', kw: 60, count: 1 }, { type: 'Type 2', current: 'AC', kw: 22, count: 1 }]);
   assert.deepEqual(station.openingHours, ['08:00-22:00']);
   assert.equal(station.isOpen, true);
   assert.equal(station.phone, '+91 1800 209 5161');
@@ -122,7 +123,25 @@ test('plug names read the way Indian drivers say them', () => {
   assert.equal(plugFromTomTom('GBT20234Part3'), 'GB/T');
   assert.equal(plugFromTomTom('StandardHouseholdCountrySpecific'), 'Home socket');
   assert.equal(plugFromTomTom(''), undefined);
-  assert.deepEqual(chargingFromTomTom(undefined), { chargingTypes: undefined, connectorTypes: undefined, chargingPower: undefined });
+  assert.deepEqual(chargingFromTomTom(undefined), { chargingTypes: undefined, connectorTypes: undefined, chargingPower: undefined, connectors: undefined });
+});
+
+test('each kind of plug keeps its own power and count, fastest first', () => {
+  const { connectors, chargingPower } = chargingFromTomTom({ connectors: [
+    { connectorType: 'IEC62196Type2Outlet', ratedPowerKW: 7.4, currentType: 'AC1' },
+    { connectorType: 'IEC62196Type2CCS', ratedPowerKW: 30, currentType: 'DC' },
+    { connectorType: 'IEC62196Type2CCS', ratedPowerKW: 30, currentType: 'DC' },
+    { connectorType: 'IEC62196Type2CCS', ratedPowerKW: 120, currentType: 'DC' },
+    { connectorType: 'Chademo', currentType: 'DC' },
+    { ratedPowerKW: 50, currentType: 'DC' },
+  ] });
+  assert.equal(chargingPower, 120);
+  assert.deepEqual(connectors, [
+    { type: 'CCS2', current: 'DC', kw: 120, count: 1 },
+    { type: 'CCS2', current: 'DC', kw: 30, count: 2 },
+    { type: 'Type 2', current: 'AC', kw: 7.4, count: 1 },
+    { type: 'CHAdeMO', current: 'DC', count: 1 },
+  ]);
 });
 
 test('opening hours: a daily window, round the clock, and unknown once the times run out', () => {
