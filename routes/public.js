@@ -21,6 +21,8 @@ import { getServicePrices } from "../services/servicePrices.js";
 import { EvChargingError, getEvChargingService, getFuelStationService } from "../services/evChargingService.js";
 import { getVehiclePhotoService } from "../services/vehiclePhotoService.js";
 import { getMapTileService, MapTileError } from "../services/mapTiles.js";
+import { EvTripError, getEvTripService } from "../services/evTripService.js";
+import { EvModelError, getEvModelService } from "../services/evModels.js";
 
 const router = Router();
 router.use(createAndroidUpdatesRouter());
@@ -60,6 +62,13 @@ const evStationsLimiter = rateLimit({
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: "Too many EV charging searches. Please try again shortly." },
+});
+const evTripLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: Number(process.env.EV_TRIP_RATE_LIMIT_PER_MINUTE || 10),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many trip checks. Please try again shortly." },
 });
 
 const vehiclePhotoLimiter = rateLimit({
@@ -432,6 +441,41 @@ router.get("/ev-stations", evStationsLimiter, async (req, res) => {
         }
         console.error("[EV Radar] Error:", error?.message || error);
         return res.status(500).json({ error: "EV charging stations are temporarily unavailable.", code: "ev_search_failed" });
+    }
+});
+
+/**
+ * GET /api/public/ev-models?q=nexon
+ * Car models with battery size, plugs and charging speed, from Open EV Data, for the trip check.
+ */
+router.get("/ev-models", evStationsLimiter, async (req, res) => {
+    try {
+        const result = await getEvModelService().search(req.query.q, req.query.limit);
+        res.set("Cache-Control", "public, max-age=3600");
+        return res.json(result);
+    } catch (error) {
+        if (error instanceof EvModelError) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        console.error("[EV Models] Error:", error?.message || error);
+        return res.status(500).json({ error: "Car models are unavailable right now.", code: "ev_models_failed" });
+    }
+});
+
+/**
+ * POST /api/public/ev-trip
+ * "Will I make it?": the route with live traffic, and charging stops on the way when the
+ * battery won't last (services/evTripService.js). Body: from, to, chargePct, rangeKm,
+ * reservePct, chargeToPct, vehicle { modelId | batteryKWh, plugs, maxDcKW, maxAcKW, kind }.
+ */
+router.post("/ev-trip", evTripLimiter, async (req, res) => {
+    try {
+        const result = await getEvTripService().checkTrip(req.body || {});
+        // Traffic and free chargers change by the minute.
+        res.set("Cache-Control", "no-store");
+        return res.json(result);
+    } catch (error) {
+        if (error instanceof EvTripError) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        console.error("[EV Trip] Error:", error?.message || error);
+        return res.status(500).json({ error: "The trip check didn't work. Try again.", code: "ev_trip_failed" });
     }
 });
 
