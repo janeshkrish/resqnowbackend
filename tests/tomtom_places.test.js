@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createEvChargingService, createFuelStationService, getEvChargingConfig, getFuelStationConfig } from '../services/evChargingService.js';
-import { chargingFromTomTom, openFromRanges, openingFromTomTom, plugFromTomTom } from '../services/tomtomPlaces.js';
+import { chargingFromTomTom, englishOnly, openFromRanges, openingFromTomTom, plugFromTomTom } from '../services/tomtomPlaces.js';
 
 const KEY = 'tomtom-secret-do-not-log';
 const USER = { lat: 11.01684, lng: 76.95583 };
@@ -155,4 +155,13 @@ test('opening hours: a daily window, round the clock, and unknown once the times
   const always = openingFromTomTom({ timeRanges: [{ startTime: { date: '2026-12-04', hour: 0, minute: 0 }, endTime: { date: '2026-12-11', hour: 0, minute: 0 } }] });
   assert.deepEqual(always.openingHours, ['Open 24 hours']);
   assert.deepEqual(openingFromTomTom(undefined), {});
+});
+
+test('names and addresses are kept in English: a town TomTom writes in Hindi script is left out', () => {
+  const hindiTown = '\u0915\u094b\u092f\u0902\u092c\u091f\u0942\u0930';
+  assert.equal(englishOnly(`Cross Cut Road, Tatabad, ${hindiTown} 641002, Tamil Nadu`), 'Cross Cut Road, Tatabad, 641002, Tamil Nadu');
+  assert.equal(englishOnly(`${hindiTown}, Tamil Nadu`), 'Tamil Nadu');
+  assert.equal(englishOnly(hindiTown), undefined);
+  assert.equal(englishOnly('Caf\u00e9 Coffee Day \u2013 R.S. Puram'), 'Caf\u00e9 Coffee Day \u2013 R.S. Puram');
+  assert.equal(englishOnly('  '), undefined);
 });

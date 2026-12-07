@@ -29,6 +29,19 @@ export function plugFromTomTom(value) {
 }
 
 const text = (value) => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
+
+// TomTom sometimes writes a town in Hindi script (Coimbatore in Devanagari) even when asked for English.
+// Those words are dropped, so "Tatabad, <town in Hindi> 641002, Tamil Nadu" reads "Tatabad, 641002, Tamil Nadu".
+const OTHER_SCRIPTS = /[^\u0000-\u024F\u1E00-\u1EFF\u2000-\u20CF\u2100-\u214F]+/gu;
+export function englishOnly(value) {
+  const raw = text(value);
+  if (!raw) return undefined;
+  const parts = raw.split(',')
+    .map((part) => part.replace(OTHER_SCRIPTS, ' ').replace(/\s{2,}/g, ' ').trim())
+    .filter((part) => /[A-Za-z0-9]/.test(part));
+  return parts.length ? parts.join(', ') : undefined;
+}
+
 const unique = (values) => [...new Set(values.filter(Boolean))];
 const two = (n) => String(n).padStart(2, '0');
 
@@ -112,7 +125,7 @@ export function placeFromTomTom(result, kind, { detectBrand, fallbackName }) {
   const lng = Number(result?.position?.lon);
   if (!id || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
   const poi = result.poi || {};
-  const name = text(poi.name) ?? fallbackName;
+  const name = englishOnly(poi.name) ?? fallbackName;
   const brandName = text(poi.brands?.[0]?.name);
   const opening = openingFromTomTom(poi.openingHours);
   return {
@@ -120,7 +133,7 @@ export function placeFromTomTom(result, kind, { detectBrand, fallbackName }) {
     name,
     brand: detectBrand(`${brandName ?? ''} ${name}`, kind),
     stationTypes: kind === 'fuel' ? unique(['petrol', /\bcng\b/i.test(name) ? 'cng' : null]) : undefined,
-    address: text(result.address?.freeformAddress),
+    address: englishOnly(result.address?.freeformAddress),
     latitude: lat,
     longitude: lng,
     providerDistanceMeters: Number.isFinite(Number(result.dist)) ? Math.round(Number(result.dist)) : undefined,
