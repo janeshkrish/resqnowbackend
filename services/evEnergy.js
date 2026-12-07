@@ -39,6 +39,9 @@ export function energyModel({ chargePct, rangeKm, vehicle }) {
   const liftKWh = (estimateWeightKg(vehicle) * G * 1000) / J_PER_KWH;
   return {
     flatKWhPer100Km: round3(flatKWhPer100Km),
+    weightKg: estimateWeightKg(vehicle),
+    uphillEfficiency: UPHILL_EFFICIENCY,
+    downhillEfficiency: DOWNHILL_EFFICIENCY,
     climbKWhPer1000m: round3(liftKWh / UPHILL_EFFICIENCY),
     descentKWhPer1000m: round3(liftKWh * DOWNHILL_EFFICIENCY),
   };

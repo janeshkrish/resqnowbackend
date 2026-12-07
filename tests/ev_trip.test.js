@@ -389,7 +389,11 @@ test('hills come from TomTom’s energy figures for the route, with the dashboar
   const routeCall = fake.calls.find((call) => call.url.includes('/calculateRoute/'));
   assert.equal(routeCall.params.vehicleEngineType, 'electric');
   assert.equal(routeCall.params.constantSpeedConsumptionInkWhPerHundredkm, '50,20');
-  assert.equal(routeCall.params.consumptionInkWhPerkmAltitudeGain, 6.076);
+  assert.equal(routeCall.params.vehicleWeight, 1650);
+  assert.equal(routeCall.params.uphillEfficiency, 0.74);
+  assert.equal(routeCall.params.downhillEfficiency, 0.73);
+  // TomTom refuses the altitude figures together with the efficiencies.
+  assert.equal(routeCall.params.consumptionInkWhPerkmAltitudeGain, undefined);
   assert.deepEqual(routeCall.params.extendedRouteRepresentation, ['distance', 'consumption']);
   assert.deepEqual(routeCall.paramsSerializer, { indexes: null });
   assert.equal(result.energy.hills, true);

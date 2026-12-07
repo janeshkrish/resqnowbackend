@@ -222,8 +222,11 @@ export function createEvTripService({
       Object.assign(params, {
         vehicleEngineType: 'electric',
         constantSpeedConsumptionInkWhPerHundredkm: `50,${energy.flatKWhPer100Km}`,
-        consumptionInkWhPerkmAltitudeGain: energy.climbKWhPer1000m,
-        recuperationInkWhPerkmAltitudeLoss: energy.descentKWhPer1000m,
+        // Hills by weight and drivetrain efficiency. (TomTom took the per-1,000 m altitude figures
+        // but left climbs out of its answers on Indian roads.)
+        vehicleWeight: energy.weightKg,
+        uphillEfficiency: energy.uphillEfficiency,
+        downhillEfficiency: energy.downhillEfficiency,
         extendedRouteRepresentation: ['distance', 'consumption'],
       });
     }
