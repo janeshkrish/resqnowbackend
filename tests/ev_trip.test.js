@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createEvModelService, modelFromOpenEvData } from '../services/evModels.js';
 import { batteryAlongLegs, bestPlug, chargeMinutes, planStops } from '../services/evTripPlanner.js';
 import { createEvTripService, parseTripInput, routeChunks } from '../services/evTripService.js';
+import { energyModel, estimateWeightKg, flatProfile, profileFromProgress } from '../services/evEnergy.js';
 import { distanceMeters } from '../services/liveTrackingContract.js';
 
 const KEY = 'tomtom-trip-secret-do-not-log';
@@ -113,6 +114,43 @@ test('battery along the real legs recomputes the last charge for the real final 
   assert.deepEqual(timeline.map((leg) => [leg.arrivePct, leg.leavePct]), [[15, 80], [15, 62], [10, undefined]]);
 });
 
+test('weight is estimated from the vehicle type and battery, and climbs cost energy for that weight', () => {
+  assert.equal(estimateWeightKg({ kind: 'car', batteryKWh: 30 }), 1500);
+  assert.equal(estimateWeightKg({ kind: 'two-wheeler', batteryKWh: 4 }), 195);
+  const model = energyModel({ chargePct: 50, rangeKm: 100, vehicle: { kind: 'car', batteryKWh: 40 } });
+  // 40 kWh × 50% over 100 km is 20 kWh per 100 km; 1,650 kg lifted 1,000 m is 4.5 kWh.
+  assert.equal(model.flatKWhPer100Km, 20);
+  assert.equal(model.climbKWhPer1000m, 6.076);
+  assert.equal(model.descentKWhPer1000m, 3.282);
+});
+
+test('battery along the route follows TomTom’s figures, whether running totals or per point', () => {
+  const totals = [0, 10, 20, 30].map((km, i) => ({ distanceInMeters: km * 1000, batteryConsumptionInkWh: [0, 2, 6, 7][i] }));
+  const profile = profileFromProgress({ progress: totals, totalKWh: 7, batteryKWh: 40, routeKm: 30 });
+  assert.equal(profile.hills, true);
+  assert.equal(profile.pctAt(10), 5);
+  assert.equal(profile.pctAt(15), 10);
+  assert.equal(profile.totalPct, 17.5);
+  // From km 10, 5% more battery is used by km 15 (half way up the climb), 10% by km 20.
+  assert.equal(profile.kmAfter(10, 5), 15);
+  assert.equal(profile.kmAfter(10, 10), 20);
+  const perPoint = [0, 10, 20, 30].map((km, i) => ({ distanceInMeters: km * 1000, batteryConsumptionInkWh: [0, 2, 4, 1][i] }));
+  assert.equal(profileFromProgress({ progress: perPoint, totalKWh: 7, batteryKWh: 40, routeKm: 30 }).pctAt(20), 15);
+  assert.equal(profileFromProgress({ progress: totals, totalKWh: 50, batteryKWh: 40, routeKm: 30 }), null);
+  assert.equal(flatProfile(0.5, 100).kmAfter(20, 10), 40);
+});
+
+test('a climb can turn a trip that looks direct into one that needs a stop', () => {
+  const candidates = [candidate('A', 60, [ccs(60)])];
+  const flat = planStops({ routeKm: 100, candidates, vehicle: car, chargePct: 70, rangeKm: 140, reservePct: 10, chargeToPct: 80 });
+  assert.equal(flat.status, 'direct');
+  // The same road with a climb after km 60 that takes 15% more battery.
+  const hilly = { hills: true, pctAt: (km) => km * 0.5 + (km > 60 ? Math.min(15, (km - 60) * 0.375) : 0), totalPct: 65, kmAfter: () => 0 };
+  const plan = planStops({ routeKm: 100, candidates, vehicle: car, chargePct: 70, rangeKm: 140, reservePct: 10, chargeToPct: 80, profile: hilly });
+  assert.equal(plan.status, 'stops');
+  assert.deepEqual(plan.stops.map((stop) => [stop.id, stop.arrivePct, stop.leavePct]), [['A', 40, 45]]);
+});
+
 test('trip input is checked before anything is looked up', () => {
   const ok = { from: START, to: atKm(100), chargePct: 60, rangeKm: 200, reservePct: 10, chargeToPct: 80, vehicle: { batteryKWh: 30, plugs: ['CCS2', 'Bogus'] } };
   assert.deepEqual(parseTripInput(ok).vehicle.plugs, ['CCS2']);
@@ -123,6 +161,9 @@ test('trip input is checked before anything is looked up', () => {
   bad({ reservePct: 30, chargeToPct: 25 });
   bad({ vehicle: { plugs: ['CCS2'] } }, 'ev_trip_vehicle_required');
   bad({ vehicle: { batteryKWh: 30, plugs: [] } }, 'ev_trip_vehicle_required');
+  // A two-wheeler's own charger sets its charging speed, so it is needed.
+  bad({ vehicle: { kind: 'two-wheeler', batteryKWh: 3.7, plugs: ['Home socket'] } }, 'ev_trip_charge_time_required');
+  assert.equal(parseTripInput({ ...ok, vehicle: { kind: 'two-wheeler', batteryKWh: 3.7, plugs: ['Home socket'], maxAcKW: 0.75 } }).vehicle.maxAcKW, 0.75);
 });
 
 test('the route is searched in pieces that each start where the last ended', () => {
@@ -158,7 +199,7 @@ const CHARGERS = [
   tomtomCharger('D', 200, [{ connectorType: 'IEC62196Type2CCS', ratedPowerKW: 60, currentType: 'DC' }]),
 ];
 
-function fakeTomTom({ routeFails, searchStatus = () => 200, searchEmpty = () => false, availability = {} } = {}) {
+function fakeTomTom({ routeFails, searchStatus = () => 200, searchEmpty = () => false, availability = {}, hillKWhAt, refuseEnergy } = {}) {
   const calls = [];
   const searching = { now: 0, most: 0 };
   const http = {
@@ -176,9 +217,32 @@ function fakeTomTom({ routeFails, searchStatus = () => 200, searchEmpty = () => 
           const [lat, lng] = pair.split(',').map(Number);
           return { lat, lng };
         });
+        const electric = config.params.vehicleEngineType === 'electric';
+        if (electric && refuseEnergy) return { status: 400, data: { detailedError: { code: 'BAD_INPUT', message: 'consumption' } } };
         const legs = legsFor(path);
         const sum = (key) => legs.reduce((total, leg) => total + leg.summary[key], 0);
-        return { status: 200, data: { routes: [{ summary: { lengthInMeters: sum('lengthInMeters'), travelTimeInSeconds: sum('travelTimeInSeconds'), trafficDelayInSeconds: sum('trafficDelayInSeconds') }, legs }] } };
+        const summary = { lengthInMeters: sum('lengthInMeters'), travelTimeInSeconds: sum('travelTimeInSeconds'), trafficDelayInSeconds: sum('trafficDelayInSeconds') };
+        let progress;
+        if (electric && hillKWhAt) {
+          // Energy at each point: the flat rate asked for, plus the climbs up to that point.
+          const flat = Number(config.params.constantSpeedConsumptionInkWhPerHundredkm.split(',')[1]) / 100;
+          const used = (km, absKm) => flat * km + hillKWhAt(absKm);
+          progress = [];
+          let along = 0;
+          legs.forEach((leg, index) => {
+            const startAlong = along;
+            leg.points.forEach((point, i) => {
+              if (index > 0 && i === 0) return;
+              const km = startAlong + (i / (leg.points.length - 1)) * (leg.summary.lengthInMeters / 1000);
+              progress.push({ pointIndex: progress.length, distanceInMeters: Math.round(km * 1000), batteryConsumptionInkWh: used(km, kmOf({ lat: point.latitude, lng: point.longitude })) });
+            });
+            along += leg.summary.lengthInMeters / 1000;
+            const endPoint = leg.points.at(-1);
+            leg.summary.batteryConsumptionInkWh = used(along, kmOf({ lat: endPoint.latitude, lng: endPoint.longitude })) - used(startAlong, kmOf({ lat: leg.points[0].latitude, lng: leg.points[0].longitude }));
+          });
+          summary.batteryConsumptionInkWh = progress.at(-1).batteryConsumptionInkWh;
+        }
+        return { status: 200, data: { routes: [{ summary, legs, progress }] } };
       }
       if (config.url.includes('/searchAlongRoute/')) {
         const status = searchStatus(config);
@@ -315,6 +379,52 @@ test('if TomTom wants words in the search, it uses the category name', async () 
   const result = await svc.checkTrip(trip());
   assert.equal(result.status, 'stops');
   assert.ok(fake.calls.some((call) => call.url.endsWith('/searchAlongRoute/electric%20vehicle%20station.json')));
+});
+
+test('hills come from TomTom’s energy figures for the route, with the dashboard rate as the base', async () => {
+  // A 300 km road climbing between km 100 and 140 (4 kWh more).
+  const fake = fakeTomTom({ hillKWhAt: (km) => Math.max(0, Math.min(4, (km - 100) * 0.1)) });
+  const { svc } = service(fake);
+  const result = await svc.checkTrip(trip());
+  const routeCall = fake.calls.find((call) => call.url.includes('/calculateRoute/'));
+  assert.equal(routeCall.params.vehicleEngineType, 'electric');
+  assert.equal(routeCall.params.constantSpeedConsumptionInkWhPerHundredkm, '50,20');
+  assert.equal(routeCall.params.consumptionInkWhPerkmAltitudeGain, 6.076);
+  assert.deepEqual(routeCall.params.extendedRouteRepresentation, ['distance', 'consumption']);
+  assert.deepEqual(routeCall.paramsSerializer, { indexes: null });
+  assert.equal(result.energy.hills, true);
+  assert.equal(result.energy.weightKg, 1650);
+  // 4 kWh of a 40 kWh battery: hills add 10%.
+  assert.equal(result.energy.hillsPct, 10);
+  assert.equal(result.status, 'stops');
+  // The planned battery reflects the climb: the stops leave with more than on a flat road.
+  const flatResult = await service(fakeTomTom()).svc.checkTrip(trip());
+  assert.equal(flatResult.energy.hills, false);
+  const sumLeave = (r) => r.stops.reduce((total, stop) => total + stop.leavePct, 0);
+  assert.ok(sumLeave(result) > sumLeave(flatResult), `${sumLeave(result)} vs ${sumLeave(flatResult)}`);
+});
+
+test('if TomTom refuses the energy figures, the trip is checked at the dashboard rate', async () => {
+  const fake = fakeTomTom({ refuseEnergy: true });
+  const { svc, warnings } = service(fake);
+  const result = await svc.checkTrip(trip());
+  assert.equal(result.status, 'stops');
+  assert.equal(result.energy.hills, false);
+  assert.equal(result.energy.hillsPct, undefined);
+  assert.ok(warnings.some((w) => w.includes('energy model')));
+  assert.ok(!warnings.join(' ').includes(KEY));
+});
+
+test('the answer flags a fast road, charging past 80% without a known curve, and unknown AC speed', async () => {
+  const { svc } = service(fakeTomTom());
+  // The fake road runs at 60 km/h, the fast-road line.
+  const result = await svc.checkTrip(trip({ chargeToPct: 90 }));
+  assert.equal(result.avgSpeedKmh, 61);
+  assert.ok(result.notes.includes('fast_road'));
+  assert.ok(result.notes.includes('no_curve'));
+  assert.ok(!result.notes.includes('ac_rate_unknown'));
+  const slow = await service(fakeTomTom(), { config: { tomtomKey: KEY, maxDetourSeconds: 900, maxSearches: 12, maxSearchPoints: 400, timeoutMs: 5000, fastRoadKmh: 80 } }).svc.checkTrip(trip());
+  assert.ok(!slow.notes.includes('fast_road'));
 });
 
 test('if TomTom refuses the plug filter, chargers are searched without it', async () => {

@@ -5,6 +5,8 @@
 // That figure already reflects the car, the battery's health and how it has been driven, so it
 // is used as is instead of a generic consumption model.
 
+import { flatProfile } from './evEnergy.js';
+
 const AC_ONLY_PLUGS = new Set(['Type 1', 'Type 2', 'Type 3', 'Home socket', 'Industrial socket']);
 const DC_ONLY_PLUGS = new Set(['CCS2', 'CCS1', 'CHAdeMO', 'Tesla']);
 const STEP_PCT = 0.5;
@@ -80,23 +82,27 @@ export function chargeMinutes(fromPct, toPct, plug, vehicle) {
  * stops are preferred to four that save no time. `stopMinutes` only steers the choice; it isn't
  * added to the times shown. When the destination is out of reach, the plan goes to the charger
  * that takes the car furthest, and says where the battery reaches the reserve from there.
+ *
+ * `profile` gives the battery used from the start to each km of the route (with hills, from
+ * TomTom); without it, the dashboard's flat rate is used. Detours off the road use the flat rate.
  */
-export function planStops({ routeKm, candidates, vehicle, chargePct, rangeKm, reservePct, chargeToPct, stopMinutes = 0 }) {
+export function planStops({ routeKm, candidates, vehicle, chargePct, rangeKm, reservePct, chargeToPct, stopMinutes = 0, profile }) {
   const use = pctPerKm({ chargePct, rangeKm });
+  const P = profile || flatProfile(use, routeKm);
   const usable = (candidates || [])
     .map((candidate) => ({ ...candidate, plug: bestPlug(candidate.connectors, vehicle) }))
     .filter((candidate) => candidate.plug && candidate.offsetKm > 0 && candidate.offsetKm < routeKm)
     .sort((left, right) => left.offsetKm - right.offsetKm);
 
-  if (chargePct - routeKm * use >= reservePct) {
-    return { status: 'direct', stops: [], arrivePct: round1(chargePct - routeKm * use) };
+  if (chargePct - P.totalPct >= reservePct) {
+    return { status: 'direct', stops: [], arrivePct: round1(chargePct - P.totalPct) };
   }
 
   // Battery used from leaving one place to arriving at a charger, counting half of each detour
   // on the way off the road and half on the way back.
   const offRoad = (node) => (node.detourKm || 0) / 2;
-  const between = (from, to) => (offRoad(from) + (to.offsetKm - from.offsetKm) + offRoad(to)) * use;
-  const toFinish = (from) => (offRoad(from) + (routeKm - from.offsetKm)) * use;
+  const between = (from, to) => (offRoad(from) + offRoad(to)) * use + P.pctAt(to.offsetKm) - P.pctAt(from.offsetKm);
+  const toFinish = (from) => offRoad(from) * use + P.totalPct - P.pctAt(from.offsetKm);
 
   // best[i]: the quickest way to arrive at charger i: { cost, arrivePct, prev, stops }, prev -1 = home.
   const best = new Array(usable.length).fill(null);
@@ -154,20 +160,21 @@ export function planStops({ routeKm, candidates, vehicle, chargePct, rangeKm, re
     if (!best[i]) continue;
     const leavePct = Math.max(best[i].arrivePct, chargeToPct);
     const backOnRoute = leavePct - offRoad(usable[i]) * use;
-    const reachKm = usable[i].offsetKm + (backOnRoute - reservePct) / use;
+    const reachKm = P.kmAfter(usable[i].offsetKm, backOnRoute - reservePct);
     if (!furthest || reachKm > furthest.reachKm + 1e-9 || (Math.abs(reachKm - furthest.reachKm) <= 1e-9 && best[i].cost < best[furthest.at].cost)) {
       furthest = { at: i, reachKm, leavePct, backOnRoute };
     }
   }
-  if (!furthest || furthest.reachKm <= (chargePct - reservePct) / use) {
-    return { status: 'unreachable', stops: [], reserveAtKm: round1(Math.max(0, (chargePct - reservePct) / use)), runsOutAtKm: round1(chargePct / use) };
+  const homeReachKm = P.kmAfter(0, chargePct - reservePct);
+  if (!furthest || furthest.reachKm <= homeReachKm) {
+    return { status: 'unreachable', stops: [], reserveAtKm: round1(Math.max(0, homeReachKm)), runsOutAtKm: round1(P.kmAfter(0, chargePct)) };
   }
   const { at, leavePct, backOnRoute } = furthest;
   return {
     status: 'unreachable',
     stops: stopsTo(at, leavePct, chargeMinutes(best[at].arrivePct, leavePct, usable[at].plug, vehicle)),
     reserveAtKm: round1(furthest.reachKm),
-    runsOutAtKm: round1(usable[at].offsetKm + backOnRoute / use),
+    runsOutAtKm: round1(P.kmAfter(usable[at].offsetKm, backOnRoute)),
   };
 }
 
@@ -176,12 +183,14 @@ export function planStops({ routeKm, candidates, vehicle, chargePct, rangeKm, re
  * (which includes the detour to each charger). Stops keep their planned charge target, except the
  * last, which charges for what the final leg really needs.
  */
-export function batteryAlongLegs({ legsKm, stops, vehicle, chargePct, rangeKm, reservePct }) {
+export function batteryAlongLegs({ legsKm, legsPct, stops, vehicle, chargePct, rangeKm, reservePct }) {
   const use = pctPerKm({ chargePct, rangeKm });
+  // Battery each leg uses: TomTom's figure with hills when there is one, else distance at the flat rate.
+  const legUse = (index) => (Number.isFinite(legsPct?.[index]) ? legsPct[index] : (legsKm[index] ?? 0) * use);
   let pct = chargePct;
   const timeline = [];
   legsKm.forEach((km, index) => {
-    const arrivePct = pct - km * use;
+    const arrivePct = pct - legUse(index);
     const stop = stops[index];
     if (!stop) {
       timeline.push({ arrivePct: round1(arrivePct) });
@@ -189,7 +198,7 @@ export function batteryAlongLegs({ legsKm, stops, vehicle, chargePct, rangeKm, r
     }
     const last = index === stops.length - 1;
     // The last charge covers what the final leg needs, even a little past the usual target.
-    const target = last ? (legsKm[index + 1] ?? 0) * use + reservePct : stop.leavePct;
+    const target = last ? legUse(index + 1) + reservePct : stop.leavePct;
     const leavePct = Math.min(100, Math.max(arrivePct, target));
     timeline.push({ arrivePct: round1(arrivePct), leavePct: round1(leavePct), chargeMinutes: chargeMinutes(arrivePct, leavePct, stop.plug, vehicle) });
     pct = leavePct;

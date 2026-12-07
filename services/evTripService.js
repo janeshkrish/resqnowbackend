@@ -2,6 +2,7 @@ import axios from 'axios';
 import { distanceMeters } from './liveTrackingContract.js';
 import { getEvModelService } from './evModels.js';
 import { batteryAlongLegs, pctPerKm, planStops } from './evTripPlanner.js';
+import { energyModel, estimateWeightKg, flatProfile, profileFromProgress } from './evEnergy.js';
 import { detectBrand } from './evChargingService.js';
 import { placeFromTomTom, plugFromTomTom } from './tomtomPlaces.js';
 
@@ -64,6 +65,9 @@ export function getEvTripConfig(env = process.env) {
     // Minutes a stop costs beyond charging (parking, plugging in, paying), used only to prefer
     // fewer stops when choosing; never added to the times shown.
     stopMinutes: bounded(env.EV_TRIP_STOP_MINUTES, 5, 0, 30),
+    // A route averaging at least this speed (km/h, without traffic hold-ups) is called a fast
+    // road, where the battery drains faster than the dashboard's range suggests.
+    fastRoadKmh: bounded(env.EV_TRIP_FAST_ROAD_KMH, 60, 30, 150),
   };
 }
 
@@ -109,6 +113,11 @@ export function parseTripInput(body = {}) {
   if (input.chargeToPct <= input.reservePct) fail('Charge up to must be more than the battery you want to arrive with.');
   if (!input.vehicle.modelId && !input.vehicle.batteryKWh) fail('Pick your car or enter its battery size.', 'ev_trip_vehicle_required');
   if (!input.vehicle.modelId && !plugs.length) fail('Pick the plug your car uses.', 'ev_trip_vehicle_required');
+  // A two-wheeler charges through its own small charger, far slower than the charging point;
+  // without its speed every charge time would be wrong.
+  if (input.vehicle.kind === 'two-wheeler' && !input.vehicle.modelId && !input.vehicle.maxAcKW) {
+    fail('Pick how long a full charge takes at home.', 'ev_trip_charge_time_required');
+  }
   return input;
 }
 
@@ -140,6 +149,20 @@ export function routeChunks(points, chunkKm) {
   return chunks;
 }
 
+/**
+ * Battery % used along the route: TomTom's point-by-point figures with hills when it gave them;
+ * else its route total spread evenly; else the dashboard's flat rate.
+ */
+export function profileFor(base, batteryKWh, use) {
+  if (base.energyKWh !== undefined && batteryKWh > 0) {
+    const detailed = profileFromProgress({ progress: base.progress, totalKWh: base.energyKWh, batteryKWh, routeKm: base.km });
+    if (detailed) return detailed;
+    const totalPct = (base.energyKWh / batteryKWh) * 100;
+    if (base.km > 0 && totalPct > 0) return { ...flatProfile(totalPct / base.km, base.km), hills: true };
+  }
+  return flatProfile(use, base.km);
+}
+
 /** Runs `task` on each item, at most `atOnce` at a time, keeping the order of the items. */
 export async function inTurns(items, atOnce, task) {
   const results = new Array(items.length);
@@ -165,12 +188,14 @@ function pointAtKm(points, km) {
 
 export function createEvTripService({
   http = axios,
-  config = getEvTripConfig(),
+  config: given = getEvTripConfig(),
   models = getEvModelService(),
   now = Date.now,
   warn = console.warn,
   wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
+  // Any setting not given takes its usual value.
+  const config = { ...getEvTripConfig({}), ...given };
   async function call(request, label) {
     try {
       return await http.request({ timeout: config.timeoutMs, validateStatus: () => true, headers: { Accept: 'application/json' }, ...request });
@@ -180,31 +205,59 @@ export function createEvTripService({
     }
   }
 
-  async function route(stops, travelMode) {
+  async function routeOnce(stops, travelMode, energy) {
     const path = stops.map((stop) => `${stop.lat},${stop.lng}`).join(':');
-    const response = await call({
+    const params = {
+      key: config.tomtomKey,
+      traffic: true,
+      departAt: 'now',
+      routeType: 'fastest',
+      travelMode,
+      computeTravelTimeFor: 'all',
+      routeRepresentation: 'polyline',
+    };
+    if (energy) {
+      // TomTom's electric consumption model: the dashboard's flat rate, plus hills from its own
+      // elevation data, reported for every point along the route.
+      Object.assign(params, {
+        vehicleEngineType: 'electric',
+        constantSpeedConsumptionInkWhPerHundredkm: `50,${energy.flatKWhPer100Km}`,
+        consumptionInkWhPerkmAltitudeGain: energy.climbKWhPer1000m,
+        recuperationInkWhPerkmAltitudeLoss: energy.descentKWhPer1000m,
+        extendedRouteRepresentation: ['distance', 'consumption'],
+      });
+    }
+    return call({
       method: 'GET',
       url: `${TOMTOM_ROUTE_URL}/${path}/json`,
-      params: {
-        key: config.tomtomKey,
-        traffic: true,
-        departAt: 'now',
-        routeType: 'fastest',
-        travelMode,
-        computeTravelTimeFor: 'all',
-        routeRepresentation: 'polyline',
-      },
+      params,
+      paramsSerializer: { indexes: null },
     }, 'route');
+  }
+
+  async function route(stops, travelMode, energy) {
+    let response = await routeOnce(stops, travelMode, energy);
+    let withEnergy = Boolean(energy);
+    if (energy && response?.status === 400 && !['NO_ROUTE_FOUND', 'MAP_MATCHING_FAILURE'].includes(response.data?.detailedError?.code)) {
+      // If TomTom won't take the energy figures, the trip is still checked at the dashboard's rate.
+      warn(`[EV Trip] TomTom refused the energy model (${response.data?.detailedError?.code || 400}); using the flat rate.`);
+      response = await routeOnce(stops, travelMode, null);
+      withEnergy = false;
+    }
     const found = response?.status === 200 ? response.data?.routes?.[0] : null;
     if (found?.summary && Array.isArray(found.legs)) {
+      const kwh = (value) => (withEnergy && Number.isFinite(value) ? value : undefined);
       return {
         km: found.summary.lengthInMeters / 1000,
         minutes: found.summary.travelTimeInSeconds / 60,
         delayMinutes: (found.summary.trafficDelayInSeconds || 0) / 60,
+        energyKWh: kwh(found.summary.batteryConsumptionInkWh),
+        progress: withEnergy && Array.isArray(found.progress) ? found.progress : undefined,
         legs: found.legs.map((leg) => ({
           km: leg.summary.lengthInMeters / 1000,
           minutes: leg.summary.travelTimeInSeconds / 60,
           delayMinutes: (leg.summary.trafficDelayInSeconds || 0) / 60,
+          energyKWh: kwh(leg.summary.batteryConsumptionInkWh),
         })),
         points: found.legs.flatMap((leg) => (leg.points || []).map((p) => ({ lat: p.latitude, lng: p.longitude }))),
       };
@@ -330,9 +383,11 @@ export function createEvTripService({
     if (!vehicle.plugs.length) fail('Pick the plug your car uses.', 'ev_trip_vehicle_required');
     const travelMode = vehicle.kind === 'two-wheeler' ? 'motorcycle' : 'car';
     const startedAt = now();
-    const base = await route([input.from, input.to], travelMode);
+    const energy = vehicle.batteryKWh ? energyModel({ chargePct: input.chargePct, rangeKm: input.rangeKm, vehicle }) : null;
+    const base = await route([input.from, input.to], travelMode, energy);
     const use = pctPerKm(input);
-    const trip = { ...input, vehicle };
+    const profile = profileFor(base, vehicle.batteryKWh, use);
+    const trip = { ...input, vehicle, profile };
 
     let plan = planStops({ ...trip, routeKm: base.km, candidates: [], stopMinutes: config.stopMinutes });
     let searched = 0;
@@ -361,8 +416,9 @@ export function createEvTripService({
     let stops = plan.stops;
     let arrivePct = plan.arrivePct;
     if (plan.status === 'stops') {
-      final = await route([input.from, ...stops.map((stop) => ({ lat: stop.lat, lng: stop.lng })), input.to], travelMode);
-      const timeline = batteryAlongLegs({ ...trip, legsKm: final.legs.map((leg) => leg.km), stops });
+      final = await route([input.from, ...stops.map((stop) => ({ lat: stop.lat, lng: stop.lng })), input.to], travelMode, energy);
+      const legsPct = final.legs.map((leg) => (leg.energyKWh !== undefined ? (leg.energyKWh / vehicle.batteryKWh) * 100 : undefined));
+      const timeline = batteryAlongLegs({ ...trip, legsKm: final.legs.map((leg) => leg.km), legsPct, stops });
       stops = stops.map((stop, index) => ({ ...stop, ...timeline[index] }));
       arrivePct = timeline[timeline.length - 1].arrivePct;
     }
@@ -372,6 +428,12 @@ export function createEvTripService({
     const driveMinutes = Math.round(final.minutes);
     const totalMinutes = driveMinutes + chargeMinutes;
     const reachable = plan.status !== 'unreachable';
+    const movingHours = (base.minutes - base.delayMinutes) / 60;
+    const avgSpeedKmh = movingHours > 0 ? Math.round(base.km / movingHours) : undefined;
+    const notes = [];
+    if (avgSpeedKmh >= config.fastRoadKmh) notes.push('fast_road');
+    if (!vehicle.curve && stops.some((stop) => stop.plug.current === 'DC' && stop.leavePct > 80)) notes.push('no_curve');
+    if (!vehicle.maxAcKW && stops.some((stop) => stop.plug.current === 'AC')) notes.push('ac_rate_unknown');
     return {
       status: plan.status,
       checkedAt: new Date(startedAt).toISOString(),
@@ -408,6 +470,14 @@ export function createEvTripService({
       runsOutAt: reachable ? undefined : pointAtKm(base.points, plan.runsOutAtKm),
       chargersSearched: plan.status === 'direct' ? undefined : searched,
       chargersFound: found,
+      avgSpeedKmh,
+      // Hills: the extra battery the climbs take on this route (negative when it's mostly downhill).
+      energy: {
+        hills: profile.hills,
+        hillsPct: profile.hills ? Math.round((profile.totalPct - base.km * use) * 10) / 10 : undefined,
+        weightKg: profile.hills ? estimateWeightKg(vehicle) : undefined,
+      },
+      notes,
       route: thin(final.points, MAX_ROUTE_POINTS_OUT).map((p) => [Number(p.lat.toFixed(5)), Number(p.lng.toFixed(5))]),
       sources: { route: 'TomTom', chargers: plan.status === 'direct' ? undefined : 'TomTom', specs: input.vehicle.modelId && vehicle.name ? 'Open EV Data' : undefined },
     };
