@@ -17,6 +17,8 @@ export const TOMTOM_ROUTE_URL = 'https://api.tomtom.com/routing/1/calculateRoute
 export const TOMTOM_ALONG_ROUTE_URL = 'https://api.tomtom.com/search/2/searchAlongRoute';
 export const TOMTOM_AVAILABILITY_URL = 'https://api.tomtom.com/search/2/chargingAvailability.json';
 const EV_STATION_CATEGORY = '7309';
+const EV_STATION_CATEGORY_NAME = 'electric vehicle station';
+const SEARCHES_AT_ONCE = 2;
 // The car plugs the app offers, as TomTom's connector names for the along-route search.
 const TOMTOM_CONNECTORS = {
   CCS2: ['IEC62196Type2CCS'],
@@ -57,6 +59,8 @@ export function getEvTripConfig(env = process.env) {
     // Route points sent with each along-route search.
     maxSearchPoints: Math.round(bounded(env.EV_TRIP_SEARCH_POINTS, 400, 20, 2000)),
     timeoutMs: Math.round(bounded(env.EV_TRIP_TIMEOUT_MS, 10_000, 2_000, 30_000)),
+    // How long to wait before trying a search again when TomTom says too many requests.
+    retryAfterMs: Math.round(bounded(env.EV_TRIP_RETRY_AFTER_MS, 1_000, 0, 10_000)),
   };
 }
 
@@ -133,6 +137,21 @@ export function routeChunks(points, chunkKm) {
   return chunks;
 }
 
+/** Runs `task` on each item, at most `atOnce` at a time, keeping the order of the items. */
+export async function inTurns(items, atOnce, task) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await task(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(atOnce, items.length) }, worker));
+  return results;
+}
+
 /** The point `km` along the route. */
 function pointAtKm(points, km) {
   const along = cumulativeKm(points);
@@ -141,7 +160,14 @@ function pointAtKm(points, km) {
   return { lat: Number(at.lat.toFixed(5)), lng: Number(at.lng.toFixed(5)) };
 }
 
-export function createEvTripService({ http = axios, config = getEvTripConfig(), models = getEvModelService(), now = Date.now, warn = console.warn } = {}) {
+export function createEvTripService({
+  http = axios,
+  config = getEvTripConfig(),
+  models = getEvModelService(),
+  now = Date.now,
+  warn = console.warn,
+  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
   async function call(request, label) {
     try {
       return await http.request({ timeout: config.timeoutMs, validateStatus: () => true, headers: { Accept: 'application/json' }, ...request });
@@ -188,6 +214,14 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
     throw new EvTripError('Couldn’t get the route right now. Try again.', 502, 'ev_trip_route_failed');
   }
 
+  /** A TomTom search call that waits and tries once more if TomTom says too many requests. */
+  async function callPaced(request, label) {
+    const response = await call(request, label);
+    if (response?.status !== 429) return response;
+    await wait(config.retryAfterMs);
+    return call(request, label);
+  }
+
   async function chargersAlong(chunk, plugs) {
     const params = {
       key: config.tomtomKey,
@@ -200,9 +234,9 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
       view: 'IN',
     };
     const connectorSet = plugs.flatMap((plug) => TOMTOM_CONNECTORS[plug] || []).join(',');
-    const request = (extra) => call({
+    const request = (extra, query = '') => callPaced({
       method: 'POST',
-      url: `${TOMTOM_ALONG_ROUTE_URL}/${encodeURIComponent('EV charging station')}.json`,
+      url: `${TOMTOM_ALONG_ROUTE_URL}/${encodeURIComponent(query)}.json`,
       params: { ...params, ...extra },
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       data: { route: { points: thin(chunk.points, config.maxSearchPoints).map((p) => ({ lat: p.lat, lon: p.lng })) } },
@@ -214,6 +248,8 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
     if (connectorSet && (response?.status === 400 || (response?.status === 200 && !resultsOf(response).length))) {
       response = await request({});
     }
+    // Searching by category alone needs no words; if TomTom insists on some, use the category's own name.
+    if (response?.status === 400) response = await request({}, EV_STATION_CATEGORY_NAME);
     if (response?.status !== 200) {
       if (response) warn(`[EV Trip] TomTom along-route search failed (${response.status}).`);
       return null;
@@ -305,7 +341,7 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
       const windowKm = (input.chargeToPct - input.reservePct) / use;
       const chunkKm = Math.max(windowKm / 2, base.km / config.maxSearches);
       const chunks = routeChunks(base.points, chunkKm).slice(0, config.maxSearches);
-      const results = await Promise.all(chunks.map((chunk) => chargersAlong(chunk, vehicle.plugs)));
+      const results = await inTurns(chunks, SEARCHES_AT_ONCE, (chunk) => chargersAlong(chunk, vehicle.plugs));
       searched = results.filter(Boolean).length;
       searchFailed = searched === 0;
       found = new Set(results.filter(Boolean).flatMap((result) => result.found)).size;

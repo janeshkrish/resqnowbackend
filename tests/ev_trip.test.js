@@ -132,9 +132,16 @@ const CHARGERS = [
 
 function fakeTomTom({ routeFails, searchStatus = () => 200, searchEmpty = () => false, availability = {} } = {}) {
   const calls = [];
+  const searching = { now: 0, most: 0 };
   const http = {
     async request(config) {
       calls.push(config);
+      if (config.url.includes('/searchAlongRoute/')) {
+        searching.now += 1;
+        searching.most = Math.max(searching.most, searching.now);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        searching.now -= 1;
+      }
       if (config.url.includes('/calculateRoute/')) {
         if (routeFails) return { status: 400, data: { detailedError: { code: routeFails } } };
         const path = config.url.split('/calculateRoute/')[1].replace('/json', '').split(':').map((pair) => {
@@ -167,7 +174,7 @@ function fakeTomTom({ routeFails, searchStatus = () => 200, searchEmpty = () => 
       throw new Error(`unexpected ${config.url}`);
     },
   };
-  return { http, calls };
+  return { http, calls, searching };
 }
 
 const trip = (patch = {}) => ({
@@ -251,6 +258,35 @@ test('a long trip finds chargers along the route, re-routes through them and sho
   assert.equal(result.totalMinutes, result.driveMinutes + 53);
   assert.equal(result.chargersSearched, 5);
   assert.equal(result.chargersFound, CHARGERS.length);
+  // Chargers are found by category alone, not by words in their name, and TomTom is asked two at a time.
+  for (const search of searches) assert.ok(search.url.endsWith('/searchAlongRoute/.json'), search.url);
+  assert.equal(fake.searching.most, 2);
+});
+
+test('if TomTom says too many requests, the search waits and tries once more', async () => {
+  const refused = new Set();
+  const fake = fakeTomTom({
+    searchStatus: (config) => {
+      const key = JSON.stringify([config.data.route.points[0], config.params.connectorSet ?? null]);
+      if (refused.has(key)) return 200;
+      refused.add(key);
+      return 429;
+    },
+  });
+  const waits = [];
+  const { svc } = service(fake, { config: { tomtomKey: KEY, maxDetourSeconds: 900, maxSearches: 12, maxSearchPoints: 400, timeoutMs: 5000, retryAfterMs: 1000 }, wait: async (ms) => { waits.push(ms); } });
+  const result = await svc.checkTrip(trip());
+  assert.equal(result.status, 'stops');
+  assert.deepEqual(result.stops.map((stop) => stop.id), ['tomtom:A', 'tomtom:D']);
+  assert.ok(waits.length >= 5 && waits.every((ms) => ms === 1000), JSON.stringify(waits));
+});
+
+test('if TomTom wants words in the search, it uses the category name', async () => {
+  const fake = fakeTomTom({ searchStatus: (config) => (config.url.endsWith('/searchAlongRoute/.json') ? 400 : 200) });
+  const { svc } = service(fake);
+  const result = await svc.checkTrip(trip());
+  assert.equal(result.status, 'stops');
+  assert.ok(fake.calls.some((call) => call.url.endsWith('/searchAlongRoute/electric%20vehicle%20station.json')));
 });
 
 test('if TomTom refuses the plug filter, chargers are searched without it', async () => {
