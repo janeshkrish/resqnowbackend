@@ -130,7 +130,7 @@ const CHARGERS = [
   tomtomCharger('D', 200, [{ connectorType: 'IEC62196Type2CCS', ratedPowerKW: 60, currentType: 'DC' }]),
 ];
 
-function fakeTomTom({ routeFails, searchStatus = () => 200, availability = {} } = {}) {
+function fakeTomTom({ routeFails, searchStatus = () => 200, searchEmpty = () => false, availability = {} } = {}) {
   const calls = [];
   const http = {
     async request(config) {
@@ -148,6 +148,7 @@ function fakeTomTom({ routeFails, searchStatus = () => 200, availability = {} } 
       if (config.url.includes('/searchAlongRoute/')) {
         const status = searchStatus(config);
         if (status !== 200) return { status, data: {} };
+        if (searchEmpty(config)) return { status: 200, data: { results: [] } };
         const points = config.data.route.points;
         const from = kmOf({ lat: points[0].lat, lng: points[0].lon });
         const to = kmOf({ lat: points.at(-1).lat, lng: points.at(-1).lon });
@@ -221,8 +222,10 @@ test('a long trip finds chargers along the route, re-routes through them and sho
   const { svc } = service(fake);
   const result = await svc.checkTrip(trip());
 
-  const searches = fake.calls.filter((call) => call.url.includes('/searchAlongRoute/'));
+  const searches = fake.calls.filter((call) => call.url.includes('/searchAlongRoute/') && call.params.connectorSet);
   assert.equal(searches.length, 5);
+  // The two stretches with no charger at all are searched once more without the plug filter.
+  assert.equal(fake.calls.filter((call) => call.url.includes('/searchAlongRoute/') && !call.params.connectorSet).length, 2);
   for (const search of searches) {
     assert.equal(search.method, 'POST');
     assert.equal(search.params.categorySet, '7309');
@@ -247,6 +250,7 @@ test('a long trip finds chargers along the route, re-routes through them and sho
   assert.equal(result.chargeMinutes, 53);
   assert.equal(result.totalMinutes, result.driveMinutes + 53);
   assert.equal(result.chargersSearched, 5);
+  assert.equal(result.chargersFound, CHARGERS.length);
 });
 
 test('if TomTom refuses the plug filter, chargers are searched without it', async () => {
@@ -255,6 +259,17 @@ test('if TomTom refuses the plug filter, chargers are searched without it', asyn
   const result = await svc.checkTrip(trip());
   assert.equal(result.status, 'stops');
   assert.deepEqual(result.stops.map((stop) => stop.id), ['tomtom:A', 'tomtom:D']);
+});
+
+test('if the plug filter finds nothing, chargers are searched again without it', async () => {
+  const fake = fakeTomTom({ searchEmpty: (config) => Boolean(config.params.connectorSet) });
+  const { svc } = service(fake);
+  const result = await svc.checkTrip(trip());
+  assert.equal(result.status, 'stops');
+  assert.deepEqual(result.stops.map((stop) => stop.id), ['tomtom:A', 'tomtom:D']);
+  const searches = fake.calls.filter((call) => call.url.includes('/searchAlongRoute/'));
+  assert.equal(searches.filter((call) => call.params.connectorSet).length, 5);
+  assert.equal(searches.filter((call) => !call.params.connectorSet).length, 5);
 });
 
 test('with no charger in reach it says so and where the battery runs out', async () => {

@@ -207,14 +207,19 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       data: { route: { points: thin(chunk.points, config.maxSearchPoints).map((p) => ({ lat: p.lat, lon: p.lng })) } },
     }, 'along-route search');
+    const resultsOf = (response) => (Array.isArray(response?.data?.results) ? response.data.results : []);
     let response = await request(connectorSet ? { connectorSet } : {});
-    // If TomTom doesn't take a connector name, search without it; plugs are checked below anyway.
-    if (response?.status === 400 && connectorSet) response = await request({});
+    // If TomTom doesn't take a connector name, or finds nothing with it, search without it;
+    // plugs are checked below anyway.
+    if (connectorSet && (response?.status === 400 || (response?.status === 200 && !resultsOf(response).length))) {
+      response = await request({});
+    }
     if (response?.status !== 200) {
       if (response) warn(`[EV Trip] TomTom along-route search failed (${response.status}).`);
       return null;
     }
-    return (Array.isArray(response.data?.results) ? response.data.results : []).map((result) => {
+    const found = resultsOf(response);
+    const candidates = found.map((result) => {
       const place = placeFromTomTom(result, 'ev', { detectBrand, fallbackName: 'EV charging station' });
       const offset = Number(result.detourOffset);
       if (!place || !Number.isFinite(offset)) return null;
@@ -233,6 +238,10 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
         availabilityId: typeof result.dataSources?.chargingAvailability?.id === 'string' ? result.dataSources.chargingAvailability.id : undefined,
       };
     }).filter(Boolean);
+    if (found.length && !candidates.some((candidate) => candidate.connectors.length)) {
+      warn(`[EV Trip] TomTom along-route search found ${found.length} chargers but none with plug details.`);
+    }
+    return { found: found.map((result) => result?.id).filter(Boolean), candidates };
   }
 
   /** Free and total points of this plug type right now, or undefined when TomTom doesn't share it. */
@@ -288,6 +297,7 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
 
     let plan = planStops({ ...trip, routeKm: base.km, travelMinutes: base.minutes, candidates: [] });
     let searched = 0;
+    let found;
     let searchFailed = false;
     if (plan.status !== 'direct') {
       // Search the route in pieces of half a full charge's reach, so every stretch the car
@@ -298,8 +308,9 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
       const results = await Promise.all(chunks.map((chunk) => chargersAlong(chunk, vehicle.plugs)));
       searched = results.filter(Boolean).length;
       searchFailed = searched === 0;
+      found = new Set(results.filter(Boolean).flatMap((result) => result.found)).size;
       const byId = new Map();
-      for (const candidate of results.flat().filter(Boolean)) {
+      for (const candidate of results.filter(Boolean).flatMap((result) => result.candidates)) {
         const seen = byId.get(candidate.id);
         if (!seen || candidate.detourMinutes < seen.detourMinutes) byId.set(candidate.id, candidate);
       }
@@ -357,6 +368,7 @@ export function createEvTripService({ http = axios, config = getEvTripConfig(), 
       reserveAtKm: reachable ? undefined : plan.reserveAtKm,
       runsOutAt: reachable ? undefined : pointAtKm(base.points, plan.runsOutAtKm),
       chargersSearched: plan.status === 'direct' ? undefined : searched,
+      chargersFound: found,
       route: thin(final.points, MAX_ROUTE_POINTS_OUT).map((p) => [Number(p.lat.toFixed(5)), Number(p.lng.toFixed(5))]),
       sources: { route: 'TomTom', chargers: plan.status === 'direct' ? undefined : 'TomTom', specs: input.vehicle.modelId && vehicle.name ? 'Open EV Data' : undefined },
     };
