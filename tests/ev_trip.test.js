@@ -61,6 +61,34 @@ test('when no charger is in reach it says where the battery runs out', () => {
   assert.equal(plan.runsOutAtKm, 100);
 });
 
+test('a long trip takes two good stops, not a top-up at every charger it passes', () => {
+  // Chennai to Madurai as checked live: chargers all the way, the battery still high early on.
+  const candidates = [61, 103, 151, 200, 344].map((km) => candidate(`km${km}`, km, [ccs(60)]));
+  const plan = planStops({ routeKm: 454, candidates, vehicle: car, chargePct: 90, rangeKm: 250, reservePct: 10, chargeToPct: 80, stopMinutes: 5 });
+  assert.equal(plan.status, 'stops');
+  assert.equal(plan.stops.length, 2);
+  assert.ok(plan.stops.every((stop) => stop.offsetKm >= 151), plan.stops.map((stop) => stop.id).join());
+  assert.ok(plan.stops.every((stop) => stop.arrivePct >= 10));
+  assert.ok(plan.arrivePct >= 10 && plan.arrivePct < 11);
+});
+
+test('of two chargers at about the same place, the faster one is chosen', () => {
+  const candidates = [candidate('slow', 75, [type2(7.4)]), candidate('fast', 70, [ccs(60)])];
+  const plan = planStops({ routeKm: 200, candidates, vehicle: car, chargePct: 50, rangeKm: 100, reservePct: 10, chargeToPct: 80, stopMinutes: 5 });
+  assert.deepEqual(plan.stops.map((stop) => [stop.id, stop.arrivePct, stop.leavePct]), [['fast', 15, 75]]);
+});
+
+test('out of reach, it goes to the charger that takes the car furthest, with no extra stop', () => {
+  // Chennai to Vellore on a scooter as checked live: two chargers just after home, nothing later.
+  const scooter = { kind: 'two-wheeler', batteryKWh: 4, plugs: ['Type 2'], maxAcKW: 3 };
+  const candidates = [candidate('km4', 4, [type2(22)]), candidate('km7', 7, [type2(11)])];
+  const plan = planStops({ routeKm: 137, candidates, vehicle: scooter, chargePct: 80, rangeKm: 90, reservePct: 10, chargeToPct: 100, stopMinutes: 5 });
+  assert.equal(plan.status, 'unreachable');
+  assert.deepEqual(plan.stops.map((stop) => [stop.id, stop.leavePct]), [['km7', 100]]);
+  assert.equal(plan.reserveAtKm, 108.3);
+  assert.equal(plan.runsOutAtKm, 119.5);
+});
+
 test('the plug chosen is one the car takes, at the most power the car accepts', () => {
   assert.deepEqual(bestPlug([{ type: 'GB/T', current: 'DC', kw: 120 }, ccs(30), type2(22)], car), { type: 'CCS2', current: 'DC', ratedKw: 30, kw: 30 });
   assert.deepEqual(bestPlug([ccs(150)], car), { type: 'CCS2', current: 'DC', ratedKw: 150, kw: 50 });

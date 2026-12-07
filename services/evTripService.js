@@ -61,6 +61,9 @@ export function getEvTripConfig(env = process.env) {
     timeoutMs: Math.round(bounded(env.EV_TRIP_TIMEOUT_MS, 10_000, 2_000, 30_000)),
     // How long to wait before trying a search again when TomTom says too many requests.
     retryAfterMs: Math.round(bounded(env.EV_TRIP_RETRY_AFTER_MS, 1_000, 0, 10_000)),
+    // Minutes a stop costs beyond charging (parking, plugging in, paying), used only to prefer
+    // fewer stops when choosing; never added to the times shown.
+    stopMinutes: bounded(env.EV_TRIP_STOP_MINUTES, 5, 0, 30),
   };
 }
 
@@ -331,7 +334,7 @@ export function createEvTripService({
     const use = pctPerKm(input);
     const trip = { ...input, vehicle };
 
-    let plan = planStops({ ...trip, routeKm: base.km, travelMinutes: base.minutes, candidates: [] });
+    let plan = planStops({ ...trip, routeKm: base.km, candidates: [], stopMinutes: config.stopMinutes });
     let searched = 0;
     let found;
     let searchFailed = false;
@@ -350,7 +353,7 @@ export function createEvTripService({
         const seen = byId.get(candidate.id);
         if (!seen || candidate.detourMinutes < seen.detourMinutes) byId.set(candidate.id, candidate);
       }
-      plan = planStops({ ...trip, routeKm: base.km, travelMinutes: base.minutes, candidates: [...byId.values()] });
+      plan = planStops({ ...trip, routeKm: base.km, candidates: [...byId.values()], stopMinutes: config.stopMinutes });
     }
     if (searchFailed) throw new EvTripError('Couldn’t find chargers on the way right now. Try again.', 502, 'ev_trip_search_failed');
 

@@ -70,71 +70,104 @@ export function chargeMinutes(fromPct, toPct, plug, vehicle) {
 }
 
 /**
- * Picks charging stops along a route.
+ * Where to stop and how much to charge, for the shortest whole trip.
  *
- * candidates: chargers near the route, each { id, offsetKm (along the route from the start),
- *   detourKm and detourMinutes (there and back), connectors }.
- * Each step goes to the charger that costs the least time per km of progress: the drive there,
- * the detour and the charge. Charging takes time in proportion to the distance it covers, so this
- * favours fast chargers and chargers further along, without any fixed thresholds. A charger is
- * only chosen if the trip can go on from it. The last stop charges only as much as the rest of
- * the trip needs.
- *
- * Returns { status: 'direct' | 'stops' | 'unreachable', stops, arrivePct, runsOutAtKm? }.
+ * Every charger found on the way is a possible stop. Each stop charges up to the driver's
+ * "charge up to" level, except the last, which charges only what the rest of the trip needs.
+ * Of every way through the chargers that keeps the battery above the reserve, the one taken is
+ * the quickest overall: charging time (from each charger's power and the car's own limit) plus
+ * the detour to each, with `stopMinutes` added per stop for parking and plugging in, so two
+ * stops are preferred to four that save no time. `stopMinutes` only steers the choice; it isn't
+ * added to the times shown. When the destination is out of reach, the plan goes to the charger
+ * that takes the car furthest, and says where the battery reaches the reserve from there.
  */
-export function planStops({ routeKm, travelMinutes, candidates, vehicle, chargePct, rangeKm, reservePct, chargeToPct }) {
+export function planStops({ routeKm, candidates, vehicle, chargePct, rangeKm, reservePct, chargeToPct, stopMinutes = 0 }) {
   const use = pctPerKm({ chargePct, rangeKm });
-  const minutesPerKm = routeKm > 0 ? travelMinutes / routeKm : 0;
   const usable = (candidates || [])
     .map((candidate) => ({ ...candidate, plug: bestPlug(candidate.connectors, vehicle) }))
     .filter((candidate) => candidate.plug && candidate.offsetKm > 0 && candidate.offsetKm < routeKm)
     .sort((left, right) => left.offsetKm - right.offsetKm);
 
-  const stops = [];
-  const used = new Set();
-  let atKm = 0;
-  let pct = chargePct;
-
-  const arrival = (fromKm, fromPct, candidate) => fromPct - (candidate.offsetKm - fromKm + candidate.detourKm / 2) * use;
-  const needToFinish = (candidate) => (routeKm - candidate.offsetKm + candidate.detourKm / 2) * use + reservePct;
-  const leaveTarget = (candidate) => Math.min(chargeToPct, needToFinish(candidate));
-  const canGoOn = (candidate, leavePct) => {
-    const backOnRoute = leavePct - (candidate.detourKm / 2) * use;
-    if (backOnRoute - (routeKm - candidate.offsetKm) * use >= reservePct) return true;
-    return usable.some((next) => next.offsetKm > candidate.offsetKm && !used.has(next.id) && next.id !== candidate.id
-      && arrival(candidate.offsetKm, backOnRoute, next) >= reservePct);
-  };
-
-  for (let guard = 0; guard <= usable.length; guard += 1) {
-    if (pct - (routeKm - atKm) * use >= reservePct) {
-      return { status: stops.length ? 'stops' : 'direct', stops, arrivePct: round1(pct - (routeKm - atKm) * use) };
-    }
-    let best = null;
-    for (const candidate of usable) {
-      if (used.has(candidate.id) || candidate.offsetKm <= atKm) continue;
-      const arrivePct = arrival(atKm, pct, candidate);
-      if (arrivePct < reservePct) continue;
-      const leavePct = Math.max(arrivePct, leaveTarget(candidate));
-      if (!(leavePct > arrivePct) || !canGoOn(candidate, leavePct)) continue;
-      const minutes = chargeMinutes(arrivePct, leavePct, candidate.plug, vehicle);
-      const progress = candidate.offsetKm - atKm;
-      const score = ((progress * minutesPerKm) + (candidate.detourMinutes || 0) + minutes) / progress;
-      if (!best || score < best.score) best = { candidate, arrivePct, leavePct, minutes, score };
-    }
-    if (!best) break;
-    const { candidate, arrivePct, leavePct, minutes } = best;
-    used.add(candidate.id);
-    stops.push({ ...candidate, arrivePct: round1(arrivePct), leavePct: round1(leavePct), chargeMinutes: minutes });
-    atKm = candidate.offsetKm;
-    pct = leavePct - (candidate.detourKm / 2) * use;
+  if (chargePct - routeKm * use >= reservePct) {
+    return { status: 'direct', stops: [], arrivePct: round1(chargePct - routeKm * use) };
   }
 
+  // Battery used from leaving one place to arriving at a charger, counting half of each detour
+  // on the way off the road and half on the way back.
+  const offRoad = (node) => (node.detourKm || 0) / 2;
+  const between = (from, to) => (offRoad(from) + (to.offsetKm - from.offsetKm) + offRoad(to)) * use;
+  const toFinish = (from) => (offRoad(from) + (routeKm - from.offsetKm)) * use;
+
+  // best[i]: the quickest way to arrive at charger i: { cost, arrivePct, prev, stops }, prev -1 = home.
+  const best = new Array(usable.length).fill(null);
+  const start = { offsetKm: 0, detourKm: 0 };
+  const better = (label, current) => !current
+    || label.cost < current.cost - 1e-9
+    || (Math.abs(label.cost - current.cost) <= 1e-9 && (label.stops < current.stops || (label.stops === current.stops && label.arrivePct > current.arrivePct)));
+  const leaveFor = (index) => (index === -1 ? chargePct : Math.max(best[index].arrivePct, chargeToPct));
+
+  for (let j = 0; j < usable.length; j += 1) {
+    for (let i = -1; i < j; i += 1) {
+      if (i >= 0 && !best[i]) continue;
+      const from = i === -1 ? start : usable[i];
+      const leavePct = leaveFor(i);
+      const arrivePct = leavePct - between(from, usable[j]);
+      if (arrivePct < reservePct) continue;
+      const charge = i === -1 ? 0 : chargeMinutes(best[i].arrivePct, leavePct, usable[i].plug, vehicle);
+      const cost = (i === -1 ? 0 : best[i].cost + charge) + (usable[j].detourMinutes || 0) + stopMinutes;
+      const label = { cost, arrivePct, prev: i, stops: (i === -1 ? 0 : best[i].stops) + 1, charge };
+      if (better(label, best[j])) best[j] = label;
+    }
+  }
+
+  // Finishing from charger i: charge only what the rest needs (within "charge up to").
+  let finish = null;
+  for (let i = 0; i < usable.length; i += 1) {
+    if (!best[i]) continue;
+    const need = toFinish(usable[i]) + reservePct;
+    if (need > Math.max(best[i].arrivePct, chargeToPct) + 1e-9) continue;
+    const leavePct = Math.max(best[i].arrivePct, need);
+    const charge = chargeMinutes(best[i].arrivePct, leavePct, usable[i].plug, vehicle);
+    const label = { cost: best[i].cost + charge, at: i, leavePct, charge, stops: best[i].stops, arrivePct: leavePct - toFinish(usable[i]) };
+    if (!finish || better(label, finish)) finish = label;
+  }
+
+  // The stops on the way to charger `last`, each with what it charged.
+  const stopsTo = (last, lastLeavePct, lastCharge) => {
+    const path = [];
+    for (let index = last; index !== -1; index = best[index].prev) path.unshift(index);
+    return path.map((index, n) => {
+      const isLast = n === path.length - 1;
+      const leavePct = isLast ? lastLeavePct : leaveFor(index);
+      const charge = isLast ? lastCharge : best[path[n + 1]].charge;
+      return { ...usable[index], arrivePct: round1(best[index].arrivePct), leavePct: round1(leavePct), chargeMinutes: charge };
+    });
+  };
+
+  if (finish) {
+    return { status: 'stops', stops: stopsTo(finish.at, finish.leavePct, finish.charge), arrivePct: round1(finish.arrivePct) };
+  }
+
+  // Out of reach: go to the charger that takes the car furthest (the quickest way there on a tie).
+  let furthest = null;
+  for (let i = 0; i < usable.length; i += 1) {
+    if (!best[i]) continue;
+    const leavePct = Math.max(best[i].arrivePct, chargeToPct);
+    const backOnRoute = leavePct - offRoad(usable[i]) * use;
+    const reachKm = usable[i].offsetKm + (backOnRoute - reservePct) / use;
+    if (!furthest || reachKm > furthest.reachKm + 1e-9 || (Math.abs(reachKm - furthest.reachKm) <= 1e-9 && best[i].cost < best[furthest.at].cost)) {
+      furthest = { at: i, reachKm, leavePct, backOnRoute };
+    }
+  }
+  if (!furthest || furthest.reachKm <= (chargePct - reservePct) / use) {
+    return { status: 'unreachable', stops: [], reserveAtKm: round1(Math.max(0, (chargePct - reservePct) / use)), runsOutAtKm: round1(chargePct / use) };
+  }
+  const { at, leavePct, backOnRoute } = furthest;
   return {
     status: 'unreachable',
-    stops,
-    // Where the battery would reach the reserve, and where it would run out, from the last charge.
-    reserveAtKm: round1(Math.max(atKm, atKm + (pct - reservePct) / use)),
-    runsOutAtKm: round1(atKm + pct / use),
+    stops: stopsTo(at, leavePct, chargeMinutes(best[at].arrivePct, leavePct, usable[at].plug, vehicle)),
+    reserveAtKm: round1(furthest.reachKm),
+    runsOutAtKm: round1(usable[at].offsetKm + backOnRoute / use),
   };
 }
 
