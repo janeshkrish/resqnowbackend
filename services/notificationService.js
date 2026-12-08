@@ -1,4 +1,6 @@
-import admin from "firebase-admin";
+// firebase-admin 14 has only these per-feature imports; the old admin.messaging() style is gone.
+import { cert, getApps, initializeApp } from "firebase-admin/app";
+import { getMessaging } from "firebase-admin/messaging";
 import { getPool } from "../db.js";
 import { tripAlertsOn } from "../utils/notificationSettings.js";
 
@@ -183,7 +185,7 @@ class NotificationService {
 
   init() {
     try {
-      if (admin.apps.length > 0) {
+      if (getApps().length > 0) {
         this.isInitialized = true;
         return;
       }
@@ -196,8 +198,8 @@ class NotificationService {
         return;
       }
 
-      admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
+      initializeApp({
+        credential: cert(serviceAccount),
       });
 
       this.isInitialized = true;
@@ -626,7 +628,7 @@ class NotificationService {
         return;
       }
 
-      const response = await admin.messaging().sendEachForMulticast({
+      const response = await getMessaging().sendEachForMulticast({
         ...payload,
         tokens: registrationTokens,
       });

@@ -1,4 +1,5 @@
-import admin from "firebase-admin";
+import { getApps } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 
 // Customers log in with their mobile number: Firebase sends the SMS code and checks it on
 // the phone, then the app hands us Firebase's ID token. We check that token here, find or
@@ -33,10 +34,10 @@ function isDuplicateEntry(error) {
 export async function verifyFirebaseIdToken(idToken) {
   // Firebase Admin is set up once, by the notification service, from the same settings.
   await import("./notificationService.js");
-  if (admin.apps.length === 0) {
+  if (getApps().length === 0) {
     throw new PhoneLoginError(503, "Phone login is not available right now. Please use Google or email.");
   }
-  return admin.auth().verifyIdToken(idToken);
+  return getAuth().verifyIdToken(idToken);
 }
 
 async function findCustomer(pool, uid, phone) {
