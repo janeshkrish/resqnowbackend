@@ -320,7 +320,7 @@ function response() {
 }
 const bearer = (token) => ({ authorization: `Bearer ${token}` });
 
-test("a temporary login is short and marked, and can only choose the password", () => {
+test("a temporary login is short and marked, and can only choose the password", async () => {
   const token = signTechnicianToken(RAVI, "ravi@example.test", 4, { mustChangePassword: true });
   const claims = jwt.decode(token);
   assert.equal(claims.pwc, 1);
@@ -329,13 +329,15 @@ test("a temporary login is short and marked, and can only choose the password", 
 
   let passed = false;
   const blocked = response();
-  verifyTechnician({ headers: bearer(token) }, blocked, () => { passed = true; });
+  await verifyTechnician({ headers: bearer(token) }, blocked, () => { passed = true; });
   assert.equal(passed, false);
   assert.equal(blocked.statusCode, 403);
   assert.equal(blocked.body.status, "password_change_required");
 
-  const req = { headers: bearer(token) };
-  verifyTechnicianChoosingPassword(req, response(), () => { passed = true; });
+  // In the app the global guard checks the session version first; the role check then trusts it.
+  const req = { method: "POST", path: "/technicians/me/password", headers: bearer(token) };
+  await credentialSessions({ validateSession: async () => {} })(req, response(), () => {});
+  await verifyTechnicianChoosingPassword(req, response(), () => { passed = true; });
   assert.equal(passed, true);
   assert.equal(req.technicianId, RAVI);
   assert.equal(req.technicianMustChangePassword, true);
