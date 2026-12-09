@@ -1,5 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';import express from 'express';import jwt from 'jsonwebtoken';import {randomUUID} from 'node:crypto';
 const m=await import('../routes/appAnalytics.js').catch(()=>({}));
+// As in the app, the global session guard runs first (stubbed: every session is current); see tests/role_session_version.test.js.
+const {credentialSessions}=await import('../middleware/credentialSessions.js');
 process.env.JWT_SECRET='synthetic-analytics-test-signing-key-not-production';
 test('analytics HTTP router is available',()=>assert.equal(typeof m.createAppAnalyticsRouter,'function'));
 test('production defaults limit each installation to six reports per minute',async()=>{
@@ -15,7 +17,7 @@ test('production defaults limit new registration to thirty per IP without blocki
 test('real guards, strict bodies, disabled collection and withdrawal privacy behavior',async()=>{
  assert.equal(typeof m.createAppAnalyticsRouter,'function');
  let calls=0,on=true;const store={registerInstallation:async()=>{calls++;return {created:true};},touchInstallation:async()=>{},linkInstallationAccount:async()=>{calls++;},withdrawInstallation:async()=>{calls++;}};
- const app=express();app.use('/api/app-analytics',m.createAppAnalyticsRouter({store,enabled:()=>on}));
+ const app=express();app.use(credentialSessions({validateSession:async()=>{}}));app.use('/api/app-analytics',m.createAppAnalyticsRouter({store,enabled:()=>on}));
  const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));const url=`http://127.0.0.1:${server.address().port}/api/app-analytics`;
  const report={installationId:randomUUID(),installationSecret:'a'.repeat(64),consentRevision:1,consentPolicyVersion:'2026-10-27',appId:'com.resqnow1.app',versionName:'1.3',versionCode:4};
  const post=(path,body,token)=>fetch(url+path,{method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{})},body:JSON.stringify(body)});

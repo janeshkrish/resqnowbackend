@@ -141,6 +141,9 @@ const gateway = mock.method(Razorpay.prototype, 'addResources', function () {
 const sockets = ['notifyUser','notifyTechnician','notifyAdmins','broadcast'].map(name => mock.method(socketService, name, () => {}));
 const { default: router, razorpayWebhookHandler } = await import('../routes/payments.js');
 const { handleCustomerCancel } = await import('../routes/service_requests.js');
+// As in the app, the global session guard runs before the route (stubbed: every session is current).
+const { credentialSessions } = await import('../middleware/credentialSessions.js');
+const sessionGuard = credentialSessions({ validateSession: async () => {} });
 beforeEach(async () => {
   state = { request: { id: JOB, user_id: USER, technician_id: TECH, service_type: 'battery', vehicle_type: 'car',
     status: 'awaiting_payment', payment_status: 'pending', payment_method: 'cash', amount: 100, technician_estimated_earning: 100,
@@ -174,6 +177,7 @@ const cashRoute = async (path, body, role = 'user', owner = USER) => {
   assert.ok(route, 'cash receipt confirmation must be provided through an authenticated endpoint');
   const payload = role === 'technician' ? { role, id: owner } : { role, userId: owner, id: owner };
   const req = { body, headers: { authorization: `Bearer ${jwt.sign(payload,SECRET)}` } };
+  await sessionGuard(req,res,() => {});
   for (const layer of route.stack.slice(0,-1)) {
     let proceeded = false; await layer.handle(req,res,() => { proceeded = true; }); if (!proceeded) return res;
   }

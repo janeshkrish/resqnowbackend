@@ -1,6 +1,13 @@
 import jwt from 'jsonwebtoken';
 import { validateCredentialSession } from '../services/credentialSessions.js';
 
+// Fix #14: the role checks in middleware/auth.js skip their own session-version lookup
+// only when this guard has already checked the very same Authorization header.
+const CHECKED = Symbol('credentialSessionChecked');
+export function sessionAlreadyChecked(req) {
+  return typeof req?.[CHECKED] === 'string' && req[CHECKED] === req.headers?.authorization;
+}
+
 export function credentialSessions({ validateSession = validateCredentialSession } = {}) {
   return async (req, res, next) => {
     // A stale optional header must not prevent the ordinary login routes from
@@ -25,6 +32,7 @@ export function credentialSessions({ validateSession = validateCredentialSession
     }
     try {
       await validateSession({ id: payload.userId || payload.id || payload.technicianId, role, sessionVersion });
+      req[CHECKED] = authorization;
       return next();
     } catch (error) {
       res.set('Cache-Control', 'no-store');
