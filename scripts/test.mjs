@@ -1,6 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { nodeVersionProblem } from "./node-version.mjs";
+
+const wrongNode = nodeVersionProblem();
+if (wrongNode) {
+  console.error(wrongNode);
+  process.exit(1);
+}
 
 const files = [];
 for (const directory of ["tests", "services"]) {
