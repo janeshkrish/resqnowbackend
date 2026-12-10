@@ -37,7 +37,7 @@ const cachedEta = {
   etaSeconds: 1260,
   distanceMeters: 3900,
   trafficAware: true,
-  provider: 'mappls',
+  provider: 'tomtom',
   calculatedAt: '2026-10-03T09:59:40.000Z',
 };
 
@@ -89,7 +89,7 @@ test('the technician gets the same traffic-aware ETA the customer is shown', asy
     etaSeconds: 1260,
     distanceMeters: 3900,
     trafficAware: true,
-    provider: 'mappls',
+    provider: 'tomtom',
     calculatedAt: '2026-10-03T09:59:40.000Z',
   });
   // The server's clock goes along, so the app can tell how old the ETA already is.
@@ -173,16 +173,16 @@ test('a Redis or provider failure answers "no ETA", never an error the screen ha
 });
 
 test('the readiness report says whether ETAs include live traffic, without the key', () => {
-  assert.deepEqual(trafficEtaReadiness({}), { enabled: false, liveTraffic: false, provider: 'mappls' });
+  assert.deepEqual(trafficEtaReadiness({}), { enabled: false, liveTraffic: false, provider: 'tomtom' });
   assert.deepEqual(
-    trafficEtaReadiness({ TRAFFIC_ETA_ENABLED: 'true', MAPPLS_REST_API_KEY: 'secret-key' }),
-    { enabled: true, liveTraffic: true, provider: 'mappls' },
+    trafficEtaReadiness({ TRAFFIC_ETA_ENABLED: 'true', TOMTOM_API_KEY: 'secret-key' }),
+    { enabled: true, liveTraffic: true, provider: 'tomtom' },
   );
-  // Switched on but with no Mappls key, or set to OSRM: road ETAs, not traffic-aware.
-  assert.deepEqual(trafficEtaReadiness({ TRAFFIC_ETA_ENABLED: 'true' }), { enabled: true, liveTraffic: false, provider: 'mappls' });
+  // Switched on but with no TomTom key, or set to OSRM: road ETAs, not traffic-aware.
+  assert.deepEqual(trafficEtaReadiness({ TRAFFIC_ETA_ENABLED: 'true' }), { enabled: true, liveTraffic: false, provider: 'tomtom' });
   assert.deepEqual(
-    trafficEtaReadiness({ TRAFFIC_ETA_ENABLED: 'true', TRAFFIC_ETA_PROVIDER: 'osrm', MAPPLS_REST_API_KEY: 'secret-key' }),
+    trafficEtaReadiness({ TRAFFIC_ETA_ENABLED: 'true', TRAFFIC_ETA_PROVIDER: 'osrm', TOMTOM_API_KEY: 'secret-key' }),
     { enabled: true, liveTraffic: false, provider: 'osrm' },
   );
-  assert.equal(JSON.stringify(trafficEtaReadiness({ TRAFFIC_ETA_ENABLED: 'true', MAPPLS_REST_API_KEY: 'secret-key' })).includes('secret-key'), false);
+  assert.equal(JSON.stringify(trafficEtaReadiness({ TRAFFIC_ETA_ENABLED: 'true', TOMTOM_API_KEY: 'secret-key' })).includes('secret-key'), false);
 });

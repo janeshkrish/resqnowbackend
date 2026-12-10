@@ -9,11 +9,11 @@ import { getRoute, normalizeRouteVehicleMode } from './routeService.js';
 // request runs at a time. The provider key stays on the backend and is never
 // logged or sent to clients.
 
-const DEFAULT_MAPPLS_ROUTE_BASE_URL = 'https://route.mappls.com/route/direction';
-const MAPPLS_PROFILES = {
-  car: 'driving',
-  'two-wheeler': 'biking',
-  'commercial-tow': 'trucking',
+const DEFAULT_TOMTOM_BASE_URL = 'https://api.tomtom.com';
+const TOMTOM_TRAVEL_MODES = {
+  car: 'car',
+  'two-wheeler': 'motorcycle',
+  'commercial-tow': 'truck',
 };
 
 // Statuses in which the technician is travelling to a destination.
@@ -60,9 +60,9 @@ export function getTrafficEtaConfig(env = process.env) {
   const stationaryRefreshMs = refreshMs * 2;
   return {
     enabled: String(env.TRAFFIC_ETA_ENABLED || '').trim().toLowerCase() === 'true',
-    provider: String(env.TRAFFIC_ETA_PROVIDER || 'mappls').trim().toLowerCase() === 'osrm' ? 'osrm' : 'mappls',
-    mapplsApiKey: String(env.MAPPLS_REST_API_KEY || '').trim(),
-    mapplsBaseUrl: String(env.MAPPLS_ROUTE_BASE_URL || DEFAULT_MAPPLS_ROUTE_BASE_URL).trim().replace(/\/+$/, ''),
+    provider: String(env.TRAFFIC_ETA_PROVIDER || 'tomtom').trim().toLowerCase() === 'osrm' ? 'osrm' : 'tomtom',
+    tomtomApiKey: String(env.TOMTOM_API_KEY || '').trim(),
+    tomtomBaseUrl: String(env.TOMTOM_ROUTE_BASE_URL || DEFAULT_TOMTOM_BASE_URL).trim().replace(/\/+$/, ''),
     timeoutMs: boundedNumber(env.TRAFFIC_ETA_TIMEOUT_MS, 4_000, 1_000, 10_000),
     refreshMs,
     stationaryRefreshMs,
@@ -76,7 +76,7 @@ export function trafficEtaReadiness(env = process.env) {
   const config = getTrafficEtaConfig(env);
   return {
     enabled: config.enabled,
-    liveTraffic: config.enabled && config.provider === 'mappls' && Boolean(config.mapplsApiKey),
+    liveTraffic: config.enabled && config.provider === 'tomtom' && Boolean(config.tomtomApiKey),
     provider: config.provider,
   };
 }
@@ -95,34 +95,34 @@ export class TrafficEtaProviderError extends Error {
   }
 }
 
-/** Mappls `route_eta`: the default route with live-traffic delays applied (India). */
-export function createMapplsEtaProvider({ apiKey, baseUrl = DEFAULT_MAPPLS_ROUTE_BASE_URL, timeoutMs = 4_000, http = axios } = {}) {
-  return async function fetchMapplsEta({ origin, destination, vehicleMode }) {
-    const profile = MAPPLS_PROFILES[normalizeRouteVehicleMode(vehicleMode)];
-    const coordinates = `${origin.lng},${origin.lat};${destination.lng},${destination.lat}`;
+/** TomTom's fastest route for the vehicle, with live traffic applied (India). */
+export function createTomTomEtaProvider({ apiKey, baseUrl = DEFAULT_TOMTOM_BASE_URL, timeoutMs = 4_000, http = axios } = {}) {
+  return async function fetchTomTomEta({ origin, destination, vehicleMode }) {
+    const travelMode = TOMTOM_TRAVEL_MODES[normalizeRouteVehicleMode(vehicleMode)];
+    const points = `${origin.lat},${origin.lng}:${destination.lat},${destination.lng}`;
     let response;
     try {
-      response = await http.get(`${baseUrl}/route_eta/${profile}/${coordinates}`, {
+      response = await http.get(`${baseUrl}/routing/1/calculateRoute/${points}/json`, {
         timeout: timeoutMs,
-        params: { access_token: apiKey, steps: false },
+        params: { key: apiKey, traffic: true, travelMode, routeType: 'fastest', routeRepresentation: 'summaryOnly' },
         headers: { Accept: 'application/json' },
         // Statuses are handled here so no library error (which carries the
         // request URL and key) ever leaves this function.
         validateStatus: () => true,
       });
     } catch (error) {
-      throw new TrafficEtaProviderError('mappls', { code: error?.code === 'ECONNABORTED' ? 'timeout' : 'network' });
+      throw new TrafficEtaProviderError('tomtom', { code: error?.code === 'ECONNABORTED' ? 'timeout' : 'network' });
     }
     if (response.status !== 200) {
-      throw new TrafficEtaProviderError('mappls', { status: response.status, code: 'http_error' });
+      throw new TrafficEtaProviderError('tomtom', { status: response.status, code: 'http_error' });
     }
-    const route = response.data?.routes?.[0];
-    const duration = Number(route?.duration);
-    const distance = Number(route?.distance);
-    if (String(response.data?.code || '').toLowerCase() !== 'ok' || !(duration >= 0) || !(distance >= 0)) {
-      throw new TrafficEtaProviderError('mappls', { status: 200, code: 'no_route' });
+    const summary = response.data?.routes?.[0]?.summary;
+    const duration = Number(summary?.travelTimeInSeconds);
+    const distance = Number(summary?.lengthInMeters);
+    if (!(duration >= 0) || !(distance >= 0)) {
+      throw new TrafficEtaProviderError('tomtom', { status: 200, code: 'no_route' });
     }
-    return { etaSeconds: Math.round(duration), distanceMeters: Math.round(distance), trafficAware: true, provider: 'mappls' };
+    return { etaSeconds: Math.round(duration), distanceMeters: Math.round(distance), trafficAware: true, provider: 'tomtom' };
   };
 }
 
@@ -190,22 +190,22 @@ export function buildEtaLocationFields(eta) {
 export function createTrafficEtaService({
   redis,
   config = getTrafficEtaConfig(),
-  fetchMapplsEta,
+  fetchTomTomEta,
   fetchOsrmEta = createOsrmEtaProvider(),
   now = () => Date.now(),
   log = logLiveTrackingDiagnostic,
   warn = console.warn,
 } = {}) {
-  const mapplsProvider = fetchMapplsEta ?? (config.mapplsApiKey
-    ? createMapplsEtaProvider({ apiKey: config.mapplsApiKey, baseUrl: config.mapplsBaseUrl, timeoutMs: config.timeoutMs })
+  const tomtomProvider = fetchTomTomEta ?? (config.tomtomApiKey
+    ? createTomTomEtaProvider({ apiKey: config.tomtomApiKey, baseUrl: config.tomtomBaseUrl, timeoutMs: config.timeoutMs })
     : null);
   const enabled = Boolean(config.enabled && redis && typeof redis.get === 'function' && typeof redis.set === 'function');
   const local = new Map();
   const inFlight = new Map();
   const settled = new Set();
 
-  if (enabled && config.provider === 'mappls' && !mapplsProvider) {
-    warn('[TrafficETA] MAPPLS_REST_API_KEY is not set; live ETAs use OSRM and are not traffic-aware.');
+  if (enabled && config.provider === 'tomtom' && !tomtomProvider) {
+    warn('[TrafficETA] TOMTOM_API_KEY is not set; live ETAs use OSRM and are not traffic-aware.');
   }
 
   const remember = (requestId, eta) => {
@@ -249,31 +249,31 @@ export function createTrafficEtaService({
     }
   }
 
-  /** Normalized ETA between two points, falling back from Mappls to OSRM. */
+  /** Normalized ETA between two points, falling back from TomTom to OSRM. */
   async function getTrafficAwareEta({ origin, destination, vehicleMode = 'car', requestId = null }) {
-    const useMappls = config.provider === 'mappls' && mapplsProvider && !(await isBackedOff('mappls'));
-    if (useMappls) {
+    const useTomTom = config.provider === 'tomtom' && tomtomProvider && !(await isBackedOff('tomtom'));
+    if (useTomTom) {
       const startedAt = now();
       try {
-        const result = await mapplsProvider({ origin, destination, vehicleMode });
+        const result = await tomtomProvider({ origin, destination, vehicleMode });
         log('[RT-ETA]', 'provider_success', {
-          requestId, provider: 'mappls', trafficAware: true, latencyMs: now() - startedAt,
+          requestId, provider: 'tomtom', trafficAware: true, latencyMs: now() - startedAt,
           etaSeconds: result.etaSeconds, distanceMeters: result.distanceMeters,
         });
         return { ...result, calculatedAt: new Date(now()).toISOString() };
       } catch (error) {
         log('[RT-ETA]', 'provider_failed', {
-          requestId, provider: 'mappls', status: error?.status ?? null, code: error?.code ?? 'provider_error',
+          requestId, provider: 'tomtom', status: error?.status ?? null, code: error?.code ?? 'provider_error',
           latencyMs: now() - startedAt,
         });
-        if (BACKOFF_STATUSES.has(error?.status)) await startBackoff('mappls', error.status);
+        if (BACKOFF_STATUSES.has(error?.status)) await startBackoff('tomtom', error.status);
       }
     }
 
     const startedAt = now();
     const result = await fetchOsrmEta({ origin, destination, vehicleMode });
     log('[RT-ETA]', 'provider_success', {
-      requestId, provider: 'osrm', trafficAware: false, fallback: config.provider === 'mappls',
+      requestId, provider: 'osrm', trafficAware: false, fallback: config.provider === 'tomtom',
       latencyMs: now() - startedAt, etaSeconds: result.etaSeconds, distanceMeters: result.distanceMeters,
     });
     return { ...result, trafficAware: false, provider: 'osrm', calculatedAt: new Date(now()).toISOString() };

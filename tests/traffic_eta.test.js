@@ -5,7 +5,7 @@ import { createLiveTrackingPublisher } from '../services/liveTrackingPublisher.j
 import {
   TrafficEtaProviderError,
   buildEtaLocationFields,
-  createMapplsEtaProvider,
+  createTomTomEtaProvider,
   createOsrmEtaProvider,
   createTrafficEtaService,
   getTrafficEtaConfig,
@@ -14,7 +14,7 @@ import {
   trafficEtaLockKey,
 } from '../services/trafficEtaService.js';
 
-const SECRET = 'test-mappls-key-do-not-log';
+const SECRET = 'test-tomtom-key-do-not-log';
 const START = Date.parse('2026-09-26T10:00:00.000Z');
 const ORIGIN = { lat: 11.0168, lng: 76.9558 };
 const DESTINATION = { lat: 11.0300, lng: 76.9800 };
@@ -62,17 +62,17 @@ function createFakeRedis(clock) {
   };
 }
 
-function createHarness({ env = {}, mappls, osrm } = {}) {
+function createHarness({ env = {}, tomtom, osrm } = {}) {
   const clock = createClock();
   const redis = createFakeRedis(clock);
-  const calls = { mappls: 0, osrm: 0 };
+  const calls = { tomtom: 0, osrm: 0 };
   const logs = [];
   const service = createTrafficEtaService({
     redis,
-    config: getTrafficEtaConfig({ TRAFFIC_ETA_ENABLED: 'true', MAPPLS_REST_API_KEY: SECRET, ...env }),
-    fetchMapplsEta: async (input) => {
-      calls.mappls += 1;
-      return (mappls ?? (async () => ({ etaSeconds: 900, distanceMeters: 4_200, trafficAware: true, provider: 'mappls' })))(input);
+    config: getTrafficEtaConfig({ TRAFFIC_ETA_ENABLED: 'true', TOMTOM_API_KEY: SECRET, ...env }),
+    fetchTomTomEta: async (input) => {
+      calls.tomtom += 1;
+      return (tomtom ?? (async () => ({ etaSeconds: 900, distanceMeters: 4_200, trafficAware: true, provider: 'tomtom' })))(input);
     },
     fetchOsrmEta: async (input) => {
       calls.osrm += 1;
@@ -99,11 +99,11 @@ const moveBy = (point, metersNorth) => ({ lat: point.lat + metersNorth / 111_320
 test('config is off by default and bounds the refresh and cache timings', () => {
   const defaults = getTrafficEtaConfig({});
   assert.equal(defaults.enabled, false);
-  assert.equal(defaults.provider, 'mappls');
+  assert.equal(defaults.provider, 'tomtom');
   assert.equal(defaults.refreshMs, 45_000);
   assert.equal(defaults.stationaryRefreshMs, 90_000);
   assert.equal(defaults.cacheTtlMs, 180_000);
-  assert.equal(defaults.mapplsApiKey, '');
+  assert.equal(defaults.tomtomApiKey, '');
 
   const tuned = getTrafficEtaConfig({ TRAFFIC_ETA_REFRESH_MS: '1000', TRAFFIC_ETA_CACHE_TTL_MS: '5000', TRAFFIC_ETA_PROVIDER: 'OSRM' });
   assert.equal(tuned.refreshMs, 15_000);
@@ -113,49 +113,51 @@ test('config is off by default and bounds the refresh and cache timings', () => 
   assert.equal(createTrafficEtaService({ redis: createFakeRedis(createClock()), config: defaults }).enabled, false);
 });
 
-test('Mappls route_eta is called server-side with the key and mapped vehicle profile', async () => {
+test('TomTom routing is called server-side with the key, live traffic and the vehicle', async () => {
   const requests = [];
   const http = {
     get: async (url, options) => {
       requests.push({ url, options });
-      return { status: 200, data: { code: 'Ok', routes: [{ distance: 4210.4, duration: 912.6 }] } };
+      return { status: 200, data: { routes: [{ summary: { lengthInMeters: 4210.4, travelTimeInSeconds: 912.6 } }] } };
     },
   };
-  const fetchEta = createMapplsEtaProvider({ apiKey: SECRET, http, timeoutMs: 4_000 });
+  const fetchEta = createTomTomEtaProvider({ apiKey: SECRET, http, timeoutMs: 4_000 });
 
   assert.deepEqual(await fetchEta({ origin: ORIGIN, destination: DESTINATION, vehicleMode: 'car' }), {
     etaSeconds: 913,
     distanceMeters: 4210,
     trafficAware: true,
-    provider: 'mappls',
+    provider: 'tomtom',
   });
   await fetchEta({ origin: ORIGIN, destination: DESTINATION, vehicleMode: 'two-wheeler' });
   await fetchEta({ origin: ORIGIN, destination: DESTINATION, vehicleMode: 'commercial-tow' });
 
   assert.equal(
     requests[0].url,
-    'https://route.mappls.com/route/direction/route_eta/driving/76.9558,11.0168;76.98,11.03',
+    'https://api.tomtom.com/routing/1/calculateRoute/11.0168,76.9558:11.03,76.98/json',
   );
-  assert.equal(requests[0].options.params.access_token, SECRET);
+  assert.equal(requests[0].options.params.key, SECRET);
+  assert.equal(requests[0].options.params.traffic, true);
+  assert.equal(requests[0].options.params.travelMode, 'car');
   assert.equal(requests[0].options.timeout, 4_000);
-  assert.match(requests[1].url, /\/route_eta\/biking\//);
-  assert.match(requests[2].url, /\/route_eta\/trucking\//);
+  assert.equal(requests[1].options.params.travelMode, 'motorcycle');
+  assert.equal(requests[2].options.params.travelMode, 'truck');
 });
 
-test('Mappls failures become provider errors that never carry the key or URL', async () => {
+test('TomTom failures become provider errors that never carry the key or URL', async () => {
   const cases = [
     [{ get: async () => ({ status: 403, data: {} }) }, { status: 403, code: 'http_error' }],
-    [{ get: async () => ({ status: 200, data: { code: 'NoRoute', routes: [] } }) }, { status: 200, code: 'no_route' }],
-    [{ get: async () => { throw Object.assign(new Error(`timeout for https://x?access_token=${SECRET}`), { code: 'ECONNABORTED' }); } }, { status: null, code: 'timeout' }],
+    [{ get: async () => ({ status: 200, data: { routes: [] } }) }, { status: 200, code: 'no_route' }],
+    [{ get: async () => { throw Object.assign(new Error(`timeout for https://x?key=${SECRET}`), { code: 'ECONNABORTED' }); } }, { status: null, code: 'timeout' }],
   ];
   for (const [http, expected] of cases) {
-    const fetchEta = createMapplsEtaProvider({ apiKey: SECRET, http });
+    const fetchEta = createTomTomEtaProvider({ apiKey: SECRET, http });
     await assert.rejects(fetchEta({ origin: ORIGIN, destination: DESTINATION, vehicleMode: 'car' }), (error) => {
       assert.ok(error instanceof TrafficEtaProviderError);
       assert.equal(error.status, expected.status);
       assert.equal(error.code, expected.code);
       assert.ok(!JSON.stringify({ ...error, message: error.message }).includes(SECRET));
-      assert.ok(!error.message.includes('route.mappls.com'));
+      assert.ok(!error.message.includes('api.tomtom.com'));
       return true;
     });
   }
@@ -179,7 +181,7 @@ test('a valid traffic ETA is cached in Redis with the data contract fields', asy
   const { eta, refreshed } = await resolveAt(service);
 
   assert.equal(refreshed, true);
-  assert.equal(calls.mappls, 1);
+  assert.equal(calls.tomtom, 1);
   assert.deepEqual(eta, {
     requestId: '44',
     technicianLat: ORIGIN.lat,
@@ -189,7 +191,7 @@ test('a valid traffic ETA is cached in Redis with the data contract fields', asy
     etaSeconds: 900,
     distanceMeters: 4_200,
     trafficAware: true,
-    provider: 'mappls',
+    provider: 'tomtom',
     calculatedAt: new Date(START).toISOString(),
   });
   assert.deepEqual(JSON.parse(await redis.get(trafficEtaCacheKey('44'))), eta);
@@ -197,10 +199,10 @@ test('a valid traffic ETA is cached in Redis with the data contract fields', asy
   assert.equal(await redis.get(trafficEtaLockKey('44')), null, 'lock released after a successful refresh');
 });
 
-test('falls back to OSRM, marked not traffic-aware, when Mappls fails or has no key', async () => {
-  const failing = createHarness({ mappls: async () => { throw new TrafficEtaProviderError('mappls', { status: 500, code: 'http_error' }); } });
+test('falls back to OSRM, marked not traffic-aware, when TomTom fails or has no key', async () => {
+  const failing = createHarness({ tomtom: async () => { throw new TrafficEtaProviderError('tomtom', { status: 500, code: 'http_error' }); } });
   const { eta } = await resolveAt(failing.service);
-  assert.equal(failing.calls.mappls, 1);
+  assert.equal(failing.calls.tomtom, 1);
   assert.equal(failing.calls.osrm, 1);
   assert.equal(eta.trafficAware, false);
   assert.equal(eta.provider, 'osrm');
@@ -218,20 +220,20 @@ test('falls back to OSRM, marked not traffic-aware, when Mappls fails or has no 
   const fallback = await resolveAt(unconfigured);
   assert.equal(fallback.eta.provider, 'osrm');
   assert.equal(fallback.eta.trafficAware, false);
-  assert.match(String(logs[0]), /MAPPLS_REST_API_KEY is not set/);
+  assert.match(String(logs[0]), /TOMTOM_API_KEY is not set/);
 });
 
-test('a rejected or rate-limited Mappls key backs off to OSRM without retrying each refresh', async () => {
+test('a rejected or rate-limited TomTom key backs off to OSRM without retrying each refresh', async () => {
   const { service, redis, calls, clock } = createHarness({
-    mappls: async () => { throw new TrafficEtaProviderError('mappls', { status: 403, code: 'http_error' }); },
+    tomtom: async () => { throw new TrafficEtaProviderError('tomtom', { status: 403, code: 'http_error' }); },
   });
 
   await resolveAt(service);
-  assert.equal(await redis.get(trafficEtaBackoffKey('mappls')), '403');
+  assert.equal(await redis.get(trafficEtaBackoffKey('tomtom')), '403');
 
   clock.now += 45_000;
   await resolveAt(service, { origin: moveBy(ORIGIN, 200) });
-  assert.equal(calls.mappls, 1, 'Mappls is not retried during the backoff');
+  assert.equal(calls.tomtom, 1, 'TomTom is not retried during the backoff');
   assert.equal(calls.osrm, 2);
 });
 
@@ -244,7 +246,7 @@ test('a cache hit avoids the provider and many GPS fixes do not each refresh', a
     const { refreshed } = await resolveAt(service, { origin: moveBy(ORIGIN, fix * 30) });
     assert.equal(refreshed, false);
   }
-  assert.equal(calls.mappls, 1);
+  assert.equal(calls.tomtom, 1);
 });
 
 test('the cache refreshes on its interval, sooner after a big move, and slower when stationary', async () => {
@@ -254,7 +256,7 @@ test('the cache refreshes on its interval, sooner after a big move, and slower w
   assert.equal((await resolveAt(moving.service, { origin: moveBy(ORIGIN, 100) })).refreshed, false);
   moving.clock.now += 1_000;
   assert.equal((await resolveAt(moving.service, { origin: moveBy(ORIGIN, 120) })).refreshed, true);
-  assert.equal(moving.calls.mappls, 2);
+  assert.equal(moving.calls.tomtom, 2);
 
   const jump = createHarness();
   await resolveAt(jump.service);
@@ -277,16 +279,16 @@ test('an expired cache entry triggers a fresh provider call', async () => {
   assert.equal(service.peek('44', DESTINATION), null);
   const { refreshed } = await resolveAt(service);
   assert.equal(refreshed, true);
-  assert.equal(calls.mappls, 2);
+  assert.equal(calls.tomtom, 2);
 });
 
 test('concurrent refreshes for one request share a single provider call', async () => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const { service, redis, calls, clock } = createHarness({
-    mappls: async () => {
+    tomtom: async () => {
       await gate;
-      return { etaSeconds: 700, distanceMeters: 3_000, trafficAware: true, provider: 'mappls' };
+      return { etaSeconds: 700, distanceMeters: 3_000, trafficAware: true, provider: 'tomtom' };
     },
   });
 
@@ -295,8 +297,8 @@ test('concurrent refreshes for one request share a single provider call', async 
   // Another backend instance sharing Redis sees the lock and does not call the provider.
   const otherInstance = createTrafficEtaService({
     redis,
-    config: getTrafficEtaConfig({ TRAFFIC_ETA_ENABLED: 'true', MAPPLS_REST_API_KEY: SECRET }),
-    fetchMapplsEta: async () => { throw new Error('must not be called while locked'); },
+    config: getTrafficEtaConfig({ TRAFFIC_ETA_ENABLED: 'true', TOMTOM_API_KEY: SECRET }),
+    fetchTomTomEta: async () => { throw new Error('must not be called while locked'); },
     fetchOsrmEta: async () => { throw new Error('must not be called while locked'); },
     now: () => clock.now,
     log: () => {},
@@ -307,7 +309,7 @@ test('concurrent refreshes for one request share a single provider call', async 
 
   release();
   const [a, b] = await Promise.all([first, second]);
-  assert.equal(calls.mappls, 1);
+  assert.equal(calls.tomtom, 1);
   assert.equal(a.refreshed, true);
   assert.equal(b.refreshed, false);
   assert.equal(b.eta.etaSeconds, 700);
@@ -326,7 +328,7 @@ test('a destination change or another request gets its own ETA, never the old on
   assert.equal(service.peek('45', DESTINATION), null);
   const other = await resolveAt(service, { requestId: '45' });
   assert.equal(other.eta.requestId, '45');
-  assert.equal(calls.mappls, 3);
+  assert.equal(calls.tomtom, 3);
 });
 
 test('completed, cancelled or arrived requests stop refreshing and drop the cached ETA', async () => {
@@ -337,13 +339,13 @@ test('completed, cancelled or arrived requests stop refreshing and drop the cach
     assert.deepEqual(result, { eta: null, refreshed: false });
     assert.equal(await redis.get(trafficEtaCacheKey('44')), null, status);
     assert.equal(service.peek('44', DESTINATION), null);
-    assert.equal(calls.mappls, 1, status);
+    assert.equal(calls.tomtom, 1, status);
   }
 });
 
 test('ETA logs and warnings never contain the provider key', async () => {
   const { service, logs } = createHarness({
-    mappls: async () => { throw new TrafficEtaProviderError('mappls', { status: 401, code: 'http_error' }); },
+    tomtom: async () => { throw new TrafficEtaProviderError('tomtom', { status: 401, code: 'http_error' }); },
   });
   await resolveAt(service);
   assert.ok(logs.length > 0);
@@ -406,7 +408,7 @@ test('behind the flag, the fix is published at once and the fresh ETA follows wi
     etaSeconds: 900,
     distanceMeters: 4_200,
     trafficAware: true,
-    provider: 'mappls',
+    provider: 'tomtom',
     calculatedAt: new Date(START).toISOString(),
   });
   assert.equal(events[1].sequenceId, 1001);
@@ -421,12 +423,12 @@ test('behind the flag, the fix is published at once and the fresh ETA follows wi
   assert.equal(events.length, 3);
   assert.equal(events[2].sequenceId, 1002);
   assert.equal(events[2].eta.etaSeconds, 900);
-  assert.equal(harness.calls.mappls, 1);
+  assert.equal(harness.calls.tomtom, 1);
 });
 
 test('a provider outage never blocks or breaks location publishing', async () => {
   const harness = createHarness({
-    mappls: async () => { throw new TrafficEtaProviderError('mappls', { status: 503, code: 'http_error' }); },
+    tomtom: async () => { throw new TrafficEtaProviderError('tomtom', { status: 503, code: 'http_error' }); },
     osrm: async () => { throw new TrafficEtaProviderError('osrm', { code: 'route_failed' }); },
   });
   const { events, publisher } = createFlaggedPublisher(harness);

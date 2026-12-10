@@ -1,4 +1,5 @@
 import axios from "axios";
+import { englishOnly } from "./tomtomPlaces.js";
 
 const DEFAULT_PROVIDER = "nominatim";
 const DEFAULT_COUNTRY_CODES = "in";
@@ -46,7 +47,7 @@ function setCached(key, value) {
 
 function normalizeProviderName(value) {
   const provider = String(value || process.env.LOCATION_SEARCH_PROVIDER || DEFAULT_PROVIDER).trim().toLowerCase();
-  if (["nominatim", "photon", "pelias"].includes(provider)) return provider;
+  if (["nominatim", "photon", "pelias", "tomtom"].includes(provider)) return provider;
   return DEFAULT_PROVIDER;
 }
 
@@ -209,6 +210,27 @@ function normalizePeliasResult(feature) {
   };
 }
 
+/** One TomTom search answer as a place, with names and addresses kept in English. */
+export function normalizeTomTomResult(entry) {
+  const coordinate = parseCoordinatePair(entry?.position?.lat, entry?.position?.lon);
+  if (!coordinate) return null;
+  const address = englishOnly(entry?.address?.freeformAddress) || "";
+  const name = firstPresent(englishOnly(entry?.poi?.name), address.split(",")[0]);
+  if (!name) return null;
+  const label = address && !address.toLowerCase().startsWith(name.toLowerCase()) ? `${name}, ${address}` : address || name;
+  return {
+    id: String(entry?.id ?? `${coordinate.lat},${coordinate.lng}`),
+    label,
+    name,
+    address: address || label,
+    lat: coordinate.lat,
+    lng: coordinate.lng,
+    category: firstPresent(entry?.poi?.categories?.[0], entry?.type) || null,
+    provider: "tomtom",
+    importance: Number.isFinite(Number(entry?.score)) ? Number(entry.score) : null,
+  };
+}
+
 function getCountryCodes() {
   return String(process.env.LOCATION_SEARCH_COUNTRY_CODES || DEFAULT_COUNTRY_CODES).trim();
 }
@@ -286,6 +308,38 @@ async function searchWithPelias({ query, limit, lat, lng }) {
     .filter(Boolean);
 }
 
+async function searchWithTomTom({ query, limit, lat, lng }) {
+  const apiKey = String(process.env.TOMTOM_API_KEY || "").trim();
+  if (!apiKey) {
+    throw new LocationProviderError("TomTom search is not configured.", 503, "provider_not_configured");
+  }
+  const baseUrl = String(process.env.TOMTOM_SEARCH_BASE_URL || "https://api.tomtom.com").replace(/\/+$/, "");
+  const params = { key: apiKey, typeahead: true, limit, countrySet: "IN", language: "en-GB", view: "IN" };
+  if (lat != null && lng != null) {
+    params.lat = lat;
+    params.lon = lng;
+  }
+  // Statuses are turned into plain errors here, so the address with the key never reaches a log.
+  const response = await withProviderRetry(async () => {
+    let reply;
+    try {
+      reply = await axios.get(`${baseUrl}/search/2/search/${encodeURIComponent(query)}.json`, {
+        timeout: PROVIDER_TIMEOUT_MS,
+        params,
+        headers: { Accept: "application/json" },
+        validateStatus: () => true,
+      });
+    } catch (error) {
+      throw new Error(error?.code === "ECONNABORTED" ? "TomTom search timed out" : "TomTom search could not be reached");
+    }
+    if (reply.status !== 200) throw Object.assign(new Error(`TomTom search failed (${reply.status})`), { response: { status: reply.status } });
+    return reply;
+  }, "tomtom search");
+  return (Array.isArray(response.data?.results) ? response.data.results : [])
+    .map(normalizeTomTomResult)
+    .filter(Boolean);
+}
+
 export async function searchLocations(input = {}) {
   const query = normalizeQuery(input.query ?? input.q);
   const limit = normalizeLimit(input.limit);
@@ -303,7 +357,9 @@ export async function searchLocations(input = {}) {
     const results =
       provider === "photon"
         ? await searchWithPhoton(payload)
-        : provider === "pelias"
+        : provider === "tomtom"
+          ? await searchWithTomTom(payload)
+          : provider === "pelias"
           ? await searchWithPelias(payload)
           : await searchWithNominatim(payload);
 

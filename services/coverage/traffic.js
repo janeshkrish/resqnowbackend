@@ -1,6 +1,5 @@
 import axios from "axios";
 import { getRoute } from "../routeService.js";
-import { createMapplsEtaProvider, getTrafficEtaConfig } from "../trafficEtaService.js";
 import { istDayStart, istHour } from "../istTime.js";
 import { distanceKm } from "./geo.js";
 import { rows, toMs } from "./store.js";
@@ -58,28 +57,10 @@ export function createTomTomProvider({ apiKey, baseUrl = "https://api.tomtom.com
   };
 }
 
-/** Mappls gives the time in traffic; the empty-road time comes from the route server. */
-export function createMapplsTrafficProvider({ apiKey, baseUrl, timeoutMs, fetchEta = createMapplsEtaProvider({ apiKey, baseUrl, timeoutMs }), route = getRoute }) {
-  return async ({ origin, destination }) => {
-    let live;
-    try {
-      live = await fetchEta({ origin, destination, vehicleMode: "car" });
-    } catch (error) {
-      throw Object.assign(new TrafficUnavailable(error?.code || "provider"), { status: error?.status });
-    }
-    const empty = await route({ points: [origin, destination], overview: "simplified" });
-    const free = Number(empty?.durationMinutes) * 60;
-    if (!(live?.etaSeconds > 0) || !(free > 0)) throw new TrafficUnavailable("no route");
-    return { liveSeconds: live.etaSeconds, freeSeconds: Math.round(free) };
-  };
-}
-
 export function trafficProviders(env = process.env) {
   const providers = [];
   const tomtom = String(env.TOMTOM_API_KEY || "").trim();
   if (tomtom) providers.push({ name: "tomtom", route: createTomTomProvider({ apiKey: tomtom }) });
-  const eta = getTrafficEtaConfig(env);
-  if (eta.mapplsApiKey) providers.push({ name: "mappls", route: createMapplsTrafficProvider({ apiKey: eta.mapplsApiKey, baseUrl: eta.mapplsBaseUrl, timeoutMs: eta.timeoutMs }) });
   return providers;
 }
 

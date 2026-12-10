@@ -39,17 +39,16 @@ function harness(reply, { kind = 'ev', now = IST('2026-12-04T10:00:00') } = {}) 
   const calls = [];
   const warnings = [];
   const http = { get: async (url, options) => { calls.push({ url, options }); if (reply instanceof Error) throw reply; return reply; } };
-  const env = { TOMTOM_API_KEY: KEY, MAPPLS_REST_API_KEY: 'mappls-key' };
+  const env = { TOMTOM_API_KEY: KEY };
   const config = kind === 'ev' ? getEvChargingConfig(env) : getFuelStationConfig(env);
   const create = kind === 'ev' ? createEvChargingService : createFuelStationService;
   return { calls, warnings, service: create({ config, http, now: () => now, warn: (line) => warnings.push(line) }) };
 }
 
-test('with a TomTom key the radar searches TomTom, and Mappls only when told to or without one', () => {
+test('the radar searches TomTom for chargers and fuel pumps', () => {
   assert.equal(getEvChargingConfig({ TOMTOM_API_KEY: KEY }).provider, 'tomtom');
   assert.equal(getFuelStationConfig({ TOMTOM_API_KEY: KEY }).provider, 'tomtom');
-  assert.equal(getEvChargingConfig({ TOMTOM_API_KEY: KEY, RADAR_PLACES_PROVIDER: 'mappls' }).provider, 'mappls');
-  assert.equal(getEvChargingConfig({ MAPPLS_REST_API_KEY: 'k' }).provider, 'mappls');
+  assert.equal(getEvChargingConfig({ TOMTOM_API_KEY: KEY, RADAR_PLACES_PROVIDER: 'mappls' }).provider, 'tomtom', 'Mappls is no longer used');
 });
 
 test('EV chargers come from TomTom with their plugs, power, hours and exact distance', async () => {

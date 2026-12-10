@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import axios from 'axios';
+
+import { normalizeTomTomResult, searchLocations } from '../services/locationProviderService.js';
+
+const KEY = 'tomtom-search-key-do-not-log';
+
+function withTomTom(reply, run) {
+  return async () => {
+    const original = axios.get;
+    const before = process.env.TOMTOM_API_KEY;
+    const calls = [];
+    process.env.TOMTOM_API_KEY = KEY;
+    axios.get = async (url, options) => { calls.push({ url, options }); return typeof reply === 'function' ? reply(url, options) : reply; };
+    try { await run(calls); } finally {
+      axios.get = original;
+      if (before === undefined) delete process.env.TOMTOM_API_KEY; else process.env.TOMTOM_API_KEY = before;
+    }
+  };
+}
+
+const gandhipuram = {
+  type: 'POI', id: 'IN/POI/p0/77', score: 9.1,
+  poi: { name: 'Gandhipuram Bus Stand', categories: ['bus stop'] },
+  address: { freeformAddress: 'Cross Cut Road, Gandhipuram, Coimbatore 641012, Tamil Nadu' },
+  position: { lat: 11.0177, lon: 76.9674 },
+};
+
+test('place search asks TomTom from the server, near the customer, in India and in English', withTomTom({ status: 200, data: { results: [gandhipuram] } }, async (calls) => {
+  const result = await searchLocations({ query: 'gandhipuram bus', provider: 'tomtom', lat: 11.01684, lng: 76.95583, limit: 5 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.tomtom.com/search/2/search/gandhipuram%20bus.json');
+  const { params } = calls[0].options;
+  assert.equal(params.key, KEY);
+  assert.equal(params.typeahead, true);
+  assert.equal(params.countrySet, 'IN');
+  assert.equal(params.language, 'en-GB');
+  assert.equal(params.limit, 5);
+  assert.equal(params.lat, 11.017);
+  assert.equal(params.lon, 76.956);
+  assert.equal(result.provider, 'tomtom');
+  assert.deepEqual(result.results[0], {
+    id: 'IN/POI/p0/77',
+    label: 'Gandhipuram Bus Stand, Cross Cut Road, Gandhipuram, Coimbatore 641012, Tamil Nadu',
+    name: 'Gandhipuram Bus Stand',
+    address: 'Cross Cut Road, Gandhipuram, Coimbatore 641012, Tamil Nadu',
+    lat: 11.0177,
+    lng: 76.9674,
+    category: 'bus stop',
+    provider: 'tomtom',
+    importance: 9.1,
+  });
+  assert.ok(!JSON.stringify(result).includes(KEY));
+}));
+
+test('an address without a place name is named by its first part, and Hindi script is left out', () => {
+  const hindi = 'कोयंबटूर';
+  const street = normalizeTomTomResult({ type: 'Street', id: 's1', address: { freeformAddress: `Avinashi Road, ${hindi}, Tamil Nadu` }, position: { lat: 11.02, lon: 76.99 } });
+  assert.equal(street.name, 'Avinashi Road');
+  assert.equal(street.label, 'Avinashi Road, Tamil Nadu');
+  assert.equal(street.category, 'Street');
+  assert.equal(normalizeTomTomResult({ id: 'x', address: {}, position: { lat: 1, lon: 2 } }), null);
+  assert.equal(normalizeTomTomResult({ id: 'x', poi: { name: 'Somewhere' }, position: {} }), null);
+});
+
+test('a TomTom refusal is a plain search error without the key', withTomTom({ status: 403, data: { error: 'bad key' } }, async () => {
+  const warn = console.warn;
+  const said = [];
+  console.warn = (...line) => said.push(line.join(' '));
+  try {
+    await assert.rejects(searchLocations({ query: 'refused place', provider: 'tomtom' }), (error) => {
+      assert.equal(error.statusCode, 502);
+      assert.equal(error.code, 'search_failed');
+      assert.ok(!error.message.includes(KEY));
+      return true;
+    });
+  } finally { console.warn = warn; }
+  assert.ok(said.every((line) => !line.includes(KEY)), said.join('\n'));
+}));
+
+test('without a TomTom key the search says it is not set up', async () => {
+  const before = process.env.TOMTOM_API_KEY;
+  delete process.env.TOMTOM_API_KEY;
+  try {
+    await assert.rejects(searchLocations({ query: 'no key place', provider: 'tomtom' }), { statusCode: 503, code: 'provider_not_configured' });
+  } finally { if (before !== undefined) process.env.TOMTOM_API_KEY = before; }
+});

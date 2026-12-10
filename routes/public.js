@@ -418,7 +418,7 @@ router.get("/service-prices", async (req, res) => {
 
 /**
  * GET /api/public/ev-stations?lat=..&lng=..&radius=5000
- * Nearby EV charging stations from Mappls, nearest first. Only fields Mappls returns are
+ * Nearby EV charging stations from TomTom, nearest first. Only fields TomTom returns are
  * included; live charger availability is not known and is reported as "unknown".
  */
 router.get("/ev-stations", evStationsLimiter, async (req, res) => {
@@ -432,8 +432,7 @@ router.get("/ev-stations", evStationsLimiter, async (req, res) => {
             lng: req.query.lng ?? req.query.lon,
             radiusMeters: req.query.radius,
         });
-        // While pins are still being placed the radar asks again, so that answer must not be cached.
-        res.set("Cache-Control", result.positionsPending ? "no-store" : "private, max-age=120");
+        res.set("Cache-Control", "private, max-age=120");
         return res.json(result);
     } catch (error) {
         if (error instanceof EvChargingError) {
@@ -481,7 +480,7 @@ router.post("/ev-trip", evTripLimiter, async (req, res) => {
 
 /**
  * GET /api/public/fuel-stations?lat=..&lng=..&radius=5000
- * Nearby petrol pumps and CNG stations from Mappls, nearest first, with the brand when the
+ * Nearby petrol pumps and CNG stations from TomTom, nearest first, with the brand when the
  * name shows it. Prices are city-wide; the client reads them from /fuel-prices.
  */
 router.get("/fuel-stations", evStationsLimiter, async (req, res) => {
@@ -495,8 +494,7 @@ router.get("/fuel-stations", evStationsLimiter, async (req, res) => {
             lng: req.query.lng ?? req.query.lon,
             radiusMeters: req.query.radius,
         });
-        // While pins are still being placed the radar asks again, so that answer must not be cached.
-        res.set("Cache-Control", result.positionsPending ? "no-store" : "private, max-age=120");
+        res.set("Cache-Control", "private, max-age=120");
         return res.json(result);
     } catch (error) {
         if (error instanceof EvChargingError) {

@@ -50,7 +50,7 @@ There is no frontend source, native Android/iOS project, Docker Compose, Kuberne
 | Payments | **Confirmed** | Razorpay, cash settlement, internal wallet/payout/refund ledgers |
 | Notifications | **Confirmed** | Firebase Cloud Messaging, Socket.IO, Resend email, admin SSE |
 | Documents | **Confirmed** | PDFKit invoice generation; database-backed uploads |
-| Maps/data | **Confirmed** | OSRM, Nominatim/Photon/Pelias, Mappls, Overpass, IndianAPI fuel data, Wikimedia vehicle photos |
+| Maps/data | **Confirmed** | TomTom, OSRM, Nominatim/Photon/Pelias, Overpass, IndianAPI fuel data, Wikimedia vehicle photos |
 | Tests | **Confirmed** | Built-in `node:test` and `assert`; no external test framework |
 | Client web | **Inferred** | README names a separate React/Vite frontend; not verifiable here |
 | Client mobile | **Inferred** | Capacitor integration is suggested by a dev dependency, CORS origin and OAuth deep link; no client project/config is present |
@@ -112,6 +112,10 @@ The authorized private key is now available in workspace `../resqnow-release/res
 `../resqnowfrontend/capacitor.config.ts` replaces the obsolete Render host/wildcard navigation entries with only the exact Railway backend hostname for backend callback navigation. This is a navigation setting, not the REST URL source; Google sign-in handling, `resqnow://auth/callback`, the runtime bridge, Java plugins, permissions and Firebase/native configuration were not changed. Native authentication/navigation still requires real-device acceptance.
 
 REST uses `apiFetch`/`apiUrl`; Axios admin clients use `apiUrl('/api/admin')` and `apiUrl('/api')`; Socket.IO uses `getRequiredApiBaseUrl`; `ActiveJob.tsx` supplies `apiUrl('/api/technicians/me/location')` to native technician tracking. These callers already derive the shared origin correctly and were left unchanged. Application ID **`com.resqnow1.app`** and Android **1.3/code 4** were retained: code 4 exceeds the verified direct-download code 3, with no evidence here justifying another increment. Higher versions in other channels remain unverified.
+
+### All maps moved from Mappls to TomTom — 2026-12-10
+
+Mappls is no longer used anywhere. Every map in the website and the Android app draws TomTom tiles through `/api/public/map-tiles` (the key stays on the server); the Android app shows the same web map inside the app instead of the native Mappls SDK. Place search uses `/api/public/location-search?provider=tomtom`; chargers and fuel pumps come only from TomTom (the OpenStreetMap pin placer for Mappls stations is gone); live-tracking and coverage traffic ETAs use TomTom routing. `MAPPLS_*` settings are no longer read. The Mappls sections below are history.
 
 ### Native Mappls Android integration plan — 2026-11-02
 
@@ -330,7 +334,7 @@ Evidence: `routes/technicians.js`, `controllers/technicianController.js`, `servi
 
 Socket.IO is initialized on the HTTP server and scaled through the Redis adapter. Location input is identity-bound and checks assignment, coordinate bounds, timestamp/sequence ordering and an implausible-speed threshold. A Lua-backed Redis store holds the newest point for approximately 30 seconds; SQL history is sampled (roughly 15 seconds or 50 meters). REST location recovery uses the same canonical pipeline.
 
-The publisher sends live points to authorized rooms and periodically enriches them with route/ETA data. OSRM is the default router; Mappls can supply traffic ETA. Admin/user/technician notifications also use Socket.IO. Evidence: `services/liveTrackingCanonicalPipeline.js`, `services/liveTrackingIngestion.js`, `services/liveTrackingStore.js`, `services/liveTrackingPublisher.js`, `services/socket.js`, `services/routeService.js`, `services/trafficEtaService.js`.
+The publisher sends live points to authorized rooms and periodically enriches them with route/ETA data. TomTom supplies the traffic ETA (OSRM when TomTom is unavailable or `TRAFFIC_ETA_PROVIDER=osrm`). Admin/user/technician notifications also use Socket.IO. Evidence: `services/liveTrackingCanonicalPipeline.js`, `services/liveTrackingIngestion.js`, `services/liveTrackingStore.js`, `services/liveTrackingPublisher.js`, `services/socket.js`, `services/routeService.js`, `services/trafficEtaService.js`.
 
 ## 16. Payment Architecture
 
@@ -362,7 +366,7 @@ SSE and some caches are process-local, so they do not automatically scale across
 | Redis | BullMQ, Socket.IO adapter, live tracking/cache | dispatch/tracking/socket services |
 | OSRM | Road route, distance and ETA | `services/routeService.js` |
 | Nominatim/Photon/Pelias | Place search/reverse geocoding | `services/locationProviderService.js` |
-| Mappls | EV/fuel place details and optional traffic ETA | EV/station/traffic services |
+| TomTom | Map tiles, place search, EV/fuel places and traffic ETA | Map tiles, location search, EV/station/traffic services |
 | Overpass/OpenStreetMap | Station positions | `services/stationPositions.js` |
 | IndianAPI-compatible fuel API | Fuel prices | `services/fuelPriceProvider.js` |
 | Wikimedia/Wikipedia | Vehicle photos | `services/vehiclePhotoService.js` |
@@ -383,7 +387,7 @@ Variable names by domain (values must never be committed or copied into docs):
 - **Redis/dispatch:** `REDIS_URL`, `DISPATCH_WORKER_EMBEDDED`, `DISPATCH_WORKER_CONCURRENCY`, `DISPATCH_OFFER_TIMEOUT_MS`, `DISPATCH_RETRY_DELAY_MS`, `DISPATCH_MAX_RETRIES`, `DISPATCH_REDIS_CONNECT_TIMEOUT_MS`, `DISPATCH_RECOVERY_WINDOW_MINUTES`, `DISPATCH_RECOVERY_LIMIT`, `DISPATCH_ETA_MATRIX_LIMIT`.
 - **Firebase:** `FIREBASE_SERVICE_ACCOUNT`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_SERVICE_ACCOUNT_BASE64`, `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`.
 - **Location/routing:** `LOCATION_SEARCH_PROVIDER`, `LOCATION_SEARCH_COUNTRY_CODES`, `LOCATION_SEARCH_VIEWBOX`, `LOCATION_SEARCH_BOUNDED`, `LOCATION_SEARCH_RATE_LIMIT_PER_MINUTE`, `LOCATION_CACHE_TTL_MS`, `LOCATION_PROVIDER_TIMEOUT_MS`, `LOCATION_PROVIDER_RETRY_ATTEMPTS`, `LOCATION_PROVIDER_RETRY_DELAY_MS`, `LOCATION_PROVIDER_USER_AGENT`, `NOMINATIM_BASE_URL`, `PHOTON_BASE_URL`, `PELIAS_BASE_URL`, `REVERSE_GEOCODE_RATE_LIMIT_PER_MINUTE`, `OSRM_URL`, `OSRM_ROUTE_URL`, `OSRM_CAR_ROUTE_URL`, `OSRM_TWO_WHEELER_ROUTE_URL`, `OSRM_COMMERCIAL_ROUTE_URL`, `ROUTE_PROVIDER_TIMEOUT_MS`, `TOWING_ROUTE_TIMEOUT_MS`, `ROUTE_CACHE_TTL_MS`, `ROUTE_PROVIDER_RETRY_ATTEMPTS`, `ROUTE_PROVIDER_RETRY_DELAY_MS`, `ROUTE_RATE_LIMIT_PER_MINUTE`.
-- **Map/stations/traffic:** `MAPPLS_REST_API_KEY`, `MAPPLS_NEARBY_URL`, `MAPPLS_PLACE_DETAILS_URL`, `EV_SEARCH_RADIUS_METERS`, `EV_SEARCH_DETAILS_LIMIT`, `EV_SEARCH_TIMEOUT_MS`, `EV_SEARCH_CACHE_TTL_MS`, `FUEL_SEARCH_RADIUS_METERS`, `FUEL_SEARCH_DETAILS_LIMIT`, `FUEL_SEARCH_TIMEOUT_MS`, `FUEL_SEARCH_CACHE_TTL_MS`, `EV_SEARCH_RATE_LIMIT_PER_MINUTE`, `STATION_POSITIONS`, `OVERPASS_URL`, `TRAFFIC_ETA_ENABLED`, `TRAFFIC_ETA_PROVIDER`, `MAPPLS_ROUTE_BASE_URL`, `TRAFFIC_ETA_TIMEOUT_MS`, `TRAFFIC_ETA_REFRESH_MS`, `TRAFFIC_ETA_CACHE_TTL_MS`, `LIVE_TRACKING_DIAGNOSTICS`.
+- **Map/stations/traffic:** `TOMTOM_API_KEY`, `EV_SEARCH_RADIUS_METERS`, `EV_SEARCH_TIMEOUT_MS`, `EV_SEARCH_CACHE_TTL_MS`, `FUEL_SEARCH_RADIUS_METERS`, `FUEL_SEARCH_TIMEOUT_MS`, `FUEL_SEARCH_CACHE_TTL_MS`, `EV_SEARCH_RATE_LIMIT_PER_MINUTE`, `TRAFFIC_ETA_ENABLED`, `TRAFFIC_ETA_PROVIDER` (`tomtom` or `osrm`), `TOMTOM_ROUTE_BASE_URL`, `TRAFFIC_ETA_TIMEOUT_MS`, `TRAFFIC_ETA_REFRESH_MS`, `TRAFFIC_ETA_CACHE_TTL_MS`, `LIVE_TRACKING_DIAGNOSTICS`.
 - **Fuel/pricing:** `FUEL_PRICE_PROVIDER`, `FUEL_PRICE_API_KEY`, `FUEL_PRICE_API_BASE_URL`, `FUEL_PRICE_API_TIMEOUT_MS`, `FUEL_PRICE_CACHE_TTL_MS`, `FUEL_PRICE_SYNC_AFTER_IST_HOUR`, `FUEL_PRICE_RATE_LIMIT_PER_MINUTE`, `PRICING_CONFIG_CACHE_TTL_MS`, `SERVICE_PRICE_CACHE_TTL_MS`, `SERVICE_PRICE_MIN_VALID`.
 - **OTP/operations:** `OTP_TTL_MINUTES`, `OTP_DEBUG_ROUTE_ENABLED`, `OTP_DEBUG_TOKEN`, `OPS_MONITOR_INTERVAL_MS`, `OPS_MONITOR_CONCURRENCY`, `OPS_MONITOR_ROUTE_ETA_BUDGET`, `TECHNICIAN_ACTIVITY_MONITOR_ENABLED`, `TECHNICIAN_ACTIVITY_MONITOR_INTERVAL_MS`, `TECHNICIAN_ACTIVITY_IDLE_TIMEOUT_MINUTES`, `TECHNICIAN_LOGIN_REMINDER_INACTIVITY_MINUTES`, `TECHNICIAN_LOGIN_REMINDER_COOLDOWN_MINUTES`, `TECHNICIAN_LOGIN_REMINDER_BATCH_SIZE`.
 - **APK:** `ANDROID_APK_PATH`, `APK_PATH`, `ANDROID_APK_RELEASE_DIR`, `APK_RELEASE_DIR`, `ANDROID_APK_FILE_NAME`, `APK_FILE_NAME`.

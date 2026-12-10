@@ -1,8 +1,8 @@
 import axios from "axios";
 
 /**
- * TomTom's map pictures for the customer's live radar, fetched here so the key never reaches a browser.
- * India's own borders (view=IN) and English names. Only the radar uses these; every other map stays on Mappls.
+ * TomTom's map pictures for every map in the website and the Android app, fetched here so the key
+ * never reaches a browser or phone. India's own borders (view=IN) and English names.
  */
 export class MapTileError extends Error {
     constructor(statusCode, code, message) {

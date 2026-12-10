@@ -172,7 +172,7 @@ test("live traffic: both times come from one call, and the key is never part of 
   const bad = createTomTomProvider({ apiKey: "secret-key", http: { get: async () => ({ status: 403, data: {} }) } });
   await assert.rejects(bad({ origin: { lat: 1, lng: 2 }, destination: { lat: 3, lng: 4 } }), (error) => error.status === 403 && !String(error.message).includes("secret-key"));
   assert.deepEqual(trafficProviders({}).map((item) => item.name), []);
-  assert.deepEqual(trafficProviders({ TOMTOM_API_KEY: "a", MAPPLS_REST_API_KEY: "b" }).map((item) => item.name), ["tomtom", "mappls"]);
+  assert.deepEqual(trafficProviders({ TOMTOM_API_KEY: "a", MAPPLS_REST_API_KEY: "b" }).map((item) => item.name), ["tomtom"], "Mappls is no longer a traffic source");
 });
 
 test("live traffic: refused providers rest, the daily limit holds, and nothing is made up without one", async () => {
@@ -207,14 +207,14 @@ test("live traffic: one odd road does not end the round, and a service that neve
   const odd = createTraffic({ providers: [{ name: "a", route: async () => { n += 1; if (n === 1) throw new Error("no route"); return { liveSeconds: 900, freeSeconds: 600 }; } }], now: () => clock, env: {}, warn: (line) => said.push(line) });
   assert.equal(await odd.sample(pool, data), 7, "eight journeys, one without a road");
   assert.equal(said.length, 0);
-  const dead = createTraffic({ providers: [{ name: "mappls", route: async () => { n += 1; throw new Error("secret-free"); } }], now: () => clock, env: {}, warn: (line) => said.push(line) });
+  const dead = createTraffic({ providers: [{ name: "backup", route: async () => { n += 1; throw new Error("secret-free"); } }], now: () => clock, env: {}, warn: (line) => said.push(line) });
   n = 0;
   assert.equal(await dead.sample(pool, data), 0);
   assert.equal(n, 5, "it stops after five, not after every place on the map");
   assert.equal(said.length, 1);
   const loaded = await dead.load(quietPool(), book);
-  assert.deepEqual([loaded.configured, loaded.providers], [true, ["mappls"]]);
-  assert.deepEqual(loaded.problems, [{ provider: "mappls", reason: "silent", at: "2026-11-29T12:00:00.000Z" }]);
+  assert.deepEqual([loaded.configured, loaded.providers], [true, ["backup"]]);
+  assert.deepEqual(loaded.problems, [{ provider: "backup", reason: "silent", at: "2026-11-29T12:00:00.000Z" }]);
   assert.equal(await dead.sample(pool, data), 0);
   assert.equal(n, 5, "left alone for a while");
 });
@@ -300,7 +300,7 @@ test("live traffic: a late start does not pour the day into a few rounds, and a 
   // The service that is down costs no more than it must, and the other one's answers still count.
   const { data: own, pool, usage } = trafficWorld();
   let dead = 0;
-  const two = createTraffic({ providers: [{ name: "tomtom", route: async () => { dead += 1; throw Object.assign(new Error("no"), { status: 403 }); } }, { name: "mappls", route: async () => ({ liveSeconds: 900, freeSeconds: 600 }) }], now: () => at("06:00"), env: {}, warn: () => {} });
+  const two = createTraffic({ providers: [{ name: "tomtom", route: async () => { dead += 1; throw Object.assign(new Error("no"), { status: 403 }); } }, { name: "backup", route: async () => ({ liveSeconds: 900, freeSeconds: 600 }) }], now: () => at("06:00"), env: {}, warn: () => {} });
   const saved = await two.sample(pool, own);
   assert.equal(dead, 1);
   assert.equal(usage.get("2026-12-02").rounds, saved + 1);
