@@ -11,8 +11,8 @@ RUN npm ci --omit=dev
 # Copy source code
 COPY . .
 
-# Expose API port
-EXPOSE 3001
+# The app listens on PORT (Railway sets it); 5000 is its default (index.js).
+EXPOSE 5000
 
 # Start the server
 CMD ["npm", "start"]
