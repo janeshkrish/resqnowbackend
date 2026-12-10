@@ -3,6 +3,7 @@ import { jobDispatchService } from "./jobDispatchService.js";
 import { loadTechnicianFleetVehicles } from "./towTruckCapability.js";
 import { isTowingServiceType } from "./towingServiceType.js";
 import { loadChargingServiceProfiles } from './vehicleServiceCompatibility.js';
+import { attachFleetSpareUnits } from "./technicianStateService.js";
 
 export const jobMatcher = {
     async findBestMatch(jobRequest, excludeTechnicianIds = [], { pool: suppliedPool } = {}) {
@@ -11,6 +12,7 @@ export const jobMatcher = {
             let [rows] = await pool.query("SELECT * FROM technicians");
             rows = await loadChargingServiceProfiles(pool, jobRequest, rows);
             if (isTowingServiceType(jobRequest.service_type)) rows = await loadTechnicianFleetVehicles(pool, rows);
+            rows = await attachFleetSpareUnits(pool, rows);
             const { analysis } = jobDispatchService.analyzeTechnicians(jobRequest, rows, null);
             const excluded = new Set((excludeTechnicianIds || []).map((id) => String(id)));
 

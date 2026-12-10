@@ -1505,6 +1505,7 @@ router.get("/:id", verifyUser, async (req, res) => {
         t.service_costs as technician_service_costs,
         t.latitude as technician_lat,
         t.longitude as technician_lng,
+        t.fleet_dispatch as technician_fleet_dispatch,
         u.full_name as customer_name,
         u.phone as customer_phone
       FROM service_requests sr
@@ -1555,6 +1556,34 @@ router.get("/:id", verifyUser, async (req, res) => {
             ...buildTowingRouteResponseFields(row),
             ...paymentDetails,
         };
+
+        if (request.technician && Number(row.technician_fleet_dispatch) === 1) {
+            // A fleet owner's driver does this job: the customer sees and calls the driver, not the office.
+            // The owner's own position is their yard, never the truck, so it is not shown.
+            request.technician.location = { lat: null, lng: null };
+            const [driven] = await pool.query(
+                `SELECT m.name AS driver_name, m.phone AS driver_phone, v.vehicle_number, v.vehicle_type
+                 FROM fleet_trips ft
+                 JOIN technician_team_members m ON m.id = ft.member_id
+                 JOIN technician_fleet_vehicles v ON v.id = ft.vehicle_id
+                 WHERE ft.request_id = ? AND ft.technician_id = ? AND ft.status = 'active'
+                 ORDER BY ft.created_at DESC
+                 LIMIT 1`,
+                [requestId, row.technician_id]
+            );
+            const trip = driven[0];
+            request.technician.fleet = {
+                company: row.technician_name || null,
+                driverAssigned: Boolean(trip),
+                vehicleNumber: trip?.vehicle_number || null,
+                vehicleType: trip?.vehicle_type || null,
+            };
+            if (trip) {
+                request.technician.name = trip.driver_name || request.technician.name;
+                request.technician.phone = trip.driver_phone || request.technician.phone;
+                request.technician.avatar_url = null;
+            }
+        }
 
         if (request.technician && hasAcceptedRequestPricing(row)) {
             const liveLocation = await getLiveTrackingRuntime().ingestion.getRecoverySnapshot({

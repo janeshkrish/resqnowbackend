@@ -51,6 +51,7 @@ import {
 } from "../services/marketplaceWithdrawalService.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { isTowingServiceType } from "../services/towingServiceType.js";
+import { isFleetDispatchTechnician } from "../services/technicianStateService.js";
 import { buildTechnicianJobDetails } from "../services/technicianJobDetails.js";
 import { getLiveTrackingRuntime } from "../services/liveTrackingRuntime.js";
 import { isLiveTrackingStatus } from "../services/liveTrackingIngestion.js";
@@ -417,6 +418,7 @@ function rowToTechnician(row) {
     longitude: row.longitude ? parseFloat(row.longitude) : null,
     is_active: !!row.is_active,
     is_available: !!row.is_available,
+    fleet_dispatch: Number(row.fleet_dispatch) === 1,
     admin_hidden: row.admin_hidden != null && Boolean(Number(row.admin_hidden)),
     is_logged_in: !!row.is_logged_in,
     last_login_at: row.last_login_at || null,
@@ -923,9 +925,10 @@ async function fetchActiveTechnicianJob(technicianId) {
   const pool = await db.getPool();
   const statusPlaceholders = ACTIVE_TECHNICIAN_JOB_STATUSES.map(() => "?").join(", ");
   const [rows] = await pool.query(
-    `SELECT sr.*, u.full_name AS user_name, u.phone AS user_phone
+    `SELECT sr.*, u.full_name AS user_name, u.phone AS user_phone, owner.fleet_dispatch AS owner_fleet_dispatch
      FROM service_requests sr
      LEFT JOIN users u ON sr.user_id = u.id
+     LEFT JOIN technicians owner ON owner.id = sr.technician_id
      WHERE sr.technician_id = ?
        AND LOWER(COALESCE(sr.status, '')) IN (${statusPlaceholders})
      ORDER BY sr.updated_at DESC, sr.created_at DESC
@@ -936,6 +939,8 @@ async function fetchActiveTechnicianJob(technicianId) {
   if (!Array.isArray(rows) || rows.length === 0) return null;
 
   const job = rows[0];
+  // A fleet owner's jobs are driven by their drivers and shown on the fleet board, not as one job of their own.
+  if (isFleetDispatchTechnician({ fleet_dispatch: job.owner_fleet_dispatch })) return null;
   const [paymentRows] = await pool.query(
     `SELECT payment_method, amount, base_amount, platform_fee, payment_fee, is_settled, status, currency
      FROM payments

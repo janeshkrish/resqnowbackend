@@ -47,6 +47,47 @@ export function isTerminalJobStatus(status) {
   return TERMINAL_JOB_STATUSES.has(normalizeStatus(status));
 }
 
+/** A fleet owner's drivers do the jobs: the account takes one job per ready driver. */
+export function isFleetDispatchTechnician(technician) {
+  return Number(technician?.fleet_dispatch) === 1;
+}
+
+// A ready driver is on duty and has a truck of the same owner that is not off the road.
+export async function countReadyFleetUnits(connOrPool, technicianId) {
+  const [rows] = await connOrPool.query(
+    `SELECT COUNT(*) AS units
+     FROM technician_team_members m
+     JOIN technician_fleet_vehicles v ON v.id = m.assigned_vehicle_id AND v.technician_id = m.technician_id
+     WHERE m.technician_id = ? AND LOWER(COALESCE(m.role, '')) = 'driver' AND LOWER(COALESCE(m.status, '')) = 'active'
+       AND LOWER(COALESCE(v.status, 'available')) <> 'offline'`,
+    [technicianId]
+  );
+  return Number(rows?.[0]?.units) || 0;
+}
+
+export async function countActiveJobs(connOrPool, technicianId, { exceptRequestId = null, lock = false } = {}) {
+  const [rows] = await connOrPool.query(
+    `SELECT id FROM service_requests
+     WHERE technician_id = ?${exceptRequestId ? " AND id <> ?" : ""}
+       AND LOWER(TRIM(COALESCE(status, ''))) IN (${[...ACTIVE_JOB_STATUSES].map(() => "?").join(",")})${lock ? " FOR UPDATE" : ""}`,
+    [technicianId, ...(exceptRequestId ? [exceptRequestId] : []), ...ACTIVE_JOB_STATUSES]
+  );
+  return rows.length;
+}
+
+/** Adds fleet_spare_units to each fleet owner's row: ready drivers not on a job. Others are left as they are. */
+export async function attachFleetSpareUnits(connOrPool, technicians = []) {
+  const fleetOwners = technicians.filter(isFleetDispatchTechnician);
+  if (!fleetOwners.length) return technicians;
+  const spare = new Map();
+  for (const owner of fleetOwners) {
+    const units = await countReadyFleetUnits(connOrPool, owner.id);
+    const running = await countActiveJobs(connOrPool, owner.id);
+    spare.set(String(owner.id), Math.max(0, units - running));
+  }
+  return technicians.map((tech) => (spare.has(String(tech.id)) ? { ...tech, fleet_spare_units: spare.get(String(tech.id)) } : tech));
+}
+
 export class JobOwnershipError extends Error {
   constructor(code, message) {
     super(message);
@@ -85,20 +126,35 @@ export async function markTechnicianReserved(connOrPool, technicianId, requestId
   const [rows] = await connOrPool.query("SELECT * FROM technicians WHERE id = ? FOR UPDATE", [techId]);
   const technician = rows[0];
   if (!technician) throw new JobOwnershipError("technician_not_found", "Technician not found.");
-  const pointer = recordId(technician.current_job_id);
+  const fleet = isFleetDispatchTechnician(technician);
+  const pointer = fleet ? null : recordId(technician.current_job_id);
   if (pointer && pointer !== jobId) {
     throw new JobOwnershipError("technician_busy", "You already have another active job.");
   }
-  // Use a current locking read: an earlier pricing query may have established a
-  // repeatable-read snapshot before a competing reservation committed.
-  const [activeJobs] = await connOrPool.query(
-    `SELECT id FROM service_requests
-     WHERE technician_id = ? AND id <> ?
-       AND LOWER(TRIM(COALESCE(status, ''))) IN (${[...ACTIVE_JOB_STATUSES].map(() => "?").join(",")})
-     LIMIT 1 FOR UPDATE`,
-    [techId, jobId, ...ACTIVE_JOB_STATUSES]
-  );
-  if (activeJobs.length) throw new JobOwnershipError("technician_busy", "You already have another active job.");
+  if (fleet) {
+    // The owner row is locked above, so two offers cannot both take the last free driver.
+    const job = request || (await connOrPool.query("SELECT * FROM service_requests WHERE id = ? LIMIT 1", [jobId]))[0][0];
+    request = job;
+    const ownedAndRunning = alreadyOwned && recordId(job?.technician_id) === techId && isActiveJobStatus(job?.status);
+    if (!ownedAndRunning) {
+      const running = await countActiveJobs(connOrPool, techId, { exceptRequestId: jobId, lock: true });
+      const units = await countReadyFleetUnits(connOrPool, techId);
+      if (running >= units) {
+        throw new JobOwnershipError("technician_busy", units ? "All your drivers are on jobs." : "Add a driver with a truck to take fleet jobs.");
+      }
+    }
+  } else {
+    // Use a current locking read: an earlier pricing query may have established a
+    // repeatable-read snapshot before a competing reservation committed.
+    const [activeJobs] = await connOrPool.query(
+      `SELECT id FROM service_requests
+       WHERE technician_id = ? AND id <> ?
+         AND LOWER(TRIM(COALESCE(status, ''))) IN (${[...ACTIVE_JOB_STATUSES].map(() => "?").join(",")})
+       LIMIT 1 FOR UPDATE`,
+      [techId, jobId, ...ACTIVE_JOB_STATUSES]
+    );
+    if (activeJobs.length) throw new JobOwnershipError("technician_busy", "You already have another active job.");
+  }
   if (!alreadyOwned && pointer !== jobId && (
     normalizeStatus(technician.status) !== "approved" || !Number(technician.is_active) || !Number(technician.is_available)
   )) {
@@ -124,6 +180,9 @@ export async function markTechnicianReserved(connOrPool, technicianId, requestId
     const capability = evaluateTowTruckCapability(requiredType, fleet);
     if (capability.code) throw new JobOwnershipError(capability.code, capability.reason);
   }
+
+  // A fleet owner stays on duty while drivers are free: no one-job pointer, no busy flag.
+  if (fleet) return true;
 
   const [result] = await connOrPool.query(
     `UPDATE technicians
@@ -156,7 +215,7 @@ export async function releaseTechnicianAvailability(connOrPool, technicianId, re
            ) THEN TRUE
          ELSE FALSE
        END
-       WHERE id = ?`,
+       WHERE id = ? AND COALESCE(fleet_dispatch, 0) = 0`,
       [jobId, ...ACTIVE_JOB_STATUSES, techId]
     );
     return true;
@@ -195,8 +254,9 @@ export async function reconcileTechnicianAvailability(connOrPool) {
          )
        ) ranked_requests WHERE uuid_rank = 1
      ) active ON active.technician_id = t.id
-     SET t.current_job_id = active.active_request_id,
+     SET t.current_job_id = CASE WHEN COALESCE(t.fleet_dispatch, 0) = 1 THEN NULL ELSE active.active_request_id END,
          t.is_available = CASE
+           WHEN COALESCE(t.fleet_dispatch, 0) = 1 THEN t.is_available
            WHEN LOWER(COALESCE(t.status, '')) = 'approved'
                 AND t.is_active = TRUE
                 AND active.active_request_id IS NULL THEN TRUE

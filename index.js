@@ -65,6 +65,9 @@ import { mountCredentialSessions } from './middleware/credentialSessions.js';
 import { createPasswordRecoveryRouter } from './routes/passwordRecovery.js';
 import { ensurePasswordRecoverySchema } from './models/recoverySchema.js';
 import { ensurePasswordHelpSchema } from './models/passwordHelpSchema.js';
+import { ensureFleetTripsSchema } from './models/fleetTripsSchema.js';
+import { createFleetDriverRouter, createFleetOwnerRouter } from './routes/fleetTrips.js';
+import { sweepFleetTrips } from './services/fleetTrips.js';
 import { ensureGoogleLoginSchema } from './services/googleLogin.js';
 import { reconcileTechnicianAvailability } from "./services/technicianStateService.js";
 import {
@@ -207,6 +210,8 @@ async function bootstrapDatabase() {
 
   await ensurePasswordRecoverySchema(await getPool());
   await ensurePasswordHelpSchema({ getPool });
+  // Before availability is reconciled: it reads the fleet switch.
+  await ensureFleetTripsSchema({ getPool });
   await ensureGoogleLoginSchema(await getPool());
   await seedInitialServiceConfig();
 
@@ -303,6 +308,9 @@ function createApp() {
   });
 
   // Route mounts
+  // Before the technicians router: its admin "/:id" routes would otherwise take "/fleet".
+  app.use("/api/technicians/fleet", createFleetOwnerRouter());
+  app.use("/api/public/fleet-trips", createFleetDriverRouter());
   app.use("/api/technicians", techniciansRouter);
   app.use("/api/technician", techniciansRouter);
   app.use("/api/admin/page-visits", createAdminPageVisitsRouter());
@@ -461,6 +469,14 @@ async function startServer() {
       }
       startOperationsCommandCenterMonitor();
       bookingRecoveryTimer = startBookingDispatchRecovery();
+      // Once a minute: old driver links stop working, and owners hear when a driver's phone goes quiet.
+      setInterval(() => {
+        void getPool()
+          .then((pool) => sweepFleetTrips(pool, {
+            notifyOwner: (technicianId, data) => socketService.notifyTechnician(technicianId, "fleet:driver_quiet", data),
+          }))
+          .catch((error) => console.error("[Fleet] trip sweep failed:", error?.message || error));
+      }, 60 * 1000).unref();
       startTechnicianActivityMonitor();
       startFuelPriceSync();
       coverage.start();

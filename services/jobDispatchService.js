@@ -8,7 +8,7 @@ import {
     parseVehicleTypes,
     serviceDomainsFromCosts,
 } from "./serviceNormalization.js";
-import { markTechnicianReserved, JobOwnershipError, isActiveJobStatus } from "./technicianStateService.js";
+import { markTechnicianReserved, JobOwnershipError, isActiveJobStatus, attachFleetSpareUnits } from "./technicianStateService.js";
 import { estimateTechnicianEarningForRequest } from "./technicianEarningsService.js";
 import { getRoute } from "./routeService.js";
 import { recordAcceptedEvent } from "./requestEvents.js";
@@ -131,6 +131,7 @@ export const jobDispatchService = {
         if (!tech.is_active) reasons.push("inactive");
         if (!tech.is_available) reasons.push("unavailable");
         if (tech.current_job_id != null) reasons.push("busy");
+        else if (tech.fleet_spare_units != null && Number(tech.fleet_spare_units) <= 0) reasons.push("busy");
         if (tech.admin_hidden != null && Boolean(Number(tech.admin_hidden))) reasons.push("hidden_by_admin");
 
         const tLat = Number(tech.latitude);
@@ -225,6 +226,7 @@ export const jobDispatchService = {
             let [rows] = await pool.query("SELECT * FROM technicians");
             rows = await loadChargingServiceProfiles(pool, jobRequest, rows);
             if (isTowingServiceType(jobRequest.service_type)) rows = await loadTechnicianFleetVehicles(pool, rows);
+            rows = await attachFleetSpareUnits(pool, rows);
             const { criteria, analysis, reasonCounts } = this.analyzeTechnicians(jobRequest, rows, radiusKm);
 
             if (!criteria.reqType || !criteria.reqVehicle) {

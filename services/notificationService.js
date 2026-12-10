@@ -422,6 +422,23 @@ class NotificationService {
       };
     }
 
+    if (userType === "technician" && event === "fleet:driver_quiet") {
+      const driver = normalizeText(data?.driverName) || "Your driver";
+      const truck = normalizeText(data?.vehicleNumber);
+      const roadPath = "/technician/dashboard?view=road";
+      return {
+        notification: {
+          title: "Driver location stopped",
+          body: `${driver}${truck ? ` (${truck})` : ""} has not shared a location for 2 minutes. Call them.`,
+        },
+        data: stringifyDataPayload({
+          event,
+          requestId: normalizeText(data?.requestId),
+          deepLinkPath: roadPath,
+        }),
+      };
+    }
+
     if (userType === "technician" && event === "job:status_update") {
       const status = normalizeText(data?.status).toLowerCase();
       if (status !== "cancelled") return null;

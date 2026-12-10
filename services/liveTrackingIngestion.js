@@ -128,7 +128,10 @@ export function createLiveTrackingIngestion({ getPool, store, now = () => Date.n
         const [rows] = await pool.execute(
           `SELECT id, technician_id, status, service_type, vehicle_type,
                   location_lat, location_lng, customer_location_lat, customer_location_lng,
-                  drop_latitude, drop_longitude
+                  drop_latitude, drop_longitude,
+                  (SELECT COUNT(*) FROM fleet_trips ft WHERE ft.request_id = service_requests.id
+                     AND ft.technician_id = service_requests.technician_id AND ft.status = 'active') AS fleet_trips_active,
+                  (SELECT COALESCE(t.fleet_dispatch, 0) FROM technicians t WHERE t.id = service_requests.technician_id) AS owner_fleet_dispatch
            FROM service_requests
            WHERE id = ? AND technician_id = ?
            LIMIT 1`,
@@ -137,6 +140,14 @@ export function createLiveTrackingIngestion({ getPool, store, now = () => Date.n
         job = rows?.[0] || null;
       } catch {
         return { ok: false, code: 'STORE_UNAVAILABLE' };
+      }
+
+      // A driver carries this job, or will: the owner's own phone must not move the truck on the customer's map.
+      if (job && (Number(job.fleet_trips_active) > 0 || Number(job.owner_fleet_dispatch) === 1)) {
+        logLiveTrackingDiagnostic('[RT-INGEST]', 'ingestion_rejected', {
+          code: 'DRIVER_TRACKING', technicianId: String(identity.id), jobId: parsed.jobId,
+        });
+        return { ok: false, code: 'DRIVER_TRACKING' };
       }
 
       if (!job || !isLiveTrackingStatus(job.status)) {
@@ -241,6 +252,101 @@ export function createLiveTrackingIngestion({ getPool, store, now = () => Date.n
         }
       } catch (error) {
         console.error('[LiveTracking] sampled persistence failed:', error?.message || error);
+      }
+
+      publish(acceptedLocation);
+      return { ok: true, location: acceptedLocation, request: job };
+    },
+
+    /**
+     * A fleet driver's point, sent on their trip pass. It moves only that job's truck:
+     * the owner's own location, used for finding nearby jobs, stays where it is.
+     */
+    async ingestFleetTrip({ trip, payload, source }) {
+      if (!trip?.id || !trip?.technician_id || !trip?.request_id) return { ok: false, code: 'FORBIDDEN' };
+      const technicianId = String(trip.technician_id);
+      const requestId = String(trip.request_id);
+
+      let parsed;
+      let nowMs;
+      try {
+        nowMs = toNowMs(now);
+        parsed = parseTrackingLocation({ ...payload, technicianId, jobId: requestId }, nowMs);
+      } catch (error) {
+        if (error instanceof TrackingError) return { ok: false, code: error.code };
+        throw error;
+      }
+
+      let pool;
+      let job;
+      try {
+        pool = await getPool();
+        const [rows] = await pool.execute(
+          `SELECT id, technician_id, status, service_type, vehicle_type,
+                  location_lat, location_lng, customer_location_lat, customer_location_lng,
+                  drop_latitude, drop_longitude
+           FROM service_requests
+           WHERE id = ? AND technician_id = ?
+           LIMIT 1`,
+          [requestId, technicianId],
+        );
+        job = rows?.[0] || null;
+      } catch {
+        return { ok: false, code: 'STORE_UNAVAILABLE' };
+      }
+      if (!job || !isLiveTrackingStatus(job.status)) return { ok: false, code: 'NO_ACTIVE_JOB' };
+
+      let previous;
+      try {
+        previous = await store.getForFleetTrip(requestId);
+      } catch (error) {
+        if (error instanceof TrackingStoreError) return { ok: false, code: error.code };
+        throw error;
+      }
+      // A new driver on the job starts fresh: the last driver's point says nothing about this truck.
+      if (previous && String(previous.fleetTripId) !== String(trip.id)) previous = null;
+      const decision = locationDecision(previous, parsed);
+      if (decision) return { ok: false, code: decision };
+
+      const receivedAt = new Date(nowMs).toISOString();
+      const acceptedLocation = {
+        ...parsed,
+        technicianId,
+        requestId: String(job.id),
+        receivedAt,
+        locationUpdatedAt: parsed.recordedAt,
+        source: String(source || 'fleet_driver'),
+        fleetTripId: String(trip.id),
+      };
+
+      let writeResult;
+      try {
+        writeResult = await store.putIfNewer(acceptedLocation);
+      } catch (error) {
+        if (error instanceof TrackingStoreError) return { ok: false, code: error.code };
+        throw error;
+      }
+      if (!writeResult.accepted) return { ok: false, code: writeResult.code || 'OUT_OF_ORDER' };
+
+      try {
+        if (await store.claimHistorySample(acceptedLocation)) {
+          await pool.execute(
+            `INSERT INTO technician_location_history
+              (technician_id, service_request_id, latitude, longitude, recorded_at, received_at,
+               sequence_id, accuracy_m, speed_mps, heading_degrees)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [technicianId, acceptedLocation.requestId, acceptedLocation.lat, acceptedLocation.lng,
+              new Date(acceptedLocation.recordedAtMs), new Date(receivedAt), acceptedLocation.sequenceId,
+              acceptedLocation.accuracy, acceptedLocation.speed, acceptedLocation.heading],
+          );
+          // At most every 15 seconds: enough to tell the owner when a driver's phone goes quiet.
+          await pool.execute(
+            "UPDATE fleet_trips SET last_location_at = ?, quiet_alerted_at = NULL WHERE id = ?",
+            [new Date(nowMs), String(trip.id)],
+          );
+        }
+      } catch (error) {
+        console.error('[LiveTracking] fleet trip persistence failed:', error?.message || error);
       }
 
       publish(acceptedLocation);

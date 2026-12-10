@@ -65,6 +65,17 @@ export function liveTrackingKey(technicianId) {
   return `live-tracking:technician:${String(technicianId)}`;
 }
 
+// A fleet driver's trip is tracked per job: one owner may have several trucks out at once.
+export function liveTrackingFleetTripKey(requestId) {
+  return `live-tracking:fleet-trip:${String(requestId)}`;
+}
+
+function storageKey(location) {
+  return location.fleetTripId
+    ? liveTrackingFleetTripKey(location.requestId ?? location.jobId)
+    : liveTrackingKey(location.technicianId);
+}
+
 export function liveTrackingHistorySampleKey(technicianId, jobId) {
   return `live-tracking:history-sample:${String(technicianId)}:${String(jobId)}`;
 }
@@ -95,7 +106,7 @@ export function createLiveTrackingStore(redis) {
 
   return {
     async putIfNewer(location) {
-      const key = liveTrackingKey(location.technicianId);
+      const key = storageKey(location);
       try {
         const result = await redis.eval(
           WRITE_IF_NEWER_SCRIPT,
@@ -140,7 +151,18 @@ export function createLiveTrackingStore(redis) {
       }
     },
 
+    async getForFleetTrip(requestId) {
+      try {
+        return parseStoredLocation(await redis.get(liveTrackingFleetTripKey(requestId)));
+      } catch (error) {
+        throw new TrackingStoreError('Live tracking Redis storage is unavailable.', error);
+      }
+    },
+
     async getForRequest(technicianId, requestId) {
+      // A driver on a fleet trip carries this job's location; otherwise the technician does.
+      const driven = await this.getForFleetTrip(requestId);
+      if (driven && String(driven.technicianId) === String(technicianId)) return driven;
       const location = await this.getForTechnician(technicianId);
       if (!location || String(location.jobId) !== String(requestId)) return null;
       return location;

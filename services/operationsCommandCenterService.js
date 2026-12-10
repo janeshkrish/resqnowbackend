@@ -286,6 +286,7 @@ async function fetchActiveJobs(pool) {
       COALESCE(t.current_lat, t.latitude) AS technician_lat,
       COALESCE(t.current_lng, t.longitude) AS technician_lng,
       t.last_location_update,
+      t.fleet_dispatch AS technician_fleet_dispatch,
       t.acceptance_rate,
       t.rating,
       t.service_type AS technician_service_type,
@@ -355,6 +356,64 @@ async function fetchRecentLocationHistory(pool, requestIds) {
     }
   });
   return map;
+}
+
+/**
+ * Fleet jobs are driven by a driver from a link: who they are, their truck, and when their phone last
+ * sent a point. The owner's own position is their yard, never the truck.
+ */
+export async function fetchFleetTripsByRequest(pool, requestIds) {
+  const ids = requestIds.map((id) => recordId(id)).filter((id) => isRecordId(id));
+  if (ids.length === 0) return new Map();
+  const placeholders = ids.map(() => "?").join(", ");
+  let rows;
+  try {
+    [rows] = await pool.query(
+      `SELECT ft.request_id, ft.created_at, ft.last_location_at,
+              m.name AS driver_name, m.phone AS driver_phone,
+              v.vehicle_number, t.name AS company, t.phone AS owner_phone
+       FROM fleet_trips ft
+       JOIN service_requests sr ON sr.id = ft.request_id AND sr.technician_id = ft.technician_id
+       LEFT JOIN technician_team_members m ON m.id = ft.member_id
+       LEFT JOIN technician_fleet_vehicles v ON v.id = ft.vehicle_id
+       LEFT JOIN technicians t ON t.id = ft.technician_id
+       WHERE ft.status = 'active' AND ft.request_id IN (${placeholders})`,
+      ids
+    );
+  } catch (error) {
+    // Before the fleet tables exist there are no driver trips.
+    if (error?.code === "ER_NO_SUCH_TABLE") return new Map();
+    throw error;
+  }
+  return new Map((rows || []).map((row) => [recordId(row.request_id), {
+    driverName: row.driver_name || "Driver",
+    driverPhone: row.driver_phone || "",
+    vehicleNumber: row.vehicle_number || null,
+    company: row.company || null,
+    ownerPhone: row.owner_phone || "",
+    createdAt: row.created_at || null,
+    lastLocationAt: row.last_location_at || null,
+  }]));
+}
+
+/** A fleet job judged by its driver's phone: their last point and time, or nothing before a driver is sent. */
+export function applyFleetDriverPosition(job, trip, historyRows) {
+  if (Number(job.technician_fleet_dispatch) !== 1) return job;
+  if (!trip) {
+    return { ...job, technician_lat: null, technician_lng: null, last_location_update: null };
+  }
+  const sentAt = toDate(trip.createdAt);
+  const latest = (historyRows || []).find((row) => {
+    const at = toDate(row.captured_at);
+    return at && (!sentAt || at >= sentAt);
+  });
+  return {
+    ...job,
+    technician_lat: latest ? latest.latitude : null,
+    technician_lng: latest ? latest.longitude : null,
+    // Until the first point, the quiet time counts from when the link was sent.
+    last_location_update: trip.lastLocationAt || trip.createdAt,
+  };
 }
 
 async function resolveTerminalJobAlerts(pool) {
@@ -751,9 +810,11 @@ async function executeOperationsCommandCenterCycle({ trigger = "scheduler" } = {
   }
 
   const requestIds = jobs.map((job) => recordId(job.request_id)).filter((id) => isRecordId(id));
-  const [historyByRequest, existingAlertsByRequest] = await Promise.all([
+  const fleetRequestIds = jobs.filter((job) => Number(job.technician_fleet_dispatch) === 1).map((job) => recordId(job.request_id));
+  const [historyByRequest, existingAlertsByRequest, fleetTripsByRequest] = await Promise.all([
     fetchRecentLocationHistory(pool, requestIds),
     fetchExistingAlerts(pool, requestIds),
+    fetchFleetTripsByRequest(pool, fleetRequestIds),
   ]);
 
   const resolveQueue = [];
@@ -762,7 +823,8 @@ async function executeOperationsCommandCenterCycle({ trigger = "scheduler" } = {
   const processingResult = await queue.process(jobs, async (job) => {
     const requestId = recordId(job.request_id);
     const historyRows = historyByRequest.get(requestId) || [];
-    const alerts = await evaluateJobExceptions(job, historyRows, context);
+    const judged = applyFleetDriverPosition(job, fleetTripsByRequest.get(requestId), historyRows);
+    const alerts = await evaluateJobExceptions(judged, historyRows, context);
     const existingAlerts = existingAlertsByRequest.get(requestId) || [];
 
     if (alerts.length > 0) {
@@ -874,7 +936,8 @@ export async function getActiveMonitoringAlerts() {
        t.name AS technician_name,
        t.phone AS technician_phone,
        t.rating AS technician_rating,
-       t.acceptance_rate
+       t.acceptance_rate,
+       t.fleet_dispatch AS technician_fleet_dispatch
      FROM job_monitoring_alerts a
      JOIN service_requests sr ON sr.id = a.service_request_id
      LEFT JOIN technicians t ON t.id = a.technician_id
@@ -937,6 +1000,24 @@ export async function getActiveMonitoringAlerts() {
       item.riskLevel = "red";
     }
   });
+
+  const fleetIds = (rows || []).filter((row) => Number(row.technician_fleet_dispatch) === 1).map((row) => recordId(row.service_request_id));
+  const trips = await fetchFleetTripsByRequest(pool, [...new Set(fleetIds)]);
+  const fleetOwners = new Map((rows || []).filter((row) => Number(row.technician_fleet_dispatch) === 1).map((row) => [recordId(row.service_request_id), row]));
+  for (const [requestId, owner] of fleetOwners) {
+    const item = byRequest.get(requestId);
+    const trip = trips.get(requestId);
+    // The office calls the driver first; the owner is one tap away.
+    item.fleet = {
+      company: owner.technician_name || null,
+      ownerPhone: owner.technician_phone || "",
+      driverSent: Boolean(trip),
+      driverName: trip?.driverName || null,
+      driverPhone: trip?.driverPhone || "",
+      vehicleNumber: trip?.vehicleNumber || null,
+    };
+    if (trip) item.technician = { ...item.technician, name: trip.driverName, phone: trip.driverPhone || item.technician.phone };
+  }
 
   return Array.from(byRequest.values());
 }
@@ -1054,6 +1135,15 @@ export async function prepareTechnicianCall({ requestId }) {
     const error = new Error("Request does not currently have an assigned technician.");
     error.statusCode = 409;
     throw error;
+  }
+  const trip = (await fetchFleetTripsByRequest(await getPool(), [requestRow.id])).get(recordId(requestRow.id));
+  if (trip?.driverPhone) {
+    return {
+      requestId: recordId(requestRow.id),
+      technicianId: recordId(requestRow.technician_id),
+      technicianName: trip.driverName,
+      technicianPhone: trip.driverPhone,
+    };
   }
   return {
     requestId: recordId(requestRow.id),
