@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import axios from 'axios';
 
-import { normalizeTomTomResult, searchLocations } from '../services/locationProviderService.js';
+import { hasEveryWord, normalizeTomTomResult, searchLocations } from '../services/locationProviderService.js';
 
 const KEY = 'tomtom-search-key-do-not-log';
 
@@ -100,8 +100,15 @@ const farSchool = {
   position: { lat: 22.9, lon: 78.2 },
 };
 
+const farTowing = {
+  type: 'POI', id: 'IN/POI/p0/777', score: 8.1, dist: 61000,
+  poi: { name: 'MS Towing Services', categories: ['repair facility'] },
+  address: { freeformAddress: 'SH-96, Chennimalai 638051, Tamil Nadu' },
+  position: { lat: 11.16, lon: 77.6 },
+};
+
 test('a shop search made near a point lists the nearby shop first, then the rest of India, once each', withTomTom((url, options) => (
-  { status: 200, data: { results: options.params.radius ? [msTowing] : [farSchool, msTowing] } }
+  { status: 200, data: { results: options.params.radius ? [msTowing] : [farSchool, farTowing, msTowing] } }
 ), async (calls) => {
   const result = await searchLocations({ query: 'ms towing', provider: 'tomtom', lat: 11.0168, lng: 76.9558, limit: 6, near: '50' });
   assert.equal(calls.length, 2);
@@ -109,7 +116,8 @@ test('a shop search made near a point lists the nearby shop first, then the rest
   assert.equal(nearbyAsk.options.params.radius, 50000);
   assert.equal(nearbyAsk.options.params.lat, 11.017);
   assert.ok(calls.some((call) => call.options.params.radius === undefined));
-  assert.deepEqual(result.results.map((place) => place.name), ['MS Towing', 'Middle School Tonga']);
+  // The far school is a look-alike ("MS" read as "Middle School"), so it is left out.
+  assert.deepEqual(result.results.map((place) => place.name), ['MS Towing', 'MS Towing Services']);
   assert.equal(result.results[0].distanceMeters, 4214);
   assert.equal(result.results[0].category, 'repair facility');
 }));
@@ -128,3 +136,27 @@ test('near is capped at 200 km and ignored when it is not a positive number', wi
   await searchLocations({ query: 'bad near shop', provider: 'tomtom', lat: 11, lng: 77, near: 'abc' });
   assert.equal(calls.length, 1);
 }));
+
+test('a shop search leaves out look-alikes that do not have every typed word', withTomTom({ status: 200, data: { results: [
+  { type: 'POI', id: 'l1', dist: 1300, poi: { name: 'TNG Lodge', categories: ['cabins lodges'] }, address: { freeformAddress: 'Lajapathrai Street, Ram Nagar, Coimbatore 641009, Tamil Nadu' }, position: { lat: 11.0, lon: 76.96 } },
+  { type: 'POI', id: 'l2', dist: 3600, poi: { name: 'Tangy Cuisines', categories: ['restaurant'] }, address: { freeformAddress: 'Crimson Road, Coimbatore 641035, Tamil Nadu' }, position: { lat: 11.05, lon: 76.99 } },
+  { type: 'POI', id: 'l3', dist: 52000, poi: { name: 'Car Towing And Recovery Service', categories: ['automotive dealer'] }, address: { freeformAddress: 'SH-96, Kongunagar, Chennimalai 638051, Tamil Nadu' }, position: { lat: 11.16, lon: 77.6 } },
+] } }, async () => {
+  const result = await searchLocations({ query: 'towing', provider: 'tomtom', lat: 11.0168, lng: 76.9558, near: 50 });
+  assert.deepEqual(result.results.map((place) => place.name), ['Car Towing And Recovery Service']);
+}));
+
+test('a plain search (without near) keeps TomTom\'s answers as they are', withTomTom({ status: 200, data: { results: [farSchool] } }, async () => {
+  const result = await searchLocations({ query: 'ms towing plain', provider: 'tomtom', lat: 11.0168, lng: 76.9558 });
+  assert.deepEqual(result.results.map((place) => place.name), ['Middle School Tonga']);
+}));
+
+test('every typed word must start a word of the name or address', () => {
+  const shop = { name: 'MS Towing', address: 'Trichy Road, Singanallur, Coimbatore 641005' };
+  assert.equal(hasEveryWord(shop, 'ms tow'), true);
+  assert.equal(hasEveryWord(shop, 'MS Towing, Singanallur'), true);
+  assert.equal(hasEveryWord(shop, 'towing 641005'), true);
+  assert.equal(hasEveryWord(shop, 'ms towing chennai'), false);
+  assert.equal(hasEveryWord({ name: 'Middle School Tonga', address: 'Bareli' }, 'ms towing'), false);
+  assert.equal(hasEveryWord({ name: 'PV Towing & Tyres', address: 'Avinashi Road' }, 'pv towing & tyres'), true);
+});

@@ -47,7 +47,7 @@ function setCached(key, value) {
 
 function normalizeProviderName(value) {
   const provider = String(value || process.env.LOCATION_SEARCH_PROVIDER || DEFAULT_PROVIDER).trim().toLowerCase();
-  if (["nominatim", "photon", "pelias", "tomtom"].includes(provider)) return provider;
+  if (["nominatim", "photon", "pelias", "tomtom", "google"].includes(provider)) return provider;
   return DEFAULT_PROVIDER;
 }
 
@@ -310,6 +310,74 @@ async function searchWithPelias({ query, limit, lat, lng }) {
     .filter(Boolean);
 }
 
+const GOOGLE_PLACES_URL = "https://places.googleapis.com/v1/places:searchText";
+// One Text Search gives each shop's name, address and position together, so a search is one
+// billed request, with no Place Details call after it. Only these fields are asked for.
+const GOOGLE_PLACE_FIELDS = "places.id,places.displayName,places.formattedAddress,places.location,places.primaryTypeDisplayName";
+
+function metresBetween(from, to) {
+  const rad = (degrees) => (degrees * Math.PI) / 180;
+  const dLat = rad(to.lat - from.lat);
+  const dLng = rad(to.lng - from.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(from.lat)) * Math.cos(rad(to.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(h));
+}
+
+/** One Google Places answer as a place, with how far it is from where the search was made. */
+export function normalizeGooglePlace(place, from = null) {
+  const coordinate = parseCoordinatePair(place?.location?.latitude, place?.location?.longitude);
+  if (!coordinate) return null;
+  const name = String(place?.displayName?.text || "").trim();
+  const address = String(place?.formattedAddress || "").replace(/,\s*India$/i, "").trim();
+  if (!name && !address) return null;
+  const shownName = name || address.split(",")[0];
+  const label = address && !address.toLowerCase().startsWith(shownName.toLowerCase()) ? `${shownName}, ${address}` : address || shownName;
+  return {
+    id: String(place?.id || `${coordinate.lat},${coordinate.lng}`),
+    label,
+    name: shownName,
+    address: address || label,
+    lat: coordinate.lat,
+    lng: coordinate.lng,
+    category: String(place?.primaryTypeDisplayName?.text || "").trim() || null,
+    provider: "google",
+    importance: null,
+    ...(from ? { distanceMeters: Math.round(metresBetween(from, coordinate)) } : {}),
+  };
+}
+
+/** Shops and places by name, the way Google Maps finds them, near lat/lng when given. */
+async function searchWithGoogle({ query, limit, lat, lng, nearKm }) {
+  const apiKey = String(process.env.GOOGLE_PLACES_API_KEY || "").trim();
+  if (!apiKey) {
+    throw new LocationProviderError("Google place search is not configured.", 503, "provider_not_configured");
+  }
+  const from = lat != null && lng != null ? { lat, lng } : null;
+  const body = { textQuery: query, regionCode: "IN", languageCode: "en", pageSize: Math.min(limit, 20) };
+  if (from) {
+    // Google allows a 50 km bias circle at most: nearby shops rank first, others still come.
+    body.locationBias = { circle: { center: { latitude: from.lat, longitude: from.lng }, radius: Math.min((nearKm || 50) * 1000, 50000) } };
+  }
+  // Statuses are turned into plain errors here, so the key never reaches a log.
+  const response = await withProviderRetry(async () => {
+    let reply;
+    try {
+      reply = await axios.post(GOOGLE_PLACES_URL, body, {
+        timeout: PROVIDER_TIMEOUT_MS,
+        headers: { "Content-Type": "application/json", "X-Goog-Api-Key": apiKey, "X-Goog-FieldMask": GOOGLE_PLACE_FIELDS },
+        validateStatus: () => true,
+      });
+    } catch (error) {
+      throw new Error(error?.code === "ECONNABORTED" ? "Google place search timed out" : "Google place search could not be reached");
+    }
+    if (reply.status !== 200) throw Object.assign(new Error(`Google place search failed (${reply.status})`), { response: { status: reply.status } });
+    return reply;
+  }, "google search");
+  return (Array.isArray(response.data?.places) ? response.data.places : [])
+    .map((place) => normalizeGooglePlace(place, from))
+    .filter(Boolean);
+}
+
 /** "near" in km: places within that distance of lat/lng are listed first, then the rest of India. */
 function normalizeNearKm(value) {
   const km = Number(value);
@@ -335,7 +403,17 @@ async function searchWithTomTom({ query, limit, lat, lng, nearKm }) {
     askTomTom(baseUrl, query, params),
   ]);
   const seen = new Set();
-  return [...nearby, ...anywhere].filter((place) => !seen.has(place.id) && seen.add(place.id));
+  const places = [...nearby, ...anywhere].filter((place) => !seen.has(place.id) && seen.add(place.id));
+  // TomTom also answers with loose look-alikes ("towing" finds "TNG Lodge" and "Tangy Cuisines"),
+  // so a shop search keeps only places whose name or address has every word that was typed.
+  return near ? places.filter((place) => hasEveryWord(place, query)) : places;
+}
+
+/** Every typed word starts a word in the place's name or address ("ms tow" matches "MS Towing"). */
+export function hasEveryWord(place, query) {
+  const words = (text) => String(text || "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const said = words(`${place?.name || ""} ${place?.address || ""}`);
+  return words(query).every((typed) => said.some((word) => word.startsWith(typed)));
 }
 
 async function askTomTom(baseUrl, query, params) {
@@ -368,7 +446,7 @@ export async function searchLocations(input = {}) {
   const lng = roundBias(input.lng ?? input.lon ?? input.longitude);
   const viewbox = typeof input.viewbox === "string" && input.viewbox.trim() ? input.viewbox.trim() : undefined;
   const bounded = viewbox ? Boolean(input.bounded) : undefined;
-  const nearKm = provider === "tomtom" ? normalizeNearKm(input.near) : undefined;
+  const nearKm = provider === "tomtom" || provider === "google" ? normalizeNearKm(input.near) : undefined;
   const cacheKey = buildCacheKey("search", { provider, query: query.toLowerCase(), limit, lat, lng, viewbox, bounded, nearKm });
   const cached = getCached(cacheKey);
   if (cached) return cached;
@@ -380,6 +458,8 @@ export async function searchLocations(input = {}) {
         ? await searchWithPhoton(payload)
         : provider === "tomtom"
           ? await searchWithTomTom(payload)
+          : provider === "google"
+          ? await searchWithGoogle(payload)
           : provider === "pelias"
           ? await searchWithPelias(payload)
           : await searchWithNominatim(payload);
