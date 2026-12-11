@@ -356,6 +356,7 @@ router.get("/reverse-geocode", reverseGeocodeLimiter, async (req, res) => {
             lat: req.query.lat,
             lng: req.query.lng || req.query.lon,
             provider: req.query.provider,
+            postcode: req.query.postcode,
         });
         return res.json(result);
     } catch (error) {

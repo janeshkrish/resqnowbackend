@@ -477,11 +477,72 @@ export async function searchLocations(input = {}) {
   }
 }
 
+const pincodeCache = new Map();
+const PINCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PINCODE_CACHE_MAX = 5000;
+
+/**
+ * The pincode TomTom gives for a point, or null. OpenStreetMap's Indian pincodes are often wrong
+ * (Saravanampatti 641035 came back as 641001), so TomTom's is used in the address when it has one.
+ * Answers are kept a day per ~100 m square, to stay well inside TomTom's daily allowance.
+ */
+export async function tomtomPincode(lat, lng) {
+  const apiKey = String(process.env.TOMTOM_API_KEY || "").trim();
+  if (!apiKey) return null;
+  const key = `${lat.toFixed(3)},${lng.toFixed(3)}`;
+  const kept = pincodeCache.get(key);
+  if (kept && kept.expiresAt > Date.now()) return kept.value;
+  const baseUrl = String(process.env.TOMTOM_SEARCH_BASE_URL || "https://api.tomtom.com").replace(/\/+$/, "");
+  let value = null;
+  try {
+    // validateStatus keeps axios from throwing an error that carries the address with the key.
+    const reply = await axios.get(`${baseUrl}/search/2/reverseGeocode/${lat},${lng}.json`, {
+      timeout: PROVIDER_TIMEOUT_MS,
+      params: { key: apiKey, language: "en-GB", view: "IN", radius: 200 },
+      headers: { Accept: "application/json" },
+      validateStatus: () => true,
+    });
+    if (reply.status !== 200) {
+      console.warn(`[Reverse Geocode] TomTom pincode failed (${reply.status})`);
+      return null;
+    }
+    const address = reply.data?.addresses?.[0]?.address || {};
+    const code = String(address.postalCode || address.extendedPostalCode || "").replace(/\s+/g, "");
+    value = /^[1-9]\d{5}$/.test(code) && (!address.countryCode || address.countryCode === "IN") ? code : null;
+  } catch (error) {
+    console.warn("[Reverse Geocode] TomTom pincode could not be reached:", error?.code === "ECONNABORTED" ? "timed out" : "network error");
+    return null;
+  }
+  if (pincodeCache.size >= PINCODE_CACHE_MAX) pincodeCache.delete(pincodeCache.keys().next().value);
+  pincodeCache.set(key, { value, expiresAt: Date.now() + PINCODE_CACHE_TTL_MS });
+  return value;
+}
+
+/** Puts a better pincode into a Nominatim answer, in the address details and the full address line. */
+export function withPincode(data, pincode) {
+  const address = data?.address && typeof data.address === "object" ? data.address : {};
+  const before = String(address.postcode || "").trim();
+  if (!pincode || pincode === before) {
+    return { ...data, postcodeSource: before ? "nominatim" : null };
+  }
+  const display = String(data?.display_name || "");
+  const swapped = before && display.includes(before) ? display.split(before).join(pincode) : display;
+  return {
+    ...data,
+    address: { ...address, postcode: pincode },
+    display_name: swapped,
+    postcodeSource: "tomtom",
+    ...(before ? { nominatimPostcode: before } : {}),
+  };
+}
+
 export async function reverseGeocode(input = {}) {
   const lat = toFiniteCoordinate(input.lat ?? input.latitude, "Latitude", -90, 90);
   const lng = toFiniteCoordinate(input.lng ?? input.lon ?? input.longitude, "Longitude", -180, 180);
   const provider = normalizeProviderName(input.provider || "nominatim");
-  const cacheKey = buildCacheKey("reverse", { provider, lat: Number(lat.toFixed(5)), lng: Number(lng.toFixed(5)) });
+  // TomTom's pincode is used only when asked for, while it is being checked against real pincodes.
+  const tomtomPostcode = String(input.postcode || "").trim().toLowerCase() === "tomtom";
+  const cacheKey = buildCacheKey("reverse", { provider, lat: Number(lat.toFixed(5)), lng: Number(lng.toFixed(5)), postcode: tomtomPostcode ? "tomtom" : "" });
   const cached = getCached(cacheKey);
   if (cached) return cached;
 
@@ -489,6 +550,7 @@ export async function reverseGeocode(input = {}) {
     throw new LocationProviderError("Reverse geocoding currently requires Nominatim.", 503, "provider_not_supported");
   }
 
+  const pincode = tomtomPostcode ? tomtomPincode(lat, lng) : Promise.resolve(null);
   try {
     const baseUrl = String(process.env.NOMINATIM_BASE_URL || "https://nominatim.openstreetmap.org").replace(/\/+$/, "");
     const response = await withProviderRetry(() => axios.get(`${baseUrl}/reverse`, {
@@ -501,7 +563,7 @@ export async function reverseGeocode(input = {}) {
       },
       headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
     }), "nominatim reverse");
-    const data = response.data || {};
+    const data = withPincode(response.data || {}, await pincode);
     const normalized = normalizeNominatimResult({ ...data, lat, lon: lng }) || {
       id: `${lat},${lng}`,
       label: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
