@@ -49,6 +49,10 @@ let producerConnection = null;
 let workerConnection = null;
 let eventsConnection = null;
 
+// Booking recovery sweep (every 15 s): when it started and last finished a run. /ready uses
+// it as the dispatch heartbeat (#29), since the queue worker itself is idle between jobs.
+const bookingSweep = { startedAt: 0, lastRunAt: 0 };
+
 function redisUrl() {
   return String(process.env.REDIS_URL || "").trim();
 }
@@ -86,7 +90,20 @@ function createRedisConnection(label, options = {}) {
   return connection;
 }
 
+// The producer connection is fail-fast (one retry), so a Redis outage of even half a second
+// leaves it closed for good ("end"). Before #29 every later enqueue failed until a redeploy.
+// Drop it, and the queue built on it, so the next use connects again.
+function dropEndedProducer() {
+  if (!producerConnection || producerConnection.status !== "end") return;
+  const staleQueue = queue;
+  queue = null;
+  producerConnection = null;
+  console.warn("[Dispatch Queue] Redis producer connection had closed; reconnecting.");
+  if (staleQueue) void Promise.resolve().then(() => staleQueue.close()).catch(() => {});
+}
+
 async function getProducerConnection() {
+  dropEndedProducer();
   if (producerConnection) return producerConnection;
   const connection = createRedisConnection("dispatch_producer", { failFast: true });
   producerConnection = connection;
@@ -118,6 +135,7 @@ async function getEventsConnection() {
 
 async function getDispatchQueue() {
   if (!isDispatchQueueEnabled()) return null;
+  dropEndedProducer();
   if (queue) return queue;
 
   console.log(`[Dispatch Queue] Creating queue instance (${DISPATCH_QUEUE_NAME}).`);
@@ -652,6 +670,7 @@ export async function deliverBookingDispatch(pool, requestId) {
 export function startBookingDispatchRecovery() {
   let running = false;
   let cursor = "";
+  bookingSweep.startedAt = Date.now();
   const sweep = async () => {
     if (running) return;
     running = true;
@@ -664,11 +683,34 @@ export function startBookingDispatchRecovery() {
       }
       cursor = rows.length === 50 ? rows.at(-1).id : "";
     } catch (error) { console.error("[Booking Dispatch] Recovery query failed", error.message); }
-    finally { running = false; }
+    finally { running = false; bookingSweep.lastRunAt = Date.now(); }
   };
   const timer = setInterval(() => void sweep(), 15_000);
   timer.unref();
   return timer;
+}
+
+// Fix #29: is dispatch alive? The recovery sweep must have finished a run in the last minute
+// (until its first run, it counts from its start), and the embedded worker must be running.
+export function assessDispatch({ sweep, now, staleAfterMs = 60_000, expectWorker, workerRunning }) {
+  if (!sweep.startedAt) return { ok: false, error: "booking recovery has not started" };
+  const lastSweepAt = sweep.lastRunAt ? new Date(sweep.lastRunAt).toISOString() : null;
+  const ageMs = now - (sweep.lastRunAt || sweep.startedAt);
+  if (ageMs > staleAfterMs) {
+    return { ok: false, error: `booking recovery last ran ${Math.round(ageMs / 1000)} s ago`, lastSweepAt };
+  }
+  if (expectWorker && !workerRunning) return { ok: false, error: "dispatch worker is not running", lastSweepAt };
+  return { ok: true, lastSweepAt, worker: expectWorker ? "running" : "not embedded" };
+}
+
+export function dispatchReadiness({ expectWorker = true, now = Date.now() } = {}) {
+  const queueWorker = expectWorker && isDispatchQueueEnabled();
+  return assessDispatch({
+    sweep: bookingSweep,
+    now,
+    expectWorker: queueWorker,
+    workerRunning: Boolean(worker) && (typeof worker.isRunning !== "function" || worker.isRunning()),
+  });
 }
 
 export async function recoverRecentPendingDispatchJobs(options = {}) {

@@ -37,6 +37,8 @@ export function createLiveTrackingRuntime({
     store,
     trafficEta,
     socketAdapter: createAdapter(publisherClient, subscriberClient),
+    // /ready (#29): Redis answers. Queued while reconnecting, so /ready's time limit decides.
+    ping: () => stateClient.ping(),
     async close() {
       await Promise.allSettled([
         stateClient.quit?.(),

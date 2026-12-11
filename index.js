@@ -61,6 +61,7 @@ import { assertUuidSchema } from "./models/persistence.js";
 import { ensureModelRelationships } from "./models/constraints.js";
 import { databaseReadiness } from "./middleware/databaseReadiness.js";
 import { requestLog } from "./middleware/requestLog.js";
+import { createReadiness } from "./services/readiness.js";
 import { signUploadLinksInJson } from "./services/uploadLinks.js";
 import { mountCredentialSessions } from './middleware/credentialSessions.js';
 import { createPasswordRecoveryRouter } from './routes/passwordRecovery.js';
@@ -76,6 +77,7 @@ import {
   stopOperationsCommandCenterMonitor,
 } from "./services/operationsCommandCenterService.js";
 import {
+  dispatchReadiness,
   recoverRecentPendingDispatchJobs,
   startBookingDispatchRecovery,
   startDispatchQueueWorker,
@@ -330,22 +332,39 @@ function createApp() {
     return res.status(200).send("OK");
   });
 
-  app.get("/ready", (_req, res) => {
+  // Fix #29: live checks, each limited to 1 s, the result reused for 5 s. Railway checks /ready
+  // during a deploy, so a version that cannot reach the database or Redis never takes over.
+  const readiness = createReadiness({
+    startup: () => dbState,
+    checks: {
+      database: async () => { await (await getPool()).query("SELECT 1"); },
+      redis: async () => { await getLiveTrackingRuntime().ping(); },
+      dispatch: () => dispatchReadiness({ expectWorker: shouldRunEmbeddedDispatchWorker() }),
+    },
+  });
+
+  app.get("/ready", async (_req, res) => {
+    const live = await readiness();
     const payload = {
-      ok: dbState.ready,
+      ok: live.ok,
       timestamp: new Date().toISOString(),
+      checkedAt: live.checkedAt,
+      // database.ready (startup done and the database answering now) is what
+      // scripts/production-login-check.mjs reads; lastCheckedAt is when startup finished.
       database: {
-        ready: dbState.ready,
+        ready: live.startup.ready && live.checks.database.ok,
         lastCheckedAt: dbState.lastCheckedAt,
-        lastError: dbState.lastError,
+        lastError: dbState.lastError || live.checks.database.error || null,
       },
+      redis: live.checks.redis,
+      dispatch: live.checks.dispatch,
       // Whether job alerts can reach phones with the app closed (Firebase Admin credentials).
       push: { configured: notificationService.isInitialized },
       // Whether ETAs are served to the tracking screens, and whether they include live traffic.
       trafficEta: trafficEtaReadiness(),
     };
-    if (!dbState.ready) return res.status(503).json(payload);
-    return res.json(payload);
+    res.set("Cache-Control", "no-store");
+    return res.status(live.ok ? 200 : 503).json(payload);
   });
 
   app.use((err, _req, res, _next) => {
