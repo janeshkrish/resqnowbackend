@@ -228,6 +228,8 @@ export function normalizeTomTomResult(entry) {
     category: firstPresent(entry?.poi?.categories?.[0], entry?.type) || null,
     provider: "tomtom",
     importance: Number.isFinite(Number(entry?.score)) ? Number(entry.score) : null,
+    // TomTom says how far each place is from the point the search was made near.
+    ...(entry?.dist != null && Number.isFinite(Number(entry.dist)) ? { distanceMeters: Math.round(Number(entry.dist)) } : {}),
   };
 }
 
@@ -308,7 +310,13 @@ async function searchWithPelias({ query, limit, lat, lng }) {
     .filter(Boolean);
 }
 
-async function searchWithTomTom({ query, limit, lat, lng }) {
+/** "near" in km: places within that distance of lat/lng are listed first, then the rest of India. */
+function normalizeNearKm(value) {
+  const km = Number(value);
+  return Number.isFinite(km) && km > 0 ? Math.min(Math.round(km), 200) : undefined;
+}
+
+async function searchWithTomTom({ query, limit, lat, lng, nearKm }) {
   const apiKey = String(process.env.TOMTOM_API_KEY || "").trim();
   if (!apiKey) {
     throw new LocationProviderError("TomTom search is not configured.", 503, "provider_not_configured");
@@ -319,6 +327,18 @@ async function searchWithTomTom({ query, limit, lat, lng }) {
     params.lat = lat;
     params.lon = lng;
   }
+  const near = nearKm && lat != null && lng != null;
+  // A shop name is often matched by places far away first ("MS" reads as "Middle School"), so a
+  // search made near a point also asks for matches within nearKm, and lists those first.
+  const [nearby, anywhere] = await Promise.all([
+    near ? askTomTom(baseUrl, query, { ...params, radius: nearKm * 1000 }) : [],
+    askTomTom(baseUrl, query, params),
+  ]);
+  const seen = new Set();
+  return [...nearby, ...anywhere].filter((place) => !seen.has(place.id) && seen.add(place.id));
+}
+
+async function askTomTom(baseUrl, query, params) {
   // Statuses are turned into plain errors here, so the address with the key never reaches a log.
   const response = await withProviderRetry(async () => {
     let reply;
@@ -348,12 +368,13 @@ export async function searchLocations(input = {}) {
   const lng = roundBias(input.lng ?? input.lon ?? input.longitude);
   const viewbox = typeof input.viewbox === "string" && input.viewbox.trim() ? input.viewbox.trim() : undefined;
   const bounded = viewbox ? Boolean(input.bounded) : undefined;
-  const cacheKey = buildCacheKey("search", { provider, query: query.toLowerCase(), limit, lat, lng, viewbox, bounded });
+  const nearKm = provider === "tomtom" ? normalizeNearKm(input.near) : undefined;
+  const cacheKey = buildCacheKey("search", { provider, query: query.toLowerCase(), limit, lat, lng, viewbox, bounded, nearKm });
   const cached = getCached(cacheKey);
   if (cached) return cached;
 
   try {
-    const payload = { query, limit, lat, lng, viewbox, bounded };
+    const payload = { query, limit, lat, lng, viewbox, bounded, nearKm };
     const results =
       provider === "photon"
         ? await searchWithPhoton(payload)

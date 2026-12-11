@@ -308,6 +308,7 @@ router.get("/location-search", locationSearchLimiter, async (req, res) => {
             lng: req.query.lng || req.query.lon,
             limit: req.query.limit,
             provider: req.query.provider,
+            near: req.query.near,
         });
         return res.json(result);
     } catch (error) {

@@ -86,3 +86,45 @@ test('without a TomTom key the search says it is not set up', async () => {
     await assert.rejects(searchLocations({ query: 'no key place', provider: 'tomtom' }), { statusCode: 503, code: 'provider_not_configured' });
   } finally { if (before !== undefined) process.env.TOMTOM_API_KEY = before; }
 });
+
+const msTowing = {
+  type: 'POI', id: 'IN/POI/p0/901', score: 6.2, dist: 4213.7,
+  poi: { name: 'MS Towing', categories: ['repair facility'] },
+  address: { freeformAddress: 'Trichy Road, Singanallur, Coimbatore 641005, Tamil Nadu' },
+  position: { lat: 10.999, lon: 77.021 },
+};
+const farSchool = {
+  type: 'POI', id: 'IN/POI/p0/555', score: 9.8, dist: 1180000,
+  poi: { name: 'Middle School Tonga', categories: ['middle school'] },
+  address: { freeformAddress: 'Lamta, Tonga, Bareli 464671, Madhya Pradesh' },
+  position: { lat: 22.9, lon: 78.2 },
+};
+
+test('a shop search made near a point lists the nearby shop first, then the rest of India, once each', withTomTom((url, options) => (
+  { status: 200, data: { results: options.params.radius ? [msTowing] : [farSchool, msTowing] } }
+), async (calls) => {
+  const result = await searchLocations({ query: 'ms towing', provider: 'tomtom', lat: 11.0168, lng: 76.9558, limit: 6, near: '50' });
+  assert.equal(calls.length, 2);
+  const nearbyAsk = calls.find((call) => call.options.params.radius);
+  assert.equal(nearbyAsk.options.params.radius, 50000);
+  assert.equal(nearbyAsk.options.params.lat, 11.017);
+  assert.ok(calls.some((call) => call.options.params.radius === undefined));
+  assert.deepEqual(result.results.map((place) => place.name), ['MS Towing', 'Middle School Tonga']);
+  assert.equal(result.results[0].distanceMeters, 4214);
+  assert.equal(result.results[0].category, 'repair facility');
+}));
+
+test('without a point, or without near, a search asks TomTom once', withTomTom({ status: 200, data: { results: [msTowing] } }, async (calls) => {
+  await searchLocations({ query: 'ms towing once', provider: 'tomtom', near: '50' });
+  await searchLocations({ query: 'ms towing twice', provider: 'tomtom', lat: 11.0168, lng: 76.9558 });
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((call) => call.options.params.radius === undefined));
+}));
+
+test('near is capped at 200 km and ignored when it is not a positive number', withTomTom((url, options) => ({ status: 200, data: { results: [] } }), async (calls) => {
+  await searchLocations({ query: 'capped shop', provider: 'tomtom', lat: 11, lng: 77, near: '9999' });
+  assert.equal(calls.find((call) => call.options.params.radius).options.params.radius, 200000);
+  calls.length = 0;
+  await searchLocations({ query: 'bad near shop', provider: 'tomtom', lat: 11, lng: 77, near: 'abc' });
+  assert.equal(calls.length, 1);
+}));
