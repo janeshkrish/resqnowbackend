@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import axios from 'axios';
 
-import { reverseGeocode, withPincode } from '../services/locationProviderService.js';
+import { isWardName, reverseGeocode, withTomTomAddress } from '../services/locationProviderService.js';
 
 // The pincode in the customer's header comes from the reverse geocode. OpenStreetMap's Indian
 // pincodes are often wrong, so the server takes TomTom's pincode instead (postcode=osm turns it off).
@@ -102,9 +102,61 @@ test('without a TomTom key the pincode is OpenStreetMap\'s and TomTom is not ask
 });
 
 test('a pincode is added when OpenStreetMap had none', () => {
-  const result = withPincode({ display_name: 'Avinashi Road, Coimbatore', address: { road: 'Avinashi Road' } }, '641018');
+  const result = withTomTomAddress({ display_name: 'Avinashi Road, Coimbatore', address: { road: 'Avinashi Road' } }, { pincode: '641018', area: null, town: null });
   assert.equal(result.address.postcode, '641018');
   assert.equal(result.display_name, 'Avinashi Road, Coimbatore');
   assert.equal(result.postcodeSource, 'tomtom');
   assert.equal(result.nominatimPostcode, undefined);
+});
+
+// RS Puram, as OpenStreetMap files it: a ward, a zone, and the nearby village Perur as its town.
+const nominatimRsPuram = {
+  place_id: 24, display_name: 'Ward 24, West Zone, Perur, Coimbatore South, Coimbatore, Tamil Nadu, 641002, India',
+  address: { suburb: 'Ward 24', city_district: 'West Zone', town: 'Perur', county: 'Coimbatore South', state_district: 'Coimbatore', state: 'Tamil Nadu', postcode: '641002', country_code: 'in' },
+};
+
+test('a ward or zone in place of the area is replaced by TomTom\'s area name, and the town by TomTom\'s', withProviders({ tomtom: tomtomSays('641002', { municipalitySubdivision: 'R.S. Puram', municipality: 'Coimbatore' }), nominatim: nominatimRsPuram }, async () => {
+  const result = await reverseGeocode({ lat: 11.0069, lng: 76.9498 });
+  assert.equal(result.address.suburb, 'R.S. Puram');
+  assert.equal(result.address.city_district, undefined);
+  assert.equal(result.address.city, 'Coimbatore');
+  assert.equal(result.address.town, 'Perur');
+  assert.equal(result.address.postcode, '641002');
+  assert.equal(result.display_name, 'R.S. Puram, Perur, Coimbatore South, Coimbatore, Tamil Nadu, 641002, India');
+  assert.equal(result.areaSource, 'tomtom');
+  assert.equal(result.nominatimArea, 'Ward 24, West Zone');
+}));
+
+test('a real area name from OpenStreetMap stays, and only the ward and zone labels go', () => {
+  const result = withTomTomAddress({
+    display_name: 'Sarvanampatti, Ward 28, North Zone, Coimbatore, Tamil Nadu, 641035, India',
+    address: { suburb: 'Sarvanampatti', neighbourhood: 'Ward 28', city_district: 'North Zone', city: 'Coimbatore', postcode: '641035' },
+  }, { pincode: '641035', area: 'Saravanampatti', town: 'Coimbatore' });
+  assert.equal(result.address.suburb, 'Sarvanampatti');
+  assert.equal(result.address.neighbourhood, undefined);
+  assert.equal(result.areaSource, undefined);
+  assert.equal(result.display_name, 'Sarvanampatti, Coimbatore, Tamil Nadu, 641035, India');
+});
+
+test('Chennai\'s "Ward 136" and "Zone 10 Kodambakkam" give way to TomTom\'s area', () => {
+  const result = withTomTomAddress({
+    display_name: 'Gopathi Narayanaswami Road, Ward 136, Zone 10 Kodambakkam, Chennai, Tamil Nadu, 600017, India',
+    address: { road: 'Gopathi Narayanaswami Road', neighbourhood: 'Ward 136', suburb: 'Zone 10 Kodambakkam', city: 'Chennai', postcode: '600017' },
+  }, { pincode: '600017', area: 'T. Nagar', town: 'Chennai' });
+  assert.equal(result.address.suburb, 'T. Nagar');
+  assert.equal(result.address.neighbourhood, undefined);
+  assert.equal(result.display_name, 'Gopathi Narayanaswami Road, T. Nagar, Chennai, Tamil Nadu, 600017, India');
+});
+
+test('without a TomTom area, the ward labels still go and the town OpenStreetMap had is shown', () => {
+  const result = withTomTomAddress(nominatimRsPuram, null);
+  assert.equal(result.address.suburb, undefined);
+  assert.equal(result.address.city_district, undefined);
+  assert.equal(result.address.town, 'Perur');
+  assert.equal(result.display_name, 'Perur, Coimbatore South, Coimbatore, Tamil Nadu, 641002, India');
+});
+
+test('ward and zone labels are told apart from real names', () => {
+  for (const ward of ['Ward 24', 'ward no. 7', 'West Zone', 'Central Zone', 'Zone 10 Kodambakkam', 'North-East Zone']) assert.equal(isWardName(ward), true, ward);
+  for (const real of ['R.S. Puram', 'Wardha', 'Gandhipuram', 'Zonal Office Road', 'Peelamedu', 'Kodambakkam']) assert.equal(isWardName(real), false, real);
 });

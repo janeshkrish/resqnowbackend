@@ -482,11 +482,12 @@ const PINCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PINCODE_CACHE_MAX = 5000;
 
 /**
- * The pincode TomTom gives for a point, or null. OpenStreetMap's Indian pincodes are often wrong
- * (Saravanampatti 641035 came back as 641001), so TomTom's is used in the address when it has one.
+ * The pincode, area and town TomTom gives for a point, or null. OpenStreetMap's Indian pincodes are
+ * often wrong (Saravanampatti 641035 came back as 641001) and its area is often a city ward
+ * ("Ward 24" for RS Puram), so TomTom's are used in the address where OpenStreetMap's fall short.
  * Answers are kept a day per ~100 m square, to stay well inside TomTom's daily allowance.
  */
-export async function tomtomPincode(lat, lng) {
+export async function tomtomAddress(lat, lng) {
   const apiKey = String(process.env.TOMTOM_API_KEY || "").trim();
   if (!apiKey) return null;
   const key = `${lat.toFixed(3)},${lng.toFixed(3)}`;
@@ -507,8 +508,17 @@ export async function tomtomPincode(lat, lng) {
       return null;
     }
     const address = reply.data?.addresses?.[0]?.address || {};
+    if (address.countryCode && address.countryCode !== "IN") return null;
     const code = String(address.postalCode || address.extendedPostalCode || "").replace(/\s+/g, "");
-    value = /^[1-9]\d{5}$/.test(code) && (!address.countryCode || address.countryCode === "IN") ? code : null;
+    const name = (text) => {
+      const cleaned = englishOnly(String(text || "").trim());
+      return cleaned && !isWardName(cleaned) ? cleaned : null;
+    };
+    value = {
+      pincode: /^[1-9]\d{5}$/.test(code) ? code : null,
+      area: name(address.municipalitySubdivision),
+      town: name(address.municipality),
+    };
   } catch (error) {
     console.warn("[Reverse Geocode] TomTom pincode could not be reached:", error?.code === "ECONNABORTED" ? "timed out" : "network error");
     return null;
@@ -518,22 +528,56 @@ export async function tomtomPincode(lat, lng) {
   return value;
 }
 
-/** Puts a better pincode into a Nominatim answer, in the address details and the full address line. */
-export function withPincode(data, pincode) {
-  const address = data?.address && typeof data.address === "object" ? data.address : {};
+/** A city's ward or zone label, not a place people know: "Ward 24", "West Zone", "Zone 10 Kodambakkam". */
+export function isWardName(text) {
+  const value = String(text || "").trim();
+  return /^ward\b/i.test(value) || /^zone\b/i.test(value) || /^(north|south|east|west|central|north[- ]?east|north[- ]?west|south[- ]?east|south[- ]?west)\s+zone$/i.test(value);
+}
+
+const AREA_KEYS = ["suburb", "neighbourhood", "quarter", "city_district"];
+
+/**
+ * Puts TomTom's pincode into a Nominatim answer, and its area in place of ward and zone labels,
+ * in the address details and the full address line. OpenStreetMap's real area names stay.
+ */
+export function withTomTomAddress(data, tomtom) {
+  const address = data?.address && typeof data.address === "object" ? { ...data.address } : {};
+  const result = { ...data };
+  let display = String(data?.display_name || "")
+    .split(",").map((part) => part.trim()).filter(Boolean);
+
   const before = String(address.postcode || "").trim();
-  if (!pincode || pincode === before) {
-    return { ...data, postcodeSource: before ? "nominatim" : null };
+  const pincode = tomtom?.pincode;
+  if (pincode && pincode !== before) {
+    address.postcode = pincode;
+    display = before && display.includes(before) ? display.map((part) => (part === before ? pincode : part)) : display;
+    result.postcodeSource = "tomtom";
+    if (before) result.nominatimPostcode = before;
+  } else {
+    result.postcodeSource = before ? "nominatim" : null;
   }
-  const display = String(data?.display_name || "");
-  const swapped = before && display.includes(before) ? display.split(before).join(pincode) : display;
-  return {
-    ...data,
-    address: { ...address, postcode: pincode },
-    display_name: swapped,
-    postcodeSource: "tomtom",
-    ...(before ? { nominatimPostcode: before } : {}),
-  };
+
+  const wards = AREA_KEYS.filter((key) => isWardName(address[key]));
+  if (wards.length) {
+    result.nominatimArea = wards.map((key) => address[key]).join(", ");
+    for (const key of wards) delete address[key];
+    const area = tomtom?.area;
+    const firstWard = display.findIndex((part) => isWardName(part));
+    display = display.filter((part) => !isWardName(part));
+    if (area && !AREA_KEYS.some((key) => address[key])) {
+      address.suburb = area;
+      result.areaSource = "tomtom";
+      if (!display.some((part) => part.toLowerCase() === area.toLowerCase())) {
+        display.splice(firstWard >= 0 ? Math.min(firstWard, display.length) : 0, 0, area);
+      }
+    }
+    // A ward's "town" is often the nearby village OpenStreetMap filed it under (RS Puram in "Perur").
+    if (tomtom?.town && !address.city) address.city = tomtom.town;
+  }
+
+  result.address = address;
+  result.display_name = display.join(", ");
+  return result;
 }
 
 export async function reverseGeocode(input = {}) {
@@ -551,7 +595,7 @@ export async function reverseGeocode(input = {}) {
     throw new LocationProviderError("Reverse geocoding currently requires Nominatim.", 503, "provider_not_supported");
   }
 
-  const pincode = tomtomPostcode ? tomtomPincode(lat, lng) : Promise.resolve(null);
+  const tomtom = tomtomPostcode ? tomtomAddress(lat, lng) : Promise.resolve(null);
   try {
     const baseUrl = String(process.env.NOMINATIM_BASE_URL || "https://nominatim.openstreetmap.org").replace(/\/+$/, "");
     const response = await withProviderRetry(() => axios.get(`${baseUrl}/reverse`, {
@@ -564,7 +608,7 @@ export async function reverseGeocode(input = {}) {
       },
       headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
     }), "nominatim reverse");
-    const data = withPincode(response.data || {}, await pincode);
+    const data = withTomTomAddress(response.data || {}, await tomtom);
     const normalized = normalizeNominatimResult({ ...data, lat, lon: lng }) || {
       id: `${lat},${lng}`,
       label: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
