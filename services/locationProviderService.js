@@ -540,8 +540,9 @@ export async function reverseGeocode(input = {}) {
   const lat = toFiniteCoordinate(input.lat ?? input.latitude, "Latitude", -90, 90);
   const lng = toFiniteCoordinate(input.lng ?? input.lon ?? input.longitude, "Longitude", -180, 180);
   const provider = normalizeProviderName(input.provider || "nominatim");
-  // TomTom's pincode is used only when asked for, while it is being checked against real pincodes.
-  const tomtomPostcode = String(input.postcode || "").trim().toLowerCase() === "tomtom";
+  // TomTom's pincode is used unless postcode=osm asks for OpenStreetMap's own. Checked on 19 known
+  // places on 2026-12-11: TomTom 17 right, OpenStreetMap about 12 (5 of 10 wrong in Coimbatore).
+  const tomtomPostcode = String(input.postcode || "").trim().toLowerCase() !== "osm";
   const cacheKey = buildCacheKey("reverse", { provider, lat: Number(lat.toFixed(5)), lng: Number(lng.toFixed(5)), postcode: tomtomPostcode ? "tomtom" : "" });
   const cached = getCached(cacheKey);
   if (cached) return cached;

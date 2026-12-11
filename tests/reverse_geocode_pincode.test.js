@@ -5,7 +5,7 @@ import axios from 'axios';
 import { reverseGeocode, withPincode } from '../services/locationProviderService.js';
 
 // The pincode in the customer's header comes from the reverse geocode. OpenStreetMap's Indian
-// pincodes are often wrong, so with postcode=tomtom the server takes TomTom's pincode instead.
+// pincodes are often wrong, so the server takes TomTom's pincode instead (postcode=osm turns it off).
 
 const KEY = 'tomtom-key-do-not-log';
 
@@ -41,8 +41,8 @@ function withProviders({ tomtom, nominatim = nominatimSaravanampatti }, run) {
 
 const tomtomSays = (postalCode, extra = {}) => ({ status: 200, data: { addresses: [{ address: { postalCode, countryCode: 'IN', municipality: 'Coimbatore', ...extra } }] } });
 
-test('with postcode=tomtom, TomTom\'s pincode replaces OpenStreetMap\'s in the address and the address line', withProviders({ tomtom: tomtomSays('641035') }, async (calls) => {
-  const result = await reverseGeocode({ lat: 11.07801, lng: 77.00051, postcode: 'tomtom' });
+test('TomTom\'s pincode replaces OpenStreetMap\'s in the address and the address line, without being asked', withProviders({ tomtom: tomtomSays('641035') }, async (calls) => {
+  const result = await reverseGeocode({ lat: 11.07801, lng: 77.00051 });
   assert.equal(result.address.postcode, '641035');
   assert.equal(result.address.suburb, 'Sarvanampatti');
   assert.equal(result.display_name, 'Sathy Road, Sarvanampatti, Coimbatore, Tamil Nadu, 641035, India');
@@ -54,8 +54,8 @@ test('with postcode=tomtom, TomTom\'s pincode replaces OpenStreetMap\'s in the a
   assert.deepEqual(tomtom.options.params, { key: KEY, language: 'en-GB', view: 'IN', radius: 200 });
 }));
 
-test('without postcode=tomtom, TomTom is not asked and the answer is as before', withProviders({ tomtom: tomtomSays('641035') }, async (calls) => {
-  const result = await reverseGeocode({ lat: 11.07802, lng: 77.00052 });
+test('with postcode=osm, TomTom is not asked and OpenStreetMap\'s pincode stays', withProviders({ tomtom: tomtomSays('641035') }, async (calls) => {
+  const result = await reverseGeocode({ lat: 11.07802, lng: 77.00052, postcode: 'OSM' });
   assert.equal(result.address.postcode, '641001');
   assert.equal(result.postcodeSource, 'nominatim');
   assert.equal(calls.filter((call) => call.url.includes('reverseGeocode')).length, 0);
