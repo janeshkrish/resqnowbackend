@@ -12,6 +12,7 @@ import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
 import { sendEventEmail } from "../utils/eventEmail.js";
 import { handlePhoneLogin } from "../services/phoneLogin.js";
 import { parseSettingsValue } from "../utils/notificationSettings.js";
+import { safeRequestId } from "../middleware/requestLog.js";
 
 const router = Router();
 
@@ -105,9 +106,8 @@ function toPositiveInt(value, fallback) {
 }
 
 function buildRequestId(req) {
-  const incoming = String(req.get("x-request-id") || "").trim();
-  if (incoming) return incoming;
-  return `otp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  // Same id as the request log line when it set one; otherwise only a safe client id (#28).
+  return req.requestId || safeRequestId(req.get("x-request-id"), "otp");
 }
 
 function maskEmail(email) {

@@ -60,6 +60,7 @@ import { closePool, getPool } from "./db.js";
 import { assertUuidSchema } from "./models/persistence.js";
 import { ensureModelRelationships } from "./models/constraints.js";
 import { databaseReadiness } from "./middleware/databaseReadiness.js";
+import { requestLog } from "./middleware/requestLog.js";
 import { signUploadLinksInJson } from "./services/uploadLinks.js";
 import { mountCredentialSessions } from './middleware/credentialSessions.js';
 import { createPasswordRecoveryRouter } from './routes/passwordRecovery.js';
@@ -277,33 +278,14 @@ function createApp() {
     return next(err);
   });
 
-  app.use((req, res, next) => {
-    const start = process.hrtime.bigint();
-    const origin = req.get("origin") || "none";
-    const requestId = req.get("x-request-id") || `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    res.setHeader("x-request-id", requestId);
-
-    res.on("finish", () => {
-      const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
-      console.log(
-        `[${new Date().toISOString()}] ${requestId} ${req.method} ${req.originalUrl.split("?")[0]} ` +
-        `status=${res.statusCode} duration_ms=${durationMs.toFixed(1)} origin=${origin}`
-      );
-    });
-    next();
-  });
+  // One line per finished request; LOG_LEVEL chooses which (#28, middleware/requestLog.js).
+  app.use(requestLog());
 
   app.use("/uploads", express.static(path.join(process.cwd(), "server", "uploads")));
   app.use("/api/upload", uploadRouter);
 
   app.use((req, _res, next) => {
     req.io = socketService.io;
-    next();
-  });
-
-  app.use("/api", (req, _res, next) => {
-    // The path only: query strings can carry Google codes and other one-time secrets (checklist #11).
-    console.log("API HIT:", req.method, req.originalUrl.split("?")[0]);
     next();
   });
 
