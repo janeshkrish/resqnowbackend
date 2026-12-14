@@ -358,6 +358,37 @@ test('when the assigned technician declines and nobody can take over, a new sear
   assert.equal(committed, true);
 });
 
+test('Reject on an offer frees it for the next technician; without an open offer it is refused', async () => {
+  const reject = async ({ job, offers }) => {
+    const writes = [];
+    let committed = false;
+    const conn = {
+      beginTransaction: async () => {}, commit: async () => { committed = true; }, release: () => {}, rollback: async () => {},
+      query: async (sql, params) => {
+        if (/technician_id = \? FOR UPDATE/.test(sql)) return [[]]; // an offer is not an assignment
+        if (/FROM service_requests WHERE id = \? FOR UPDATE/.test(sql)) return [[job]];
+        if (/UPDATE dispatch_offers SET status = 'rejected'/.test(sql)) { writes.push(params); return [{ affectedRows: offers }]; }
+        throw new Error(`unexpected query: ${sql}`);
+      },
+      execute: async sql => { throw new Error(`the request itself must not change: ${sql}`); },
+    };
+    const res = responseRecorder();
+    await handleTechnicianStatusUpdate({ technicianId: 7, params: { id: 101 }, body: { status: 'rejected' } }, res, { getPool: async () => ({ getConnection: async () => conn }) });
+    return { res, writes, committed };
+  };
+  const waiting = { id: 101, status: 'pending', technician_id: null };
+  const done = await reject({ job: waiting, offers: 1 });
+  assert.equal(done.res.statusCode, 200);
+  assert.deepEqual(done.res.body, { success: true, status: 'rejected' });
+  assert.deepEqual(done.writes, [[101, 7]], 'only this technician\'s offer');
+  assert.equal(done.committed, true);
+  for (const refused of [{ job: waiting, offers: 0 }, { job: { ...waiting, status: 'accepted', technician_id: 9 }, offers: 1 }]) {
+    const { res, committed } = await reject(refused);
+    assert.equal(res.statusCode, 404);
+    assert.equal(committed, false);
+  }
+});
+
 test('admin assignment cannot override technician capacity', async () => {
   const db = database({ pointer: 102, available: 0 });
   const row = { id: 101, technician_id: null, status: 'pending' };

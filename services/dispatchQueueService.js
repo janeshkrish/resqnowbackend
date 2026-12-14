@@ -14,7 +14,8 @@ const NEW_JOB_EVENT = "new-job";
 const DISPATCH_TIMEOUT_EVENT = "dispatch-timeout";
 
 const DISPATCH_WORKER_CONCURRENCY = Math.max(1, Number(process.env.DISPATCH_WORKER_CONCURRENCY || 8));
-const DISPATCH_OFFER_TIMEOUT_MS = Math.max(1000, Number(process.env.DISPATCH_OFFER_TIMEOUT_MS || 10000));
+// 25 s: long enough to stop or take out the phone. A technician who taps Reject doesn't use it up.
+const DISPATCH_OFFER_TIMEOUT_MS = Math.max(1000, Number(process.env.DISPATCH_OFFER_TIMEOUT_MS || 25000));
 const DISPATCH_RETRY_DELAY_MS = Math.max(500, Number(process.env.DISPATCH_RETRY_DELAY_MS || 1500));
 // expires_at keeps whole seconds and is compared with the database's clock, so the timeout job
 // waits a little longer than the offer. Otherwise it can run just before the offer expires.
@@ -362,6 +363,26 @@ async function scheduleDispatchTimeout(payload) {
     delay: DISPATCH_OFFER_TIMEOUT_MS + DISPATCH_EXPIRY_GRACE_MS,
     jobId: queueJobId(DISPATCH_TIMEOUT_EVENT, payload.jobId, payload.technicianId, Date.now()),
   });
+}
+
+/**
+ * A technician turned the offer down: run its waiting timeout job now, so the next technician is
+ * asked straight away. The job carries the search's progress, and running it early (instead of
+ * queueing another) keeps one search per request. If this fails, the job runs at its normal time.
+ */
+export async function askNextTechnicianNow(requestId, technicianId) {
+  try {
+    const q = await getDispatchQueue();
+    if (!q) return false;
+    const timeout = (await q.getDelayed()).find((job) => job?.name === DISPATCH_TIMEOUT_EVENT
+      && String(job.data?.jobId) === String(requestId) && String(job.data?.technicianId) === String(technicianId));
+    if (!timeout) return false;
+    await timeout.promote();
+    return true;
+  } catch (error) {
+    console.error(`[Dispatch Queue] Could not move on early requestId=${requestId}:`, error?.message || error);
+    return false;
+  }
 }
 
 async function requeueJob(payload, delayMs = DISPATCH_RETRY_DELAY_MS) {

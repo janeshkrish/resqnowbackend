@@ -62,7 +62,7 @@ function bookingDatabase() {
 
 async function until(check, what, timeoutMs = 20_000) {
   const end = Date.now() + timeoutMs;
-  while (!check()) {
+  while (!(await check())) {
     if (Date.now() > end) assert.fail(`timed out waiting until ${what}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -71,7 +71,7 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("the real queue asks one technician after another, says when nobody is free, and Try again searches again",
   { skip: !redisUrl && "needs DISPATCH_TEST_REDIS_URL", timeout: 120_000 }, async (t) => {
-    Object.assign(process.env, { REDIS_URL: redisUrl, DB_MIGRATION_MODE: "off", DISPATCH_OFFER_TIMEOUT_MS: "1000",
+    Object.assign(process.env, { REDIS_URL: redisUrl, DB_MIGRATION_MODE: "off", DISPATCH_OFFER_TIMEOUT_MS: "3000",
       DISPATCH_RETRY_DELAY_MS: "500", DISPATCH_MAX_RETRIES: "6" });
     const { default: IORedis } = await import("ioredis");
     const cleaner = new IORedis(redisUrl);
@@ -101,14 +101,15 @@ test("the real queue asks one technician after another, says when nobody is free
         assert.deepEqual(revoked, [A, B]);
       });
 
-      await t.test("Try again asks them again; after one declines the next can accept, and the search stops", async () => {
+      await t.test("Try again asks them again; when one rejects the next is asked at once and can accept, and the search stops", async () => {
         assert.deepEqual(await tryAgain(), { ok: true });
         await until(() => asked() === "ABA", "A is asked again");
         db.offers.at(-1).status = "rejected";
-        await until(() => asked() === "ABAB", "B is asked after A declined");
+        await until(async () => dispatch.askNextTechnicianNow(db.row.id, A), "A's waiting timeout is moved up");
+        await until(() => asked() === "ABAB", "B is asked without waiting out A's 3 seconds", 2500);
         db.offers.at(-1).status = "accepted";
         Object.assign(db.row, { status: "accepted", technician_id: B });
-        await pause(4000);
+        await pause(6000);
         assert.equal(asked(), "ABAB", "an accepted job is not offered again");
         assert.equal(told(), false);
       });

@@ -214,6 +214,13 @@ test("every dispatch queue job ID is one BullMQ accepts", async () => {
   assert.equal(ids, null, "build queue job IDs with queueJobId, not by hand");
 });
 
+test("a technician has 25 seconds to accept an offer unless the server is told otherwise", async () => {
+  const { readFileSync } = await import("node:fs");
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  assert.match(read("../services/dispatchQueueService.js"), /process\.env\.DISPATCH_OFFER_TIMEOUT_MS \|\| 25000\)/);
+  assert.match(read("../README.md"), /`DISPATCH_OFFER_TIMEOUT_MS` \| `25000`/);
+});
+
 const timeoutCase = async (outcome) => {
   const connection = { async query(sql) {
     if (/FROM service_requests/.test(sql)) return [[pendingRow(outcome.row)]];

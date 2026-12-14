@@ -402,6 +402,21 @@ export const jobDispatchService = {
         } finally { conn.release(); }
     },
 
+    /**
+     * A technician turns down an offer for a request nobody has yet. Runs in the caller's
+     * transaction; false when there is no open offer of theirs to turn down.
+     */
+    async declinePendingOffer(conn, requestId, technicianId) {
+        // Same lock as accepting, so a decline can't cross another technician's acceptance.
+        const [jobs] = await conn.query("SELECT id, status, technician_id FROM service_requests WHERE id = ? FOR UPDATE", [requestId]);
+        if (!jobs[0] || String(jobs[0].status).toLowerCase() !== "pending" || jobs[0].technician_id != null) return false;
+        const [result] = await conn.query(
+            "UPDATE dispatch_offers SET status = 'rejected' WHERE service_request_id = ? AND technician_id = ? AND status = 'pending'",
+            [requestId, technicianId]
+        );
+        return Number(result.affectedRows) > 0;
+    },
+
     async expirePendingOffer(requestId, technicianId, { pool: suppliedPool } = {}) {
         const pool = suppliedPool || await db.getPool();
         const conn = await pool.getConnection();

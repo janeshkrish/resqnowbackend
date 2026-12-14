@@ -42,7 +42,7 @@ import {
     PAYMENT_LEDGER_STATUS,
     PAYMENT_TO_TECHNICIAN_STATUS,
 } from "../models/marketplaceConstants.js";
-import { deliverBookingDispatch, enqueueDispatchJob, retryExhaustedDispatch } from "../services/dispatchQueueService.js";
+import { askNextTechnicianNow, deliverBookingDispatch, enqueueDispatchJob, retryExhaustedDispatch } from "../services/dispatchQueueService.js";
 import {
     isActiveJobStatus,
     isTerminalJobStatus,
@@ -1078,6 +1078,17 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
         // Check assignment
         console.log(`[Tech Status Update] RequestID: ${requestId}, TechID: ${technicianId}, Status: ${status}`);
         const [requests] = await conn.query("SELECT * FROM service_requests WHERE id = ? AND technician_id = ? FOR UPDATE", [requestId, technicianId]);
+        if (requests.length === 0 && normalized === 'rejected') {
+            // Reject on an offer: the request isn't theirs yet. Free the offer for the next technician now.
+            const { jobDispatchService } = await import("../services/jobDispatchService.js");
+            if (await jobDispatchService.declinePendingOffer(conn, requestId, technicianId)) {
+                await conn.commit();
+                committed = true;
+                void recordRequestEvent({ requestId, eventType: 'declined', status: 'pending', actorType: 'technician', actorId: technicianId, metadata: { technicianId: String(technicianId), nextTechnicianId: null } });
+                await askNextTechnicianNow(requestId, technicianId);
+                return res.json({ success: true, status: 'rejected' });
+            }
+        }
         if (requests.length === 0) {
             console.error(`[Tech Status Update] Fail: Request ${requestId} not assigned to technician ${technicianId}`);
             return res.status(404).json({ error: "Request not found or not assigned to you." });
