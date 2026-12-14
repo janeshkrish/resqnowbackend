@@ -16,6 +16,9 @@ const DISPATCH_TIMEOUT_EVENT = "dispatch-timeout";
 const DISPATCH_WORKER_CONCURRENCY = Math.max(1, Number(process.env.DISPATCH_WORKER_CONCURRENCY || 8));
 const DISPATCH_OFFER_TIMEOUT_MS = Math.max(1000, Number(process.env.DISPATCH_OFFER_TIMEOUT_MS || 10000));
 const DISPATCH_RETRY_DELAY_MS = Math.max(500, Number(process.env.DISPATCH_RETRY_DELAY_MS || 1500));
+// expires_at keeps whole seconds and is compared with the database's clock, so the timeout job
+// waits a little longer than the offer. Otherwise it can run just before the offer expires.
+const DISPATCH_EXPIRY_GRACE_MS = 1000;
 const DISPATCH_MAX_RETRIES = Math.max(1, Number(process.env.DISPATCH_MAX_RETRIES || 40));
 const DISPATCH_REDIS_CONNECT_TIMEOUT_MS = Math.max(
   500,
@@ -52,6 +55,14 @@ let eventsConnection = null;
 // Booking recovery sweep (every 15 s): when it started and last finished a run. /ready uses
 // it as the dispatch heartbeat (#29), since the queue worker itself is idle between jobs.
 const bookingSweep = { startedAt: 0, lastRunAt: 0 };
+// Queue jobs that failed for good since this process started; /ready shows them (#38).
+const queueFailures = { count: 0, lastAt: 0 };
+
+// Fix #38: BullMQ refuses a custom job ID that contains ":" ("Custom Id cannot contain :"), and
+// silently ignores one it has already seen, finished jobs included. Every ID is built here.
+export function queueJobId(...parts) {
+  return parts.join("-");
+}
 
 function redisUrl() {
   return String(process.env.REDIS_URL || "").trim();
@@ -142,6 +153,9 @@ async function getDispatchQueue() {
   queue = new Queue(DISPATCH_QUEUE_NAME, {
     connection: await getProducerConnection(),
     defaultJobOptions: {
+      // Every job can safely run again: it first looks at the request and its open offers.
+      attempts: 3,
+      backoff: { type: "fixed", delay: 2000 },
       removeOnComplete: 5000,
       removeOnFail: 5000,
     },
@@ -261,14 +275,20 @@ async function getActivePendingOffers(pool, jobId) {
   return rows || [];
 }
 
+/**
+ * Technicians this search must not offer the job to again. One who declined stays out. One who
+ * only let the offer run out is asked again when the search was restarted (dispatch_restarted_at).
+ */
 async function getAttemptedTechnicianSet(pool, jobId, explicitAttempted) {
   const attempted = new Set(normalizeAttemptedTechnicianIds(explicitAttempted));
   const [rows] = await pool.query(
-    `SELECT technician_id
-     FROM dispatch_offers
-     WHERE service_request_id = ?
-       AND status IN ('accepted', 'rejected', 'expired')
-       AND pricing_snapshot IS NOT NULL`,
+    `SELECT offer.technician_id
+     FROM dispatch_offers offer
+     JOIN service_requests sr ON sr.id = offer.service_request_id
+     WHERE offer.service_request_id = ?
+       AND offer.status IN ('accepted', 'rejected', 'expired')
+       AND offer.pricing_snapshot IS NOT NULL
+       AND (offer.status <> 'expired' OR sr.dispatch_restarted_at IS NULL OR offer.sent_at >= sr.dispatch_restarted_at)`,
     [jobId]
   );
   for (const row of rows || []) {
@@ -339,13 +359,16 @@ async function scheduleDispatchTimeout(payload) {
   if (!q) return null;
 
   return q.add(DISPATCH_TIMEOUT_EVENT, payload, {
-    delay: DISPATCH_OFFER_TIMEOUT_MS,
-    jobId: `${DISPATCH_TIMEOUT_EVENT}:${payload.jobId}:${payload.technicianId}:${Date.now()}`,
+    delay: DISPATCH_OFFER_TIMEOUT_MS + DISPATCH_EXPIRY_GRACE_MS,
+    jobId: queueJobId(DISPATCH_TIMEOUT_EVENT, payload.jobId, payload.technicianId, Date.now()),
   });
 }
 
 async function requeueJob(payload, delayMs = DISPATCH_RETRY_DELAY_MS) {
-  return enqueueDispatchJob(payload, { delayMs });
+  const result = await enqueueDispatchJob(payload, { delayMs, fromWorker: true });
+  // Without this job the search stops, so fail the current one: BullMQ runs it again and logs it.
+  if (!result.queued) throw new Error(`The next dispatch step was not queued (${result.reason}).`);
+  return result;
 }
 
 const WAITING_FOR_TECHNICIAN = "LOWER(COALESCE(status, '')) = 'pending' AND technician_id IS NULL";
@@ -396,10 +419,12 @@ export async function markDispatchExhausted(pool, requestId, { sockets = socketS
  * The customer's "Try again": only the owner, only while the request is still waiting
  * with no technician and was marked exhausted. Restarts through the same durable
  * handoff as a new booking (booking_dispatch_pending + the 15-second recovery sweep).
+ * dispatch_restarted_at gives this search its own queue job ID and asks technicians who
+ * only missed the earlier offer again.
  */
 export async function retryExhaustedDispatch({ pool, requestId, userId, deliver = deliverBookingDispatch, sockets = socketService }) {
   const [result] = await pool.execute(
-    `UPDATE service_requests SET dispatch_exhausted_at = NULL, booking_dispatch_pending = 1
+    `UPDATE service_requests SET dispatch_exhausted_at = NULL, booking_dispatch_pending = 1, dispatch_restarted_at = NOW()
       WHERE id = ? AND user_id = ? AND ${WAITING_FOR_TECHNICIAN} AND dispatch_exhausted_at IS NOT NULL`,
     [requestId, userId]
   );
@@ -442,6 +467,19 @@ export async function processNewDispatchJob(data, options = {}) {
   await expireStaleOffers(pool, jobId);
   const activePendingOffers = await getActivePendingOffers(pool, jobId);
   if ((activePendingOffers || []).length > 0) {
+    // This job ran before and stopped (an error or a crash) after it sent the offer, maybe before
+    // it scheduled the timeout. Without a timeout nobody else would ever be asked.
+    if (options.rerun) {
+      for (const { technician_id } of activePendingOffers) {
+        await (options.scheduleTimeout || scheduleDispatchTimeout)({
+          jobId,
+          technicianId: technician_id,
+          retryCount: payload.retryCount + 1,
+          attemptedTechnicianIds: [...new Set([...payload.attemptedTechnicianIds, String(technician_id)])],
+          source: "offer_timeout",
+        });
+      }
+    }
     return { skipped: true, reason: "pending_offer_active" };
   }
 
@@ -540,7 +578,7 @@ export async function processNewDispatchJob(data, options = {}) {
   return { queued: true, technicianId };
 }
 
-async function processDispatchTimeoutJob(data) {
+export async function processDispatchTimeoutJob(data, options = {}) {
   const payload = buildQueuePayload(data);
   const jobId = payload.jobId;
   const technicianId = asPositiveInt(data?.technicianId);
@@ -549,28 +587,32 @@ async function processDispatchTimeoutJob(data) {
     `[Dispatch Queue] Processing timeout requestId=${jobId} technicianId=${technicianId} retryCount=${payload.retryCount}`
   );
 
-  const result = await jobDispatchService.expirePendingOffer(jobId, technicianId);
-  if (!result.expired) return { skipped: true, reason: result.reason };
-  console.log(`[Dispatch Queue] Offer expired requestId=${jobId} technicianId=${technicianId}`);
-
-  const takenPayload = {
-    jobId: String(jobId),
-    technicianId: null,
-    code: "offer_expired",
-    message: "Job offer timed out.",
-  };
-  if (socketService.io) {
-    socketService.io.to(`technician_${technicianId}`).emit("JOB_TAKEN", takenPayload);
+  const result = await jobDispatchService.expirePendingOffer(jobId, technicianId, options.pool ? { pool: options.pool } : {});
+  // Accepted, cancelled or closed: nothing more to do. Any other answer (the technician declined,
+  // or the offer was already closed) still leaves the customer waiting, so keep searching.
+  if (result.reason === "request_resolved") return { skipped: true, reason: result.reason };
+  if (result.expired) {
+    console.log(`[Dispatch Queue] Offer expired requestId=${jobId} technicianId=${technicianId}`);
+    const sockets = options.sockets || socketService;
+    const takenPayload = {
+      jobId: String(jobId),
+      technicianId: null,
+      code: "offer_expired",
+      message: "Job offer timed out.",
+    };
+    if (sockets.io) {
+      sockets.io.to(`technician_${technicianId}`).emit("JOB_TAKEN", takenPayload);
+    }
+    sockets.notifyTechnician(technicianId, "job:revoked", {
+      requestId: String(jobId),
+      jobId: String(jobId),
+      code: "offer_expired",
+      message: "Job offer timed out. Reassigning request.",
+    });
   }
-  socketService.notifyTechnician(technicianId, "job:revoked", {
-    requestId: String(jobId),
-    jobId: String(jobId),
-    code: "offer_expired",
-    message: "Job offer timed out. Reassigning request.",
-  });
 
   const nextAttempted = [...new Set([...payload.attemptedTechnicianIds, String(technicianId)])];
-  await requeueJob(
+  await (options.requeue || requeueJob)(
     {
       ...payload,
       attemptedTechnicianIds: nextAttempted,
@@ -585,11 +627,11 @@ async function processDispatchTimeoutJob(data) {
   return { queued: true, reason: "requeued_after_timeout" };
 }
 
-async function processDispatchQueueJob(job) {
+async function processDispatchQueueJob(job, dependencies = {}) {
   if (!job || !job.name) return { skipped: true, reason: "invalid_job" };
   console.log(`[Dispatch Queue] Worker received job name=${job.name} id=${job.id}`);
-  if (job.name === NEW_JOB_EVENT) return processNewDispatchJob(job.data || {});
-  if (job.name === DISPATCH_TIMEOUT_EVENT) return processDispatchTimeoutJob(job.data || {});
+  if (job.name === NEW_JOB_EVENT) return processNewDispatchJob(job.data || {}, { ...dependencies, rerun: Number(job.attemptsStarted) > 1 });
+  if (job.name === DISPATCH_TIMEOUT_EVENT) return processDispatchTimeoutJob(job.data || {}, dependencies);
   return { skipped: true, reason: `unknown_event:${job.name}` };
 }
 
@@ -608,7 +650,8 @@ export async function enqueueDispatchJob(payload, options = {}) {
     const q = await getDispatchQueue();
     if (!q) return { queued: false, reason: "queue_unavailable" };
 
-    const hasActiveWorker = await hasRegisteredDispatchWorker(q);
+    // A follow-up is queued by the worker itself, so it needs no such check.
+    const hasActiveWorker = options.fromWorker || await hasRegisteredDispatchWorker(q);
     if (!hasActiveWorker) {
       console.error(
         `[Dispatch Queue] No registered worker for requestId=${normalizedPayload.jobId}. Using direct fallback.`
@@ -623,8 +666,10 @@ export async function enqueueDispatchJob(payload, options = {}) {
     addAttempted = true;
     const queuedJob = await q.add(NEW_JOB_EVENT, normalizedPayload, {
       delay: delayMs,
-      jobId: options.initialBooking ? `booking-${normalizedPayload.jobId}`
-        : `${NEW_JOB_EVENT}:${normalizedPayload.jobId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+      // A booking keeps one ID per search, so queueing it twice after a lost reply runs it once.
+      jobId: options.initialBooking
+        ? queueJobId("booking", normalizedPayload.jobId, ...(options.restartedAt ? [options.restartedAt] : []))
+        : queueJobId(NEW_JOB_EVENT, normalizedPayload.jobId, Date.now(), Math.random().toString(36).slice(2, 8)),
     });
     console.log(
       `[Dispatch Queue] Job added requestId=${normalizedPayload.jobId} queueJobId=${queuedJob?.id || "n/a"}`
@@ -649,7 +694,10 @@ export async function deliverBookingDispatch(pool, requestId) {
     const [[row]] = await conn.query("SELECT * FROM service_requests WHERE id = ? FOR UPDATE", [requestId]);
     if (Number(row?.booking_dispatch_pending)) {
       if (isPendingUnassignedRequest(row)) {
-        const queued = await enqueueDispatchJob({ jobId: requestId, userId: row.user_id, source: "service_request_create" }, { initialBooking: true });
+        const queued = await enqueueDispatchJob({ jobId: requestId, userId: row.user_id, source: "service_request_create" }, {
+          initialBooking: true,
+          restartedAt: row.dispatch_restarted_at ? new Date(row.dispatch_restarted_at).getTime() : null,
+        });
         if (!queued.queued) {
           // An acknowledgement can be lost after Redis accepted the job. Retry its stable ID.
           if (queued.reason === "enqueue_failed") throw new Error("Dispatch queue acknowledgement unavailable.");
@@ -705,12 +753,29 @@ export function assessDispatch({ sweep, now, staleAfterMs = 60_000, expectWorker
 
 export function dispatchReadiness({ expectWorker = true, now = Date.now() } = {}) {
   const queueWorker = expectWorker && isDispatchQueueEnabled();
-  return assessDispatch({
-    sweep: bookingSweep,
-    now,
-    expectWorker: queueWorker,
-    workerRunning: Boolean(worker) && (typeof worker.isRunning !== "function" || worker.isRunning()),
-  });
+  return {
+    ...assessDispatch({
+      sweep: bookingSweep,
+      now,
+      expectWorker: queueWorker,
+      workerRunning: Boolean(worker) && (typeof worker.isRunning !== "function" || worker.isRunning()),
+    }),
+    failedJobs: queueFailures.count,
+    ...(queueFailures.lastAt ? { lastFailedAt: new Date(queueFailures.lastAt).toISOString() } : {}),
+  };
+}
+
+/** Requests the queue is already working on. Searching them again would offer the job twice. */
+async function queuedRequestIds() {
+  try {
+    const q = await getDispatchQueue();
+    if (!q) return new Set();
+    const jobs = await q.getJobs(["active", "waiting", "delayed", "prioritized", "paused"]);
+    return new Set(jobs.map((job) => String(job?.data?.jobId || "")).filter(Boolean));
+  } catch (error) {
+    console.error("[Dispatch Queue] Could not read the queued requests:", error?.message || error);
+    return new Set();
+  }
 }
 
 export async function recoverRecentPendingDispatchJobs(options = {}) {
@@ -751,7 +816,10 @@ export async function recoverRecentPendingDispatchJobs(options = {}) {
 
   let queued = 0;
   let failed = 0;
+  // Queued jobs outlive a deploy, so most waiting requests need nothing.
+  const inProgress = (rows || []).length > 0 ? await (options.queuedRequestIds || queuedRequestIds)() : new Set();
   for (const row of rows || []) {
+    if (inProgress.has(String(row.id))) continue;
     const result = await enqueue({
       jobId: row.id,
       userId: row.user_id,
@@ -777,7 +845,8 @@ export async function recoverRecentPendingDispatchJobs(options = {}) {
   };
 }
 
-export async function startDispatchQueueWorker() {
+/** dependencies: replacements for the database, sockets and matching, for tests. */
+export async function startDispatchQueueWorker(dependencies = {}) {
   if (!isDispatchQueueEnabled()) {
     console.warn("[Dispatch Queue] REDIS_URL missing. Queue worker is disabled.");
     return false;
@@ -804,7 +873,7 @@ export async function startDispatchQueueWorker() {
 
     worker = new Worker(
       DISPATCH_QUEUE_NAME,
-      async (job) => processDispatchQueueJob(job),
+      async (job) => processDispatchQueueJob(job, dependencies),
       {
         connection: await getWorkerConnection(),
         concurrency: DISPATCH_WORKER_CONCURRENCY,
@@ -817,6 +886,10 @@ export async function startDispatchQueueWorker() {
     });
 
     worker.on("failed", (job, error) => {
+      if (!job || job.attemptsMade >= (job.opts?.attempts || 1)) {
+        queueFailures.count += 1;
+        queueFailures.lastAt = Date.now();
+      }
       console.error(
         `[Dispatch Queue] Failed ${job?.name || "unknown"} job id=${job?.id || "n/a"}:`,
         error?.message || error

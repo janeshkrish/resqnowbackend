@@ -333,6 +333,31 @@ test('late rejections cannot reopen a departed, payment-pending or completed job
   }
 });
 
+// Fix #38: this request used to go back to "pending" with nothing looking for anybody.
+test('when the assigned technician declines and nobody can take over, a new search is started', async (t) => {
+  const { jobMatcher } = await import('../services/jobMatcher.js');
+  t.mock.method(jobMatcher, 'findBestMatch', async () => null);
+  const writes = [];
+  let committed = false;
+  const conn = {
+    beginTransaction: async () => {}, commit: async () => { committed = true; }, release: () => {}, rollback: async () => {},
+    query: async (sql, params) => {
+      if (/SELECT \* FROM service_requests/.test(sql)) return [[{ id: 101, technician_id: 7, status: 'assigned', service_type: 'car-battery' }]];
+      if (/^\s*UPDATE/.test(sql)) { assert.equal(committed, false); writes.push({ sql, params }); return [{ affectedRows: 1 }]; }
+      return [[]];
+    },
+    execute: async (sql, params) => { writes.push({ sql, params }); return [{ affectedRows: 1 }]; },
+  };
+  const res = responseRecorder();
+  await handleTechnicianStatusUpdate({ technicianId: 7, params: { id: 101 }, body: { status: 'rejected' } }, res, { getPool: async () => ({ getConnection: async () => conn, query: conn.query, execute: conn.execute }) });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.ok(writes.some(({ sql }) => /UPDATE dispatch_offers SET status = 'rejected'/.test(sql)), 'the technician who declined is not asked again');
+  const restart = writes.find(({ sql }) => /booking_dispatch_pending = 1/.test(sql));
+  assert.ok(restart, 'the booking sweep is told to search again');
+  assert.match(restart.sql, /dispatch_restarted_at = NOW\(\)/, 'as a new search, not the finished one');
+  assert.equal(committed, true);
+});
+
 test('admin assignment cannot override technician capacity', async () => {
   const db = database({ pointer: 102, available: 0 });
   const row = { id: 101, technician_id: null, status: 'pending' };

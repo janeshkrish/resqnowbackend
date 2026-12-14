@@ -1222,6 +1222,11 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
                     "UPDATE dispatch_offers SET status = 'rejected' WHERE service_request_id = ? AND technician_id = ?",
                     [requestId, technicianId]
                 );
+                // Nobody to hand it to right now: the 15-second booking sweep starts a new search (#38).
+                await conn.query(
+                    "UPDATE service_requests SET booking_dispatch_pending = 1, dispatch_exhausted_at = NULL, dispatch_restarted_at = NOW() WHERE id = ?",
+                    [requestId]
+                );
             }
         }
 

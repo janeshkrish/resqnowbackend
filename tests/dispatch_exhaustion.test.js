@@ -13,6 +13,8 @@ const {
   markDispatchExhausted,
   retryExhaustedDispatch,
   recoverRecentPendingDispatchJobs,
+  processDispatchTimeoutJob,
+  queueJobId,
 } = await import("../services/dispatchQueueService.js");
 const { notificationService } = await import("../services/notificationService.js");
 
@@ -199,3 +201,101 @@ test("the try-again route is registered for signed-in customers", async () => {
   assert.ok(layer, "POST /:id/retry-dispatch exists");
   assert.ok(layer.route.stack.some((s) => s.handle?.name === "verifyUser"), "requires a signed-in customer");
 });
+
+// Fix #38. tests/dispatch_queue_live.test.js runs the whole search through a real queue (CI).
+test("every dispatch queue job ID is one BullMQ accepts", async () => {
+  const { Job } = await import("bullmq");
+  const accepts = (jobId) => Job.prototype.validateOptions.call({ opts: { jobId } }, {});
+  assert.throws(() => accepts(`new-job:${REQUEST}:${Date.now()}:abc123`), /Custom Id cannot contain :/, "the old IDs were refused");
+  for (const parts of [["booking", REQUEST], ["booking", REQUEST, Date.now()], ["new-job", REQUEST, Date.now(), "abc123"],
+    ["dispatch-timeout", REQUEST, STRANGER, Date.now()]]) accepts(queueJobId(...parts));
+  const { readFileSync } = await import("node:fs");
+  const ids = readFileSync(new URL("../services/dispatchQueueService.js", import.meta.url), "utf8").match(/jobId: [^\n]*`[^\n]*/g);
+  assert.equal(ids, null, "build queue job IDs with queueJobId, not by hand");
+});
+
+const timeoutCase = async (outcome) => {
+  const connection = { async query(sql) {
+    if (/FROM service_requests/.test(sql)) return [[pendingRow(outcome.row)]];
+    if (/UPDATE dispatch_offers/.test(sql)) return [{ affectedRows: outcome.expired ? 1 : 0 }];
+    throw new Error(`unexpected query: ${sql}`);
+  }, async beginTransaction() {}, async commit() {}, async rollback() {}, release() {} };
+  const next = [];
+  const revoked = [];
+  const result = await processDispatchTimeoutJob({ jobId: REQUEST, technicianId: STRANGER, retryCount: 1 }, {
+    pool: { getConnection: async () => connection }, requeue: async (payload) => next.push(payload),
+    sockets: { ...fakeSockets(), notifyTechnician: (id, event) => revoked.push(event) } });
+  return { result, next, revoked };
+};
+
+test("when an offer runs out or is declined, the search goes on to the next technician", async () => {
+  const ranOut = await timeoutCase({ expired: true });
+  assert.deepEqual(ranOut.next.map((payload) => payload.attemptedTechnicianIds), [[STRANGER]]);
+  assert.deepEqual(ranOut.revoked, ["job:revoked"]);
+  const declined = await timeoutCase({ expired: false });
+  assert.equal(declined.next.length, 1, "a declined offer must not end the search");
+  assert.deepEqual(declined.revoked, [], "only an offer that ran out is taken back");
+  const accepted = await timeoutCase({ expired: false, row: { status: "accepted", technician_id: STRANGER } });
+  assert.deepEqual([accepted.next.length, accepted.result.reason], [0, "request_resolved"]);
+});
+
+test("a job that runs again after sending its offer still schedules the offer's timeout", async () => {
+  const pool = { async query(sql) {
+    if (/UPDATE dispatch_offers/.test(sql)) return [{ affectedRows: 0 }];
+    if (/FROM dispatch_offers/.test(sql)) return [[{ technician_id: STRANGER }]];
+    return [[pendingRow()]];
+  } };
+  const run = async (rerun) => {
+    const timeouts = [];
+    await processNewDispatchJob({ jobId: REQUEST, userId: OWNER }, { pool, rerun, scheduleTimeout: async (payload) => timeouts.push(payload.technicianId) });
+    return timeouts;
+  };
+  assert.deepEqual(await run(true), [STRANGER]);
+  assert.deepEqual(await run(false), []);
+});
+
+// Real MySQL (CI only): the SQL that decides who a restarted search may ask again.
+test("real DB: Try again asks technicians whose offer ran out, not those who declined or were just asked",
+  { skip: process.env.APP_ANALYTICS_TEST_DB !== "1" }, async () => {
+    const [{ createDisposableDatabase }, { TABLES }, { withUuidPersistence }] = await Promise.all([
+      import("./helpers/appAnalyticsDatabase.mjs"), import("../models/schema/index.js"), import("../models/persistence.js")]);
+    const db = await createDisposableDatabase();
+    try {
+      const [RAN_OUT, DECLINED, NOW_ASKED] = ["1", "2", "3"].map((n) => `${n.repeat(8)}-${n.repeat(4)}-4${n.repeat(3)}-8${n.repeat(3)}-${n.repeat(12)}`);
+      await db.pool.query(TABLES.service_requests);
+      // Columns the server adds to this table at start-up (models/bootstrap.js).
+      for (const column of ["vehicle_brand", "vehicle_subtype", "tow_truck_type", "request_details_json", "contact_name",
+        "scheduled_time", "payment_method", "service_charge"]) await db.pool.query(`ALTER TABLE service_requests ADD COLUMN ${column} VARCHAR(100) NULL`);
+      await db.pool.query(TABLES.dispatch_offers);
+      const pool = withUuidPersistence(db.pool); // same wrapper as production getPool()
+      await db.pool.query("INSERT INTO users (id) VALUES (?)", [OWNER]);
+      for (const id of [RAN_OUT, DECLINED, NOW_ASKED]) await db.pool.query("INSERT INTO technicians (id) VALUES (?)", [id]);
+      await db.pool.query("INSERT INTO service_requests (id, user_id, service_type, status, dispatch_exhausted_at) VALUES (?, ?, 'car-towing', 'pending', UTC_TIMESTAMP(3))", [REQUEST, OWNER]);
+      const offer = (technician, status, sentAt) => pool.query(
+        `INSERT INTO dispatch_offers (service_request_id, technician_id, status, sent_at, expires_at, pricing_snapshot) VALUES (?, ?, ?, ${sentAt}, ${sentAt}, '{}')`,
+        [REQUEST, technician, status]);
+      await offer(RAN_OUT, "expired", "NOW() - INTERVAL 2 MINUTE");
+      await offer(DECLINED, "rejected", "NOW() - INTERVAL 2 MINUTE");
+
+      const search = async () => {
+        let next = null;
+        // No price, so dispatch moves on without an offer and reports whom it would have asked.
+        await processNewDispatchJob({ jobId: REQUEST, userId: OWNER }, { pool, sockets: fakeSockets(),
+          findTechnicians: async () => [DECLINED, NOW_ASKED, RAN_OUT].map((id) => ({ id })),
+          estimateEarning: async () => null, requeue: async (payload) => { next = payload; } });
+        return next.attemptedTechnicianIds;
+      };
+      // Same search: whoever was asked is not asked again.
+      assert.deepEqual((await search()).sort(), [RAN_OUT, DECLINED, NOW_ASKED].sort());
+      // Restarted: the one who missed the offer counts as not asked yet.
+      assert.deepEqual(await retryExhaustedDispatch({ pool, requestId: REQUEST, userId: OWNER, sockets: fakeSockets(), deliver: async () => {} }), { ok: true });
+      await offer(NOW_ASKED, "expired", "NOW() + INTERVAL 1 SECOND");
+      const [[row]] = await db.pool.query("SELECT booking_dispatch_pending, dispatch_restarted_at FROM service_requests WHERE id = ?", [REQUEST]);
+      assert.equal(Number(row.booking_dispatch_pending), 1);
+      assert.ok(row.dispatch_restarted_at);
+      const asked = new Set(await search());
+      assert.ok(asked.has(RAN_OUT), "the technician who missed the offer was the next one tried");
+      const [offers] = await db.pool.query("SELECT technician_id FROM dispatch_offers WHERE status = 'pending'");
+      assert.deepEqual(offers, []);
+    } finally { await db.close(); }
+  });

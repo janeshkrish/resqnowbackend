@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS service_requests (
   booking_dispatch_pending BOOLEAN NOT NULL DEFAULT FALSE,
   dispatch_exhausted_at DATETIME(3) NULL,
   no_technician_at DATETIME(3) NULL,
+  dispatch_restarted_at TIMESTAMP NULL,
   INDEX idx_booking_dispatch_pending (booking_dispatch_pending, id),
   UNIQUE KEY uq_service_request_user_attempt (user_id, idempotency_key),
   technician_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,

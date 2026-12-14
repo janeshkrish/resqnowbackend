@@ -14,7 +14,7 @@ test("existing request tables gain nullable booking fields and an account-scoped
       backfills++; return [{}];
     }
     if (/ALTER TABLE service_requests ADD COLUMN/.test(sql)) {
-      const match = sql.match(/ADD COLUMN (\w+) (?:(?:VAR)?CHAR\(\d+\) CHARACTER SET ascii COLLATE ascii_bin NULL|BOOLEAN NOT NULL DEFAULT FALSE|DATETIME\(3\) NULL)/i);
+      const match = sql.match(/ADD COLUMN (\w+) (?:(?:VAR)?CHAR\(\d+\) CHARACTER SET ascii COLLATE ascii_bin NULL|BOOLEAN NOT NULL DEFAULT FALSE|DATETIME\(3\) NULL|TIMESTAMP NULL)/i);
       assert.ok(match, "historic rows need nullable fields"); columns.add(match[1]);
     } else {
       const match = sql.match(/CREATE (UNIQUE )?INDEX (\w+) ON service_requests \(([^)]+)\)/i);
@@ -27,8 +27,8 @@ test("existing request tables gain nullable booking fields and an account-scoped
   await bootstrap.ensureBookingIdempotencySchema(database);
   // dispatch_exhausted_at: set when dispatch ran out of technicians (checklist #10).
   // no_technician_at: the lasting copy, filled once from requests already marked, never cleared.
-  assert.deepEqual([...columns], ["idempotency_key", "booking_payload_hash", "booking_dispatch_pending", "dispatch_exhausted_at", "no_technician_at"]);
+  assert.deepEqual([...columns], ["idempotency_key", "booking_payload_hash", "booking_dispatch_pending", "dispatch_exhausted_at", "no_technician_at", "dispatch_restarted_at"]);
   assert.equal(backfills, 2);
   assert.deepEqual(indexes.get("uq_service_request_user_attempt").map(row => row.column_name), ["user_id", "idempotency_key"]);
-  assert.equal(writes, 7);
+  assert.equal(writes, 8);
 });

@@ -28,6 +28,7 @@ jobs:
       APP_ANALYTICS_TEST_DB: '1'
       APP_ANALYTICS_TEST_PORT: '13307'
       APP_ANALYTICS_TEST_PASSWORD: analytics-test-only
+      DISPATCH_TEST_REDIS_URL: redis://127.0.0.1:16399/15
     services:
       mysql:
         image: mysql:8.4
@@ -38,6 +39,16 @@ jobs:
           - 13307:3306
         options: >-
           --health-cmd="mysqladmin ping -h localhost -panalytics-test-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      # Disposable: tests/dispatch_queue_live.test.js runs the real dispatch queue on it (#38).
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 16399:6379
+        options: >-
+          --health-cmd="redis-cli ping"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
