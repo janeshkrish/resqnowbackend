@@ -565,6 +565,7 @@ export async function processNewDispatchJob(data, options = {}) {
   catch (error) {
     if (error.code === "offer_unavailable") return { skipped: true, reason: error.code };
     if (error.code !== "pricing_unavailable") throw error;
+    console.warn(`[Dispatch Queue] Skipped technicianId=${technicianId} requestId=${jobId}: no price for this vehicle and service.`);
     await (options.requeue || requeueJob)({ ...payload, attemptedTechnicianIds: [...attemptedSet, String(technicianId)],
       retryCount: payload.retryCount + 1, source: "unpriced_candidate" });
     return { queued: true, reason: "pricing_unavailable" };

@@ -16,6 +16,7 @@ import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.j
 import { replaceTechnicianPricingRows } from "../services/technicianPricingStore.js";
 import { loadTechnicianFleetVehicles } from "../services/towTruckCapability.js";
 import { isTowingServiceType } from "../services/towingServiceType.js";
+import { hasOfferPrice } from "../services/dispatchPricingService.js";
 import { normalizeTechnicianServiceConfiguration } from "../services/adminTechnicianServiceConfiguration.js";
 import { runDispatchMatrixAudit } from "../services/dispatchMatrixAudit.js";
 import { FuelPriceError, getFuelPriceService } from "../services/fuelPriceService.js";
@@ -578,6 +579,14 @@ router.get("/dispatch-audit/:requestId", async (req, res) => {
       technicianRows,
       null
     );
+    // The last thing dispatch checks (#41): no price for this vehicle, no offer. Said here, so "Yes" means yes.
+    for (const row of analysis.filter((entry) => entry.eligible)) {
+      const technician = technicianRows.find((entry) => String(entry.id) === String(row.technicianId));
+      if (await hasOfferPrice({ request: requestRow, technician, connection: pool })) continue;
+      row.eligible = false;
+      row.reasons.push("no_price");
+      reasonCounts.no_price = (reasonCounts.no_price || 0) + 1;
+    }
 
     const enriched = analysis
       .map((row) => {

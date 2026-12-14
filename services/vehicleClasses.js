@@ -86,6 +86,20 @@ export function pricingSubcategoryFor(subtype) {
 }
 
 /**
+ * A technician's prices per vehicle type, by type id. Older sign-ups and admin edits saved them as a
+ * list, [{ id: "commuter-bike", ... }]; looked up by name a list never matches, so those technicians
+ * had no price for any vehicle and dispatch skipped them without a word (checklist #41).
+ */
+export function subcategoryPrices(value) {
+  if (!value || typeof value !== "object") return null;
+  if (!Array.isArray(value)) return value;
+  return Object.fromEntries(value.flatMap((entry) => {
+    const id = entry && typeof entry === "object" && clean(entry.id ?? entry.vehicle_subtype ?? entry.value ?? entry.label).replace(/\s+/g, "-");
+    return id ? [[id, entry]] : [];
+  }));
+}
+
+/**
  * Which truck to send: commercial vehicles need a wrecker; anything that won't roll,
  * might not roll, is electric, luxury or a two-wheeler goes on a flatbed; the rest can
  * use a wheel-lift.

@@ -32,7 +32,7 @@ async function query(sql, params = []) {
   if (sql === "SELECT 1") return [[{ result: 1 }]];
   if (/FROM email_templates/.test(sql)) return [[{ enabled: 0, is_enabled: 0 }]];
   if (/FROM technician_fleet_vehicles/.test(sql)) return [clone(state.fleet)];
-  if (/FROM dispatch_offers/.test(sql)) return [[]];
+  if (/FROM dispatch_offers|FROM technician_services/.test(sql)) return [[]];
   if (/FROM service_requests/.test(sql)) return [state.request ? [clone(state.request)] : []];
   if (/FROM technicians/.test(sql)) {
     if (/WHERE email =/.test(sql)) return [state.technicians.filter(row => row.email === params[0])];
@@ -159,11 +159,24 @@ function matchingScenario() {
 
 test("the per-request admin audit evaluates the actual truck requirement and current equipment", async () => {
   matchingScenario();
-  const res = response();
-  await handler(adminRouter, "/dispatch-audit/:requestId", "get")({ params: { requestId: "101" } }, res);
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.criteria.requiredTowTruckType, "wheel-lift");
-  assert.equal(res.body.summary.eligible_count, 1);
+  state.request.route_distance_km = 10;
+  const audit = async () => {
+    const res = response();
+    await handler(adminRouter, "/dispatch-audit/:requestId", "get")({ params: { requestId: "101" } }, res);
+    assert.equal(res.statusCode, 200);
+    return res.body;
+  };
+  // Dispatch sends no offer without a price, so the page must not say "Yes" (#41).
+  const unpriced = await audit();
+  assert.equal(unpriced.criteria.requiredTowTruckType, "wheel-lift");
+  assert.equal(unpriced.summary.eligible_count, 0);
+  assert.equal(unpriced.summary.rejection_reason_counts.no_price, 1);
+  assert.deepEqual(unpriced.technicians.find((row) => String(row.technician_id) === "9").reject_reasons, ["no_price"]);
+
+  state.technicians[1].service_costs = JSON.stringify([{ service_domain: "towing", vehicle_type: "car", base_price: 900, free_km: 5, per_km_price: 30 }]);
+  const priced = await audit();
+  assert.equal(priced.summary.eligible_count, 1);
+  assert.equal(priced.summary.rejection_reason_counts.no_price, undefined);
 });
 
 test("operations reassignment retains a compatible candidate", async t => {

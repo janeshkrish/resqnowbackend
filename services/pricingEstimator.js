@@ -2,7 +2,7 @@ import { recordId } from "../models/identifiers.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceNormalization.js";
 import { getPlatformPricingConfig, getServiceMatrixAmount } from "./platformPricing.js";
 import * as db from "../db.js";
-import { pricingSubcategoryFor } from "./vehicleClasses.js";
+import { pricingSubcategoryFor, subcategoryPrices } from "./vehicleClasses.js";
 
 const toNum = (v) => {
   const n = Number(v);
@@ -197,9 +197,8 @@ const resolveVehicleSpecificServicePrice = (row, vehicle) => {
  */
 export const resolveFlatTirePrice = (row, context = {}) => {
   if (!row) return null;
-  const subcategory = pricingSubcategoryFor(context.vehicleSubtype);
-  const metadata = safeParse(row.metadata) || row;
-  const entry = metadata?.subcategories?.[context.vehicleSubtype] || metadata?.subcategories?.[subcategory];
+  const prices = subcategoryPrices((safeParse(row.metadata) || row)?.subcategories);
+  const entry = prices?.[context.vehicleSubtype] || prices?.[pricingSubcategoryFor(context.vehicleSubtype)];
   if (!entry || typeof entry !== "object") return null;
   const tube = toNum(entry.tube_tyre_price);
   const tubeless = toNum(entry.tubeless_price);
@@ -212,7 +211,8 @@ export const resolveFlatTirePrice = (row, context = {}) => {
 export const calculateTechnicianServiceRowPayout = (row, vehicle, context = {}) => {
   if (!row) return null;
   const metadata = safeParse(row.metadata) || row;
-  const subtypePricing = metadata?.subcategories?.[context.vehicleSubtype] || metadata?.subcategories?.[pricingSubcategoryFor(context.vehicleSubtype)];
+  const prices = subcategoryPrices(metadata?.subcategories);
+  const subtypePricing = prices?.[context.vehicleSubtype] || prices?.[pricingSubcategoryFor(context.vehicleSubtype)];
   if (subtypePricing && typeof subtypePricing === "object") row = { ...row, ...subtypePricing, metadata };
   const visitCharge = toNum(row.visit_charge) || 0;
   const deliveryCharge = toNum(row.delivery_charge) || 0;

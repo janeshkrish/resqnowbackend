@@ -1,6 +1,6 @@
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily, normalizeText, parseVehicleTypes } from './serviceNormalization.js';
-import { normalizeVehicleSubtype, pricingSubcategoryFor } from './vehicleClasses.js';
+import { normalizeVehicleSubtype, pricingSubcategoryFor, subcategoryPrices } from './vehicleClasses.js';
 import { answerValue, readRequestDetails } from './requestDetails.js';
 import { normalizeTechnicianPricingEntries } from '../models/technicianPricing.js';
 
@@ -83,6 +83,7 @@ export function readPricingMetadata(value) {
     result = { ...value, ...result };
     value = value.metadata;
   }
+  if (result.subcategories) result.subcategories = subcategoryPrices(result.subcategories);
   return result;
 }
 

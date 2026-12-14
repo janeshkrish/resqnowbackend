@@ -79,6 +79,18 @@ export async function buildDispatchPricingSnapshot({ request, technician = null,
   return result;
 }
 
+/** Can this technician be sent this job? Dispatch skips anyone without a valid price for the vehicle. */
+export async function hasOfferPrice({ request, technician, connection = null, estimateEarning } = {}) {
+  try {
+    await buildDispatchPricingSnapshot({ request, technician, technicianId: technician?.id, connection, ...(estimateEarning ? { estimateEarning } : {}) });
+    return true;
+  } catch (error) {
+    // A cause means the price could not be read (database down), which is not "no price".
+    if (error?.code === "pricing_unavailable" && !error.cause) return false;
+    throw error;
+  }
+}
+
 /** Validate the stored contract without any database/profile lookup or repricing. */
 export function readDispatchPricingSnapshot(value, { requestId, technicianId } = {}) {
   const snapshot = parseObject(value);

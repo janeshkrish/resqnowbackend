@@ -1,4 +1,5 @@
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "../services/serviceNormalization.js";
+import { subcategoryPrices } from "../services/vehicleClasses.js";
 
 const ENGINE_TO_STORED_SERVICE_TYPE = Object.freeze({
   towing: "towing",
@@ -80,7 +81,7 @@ const normalizeStoredVehicleType = (value) => {
 const isPlainObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 
 const getFlatTirePuncturePrices = (row) => {
-  const subcategories = isPlainObject(row?.subcategories) ? row.subcategories : {};
+  const subcategories = subcategoryPrices(row?.subcategories) || {};
   const selectedSubcategories = Array.isArray(row?.selected_subcategories)
     ? row.selected_subcategories.map((value) => String(value || "").trim()).filter(Boolean)
     : Object.keys(subcategories);
