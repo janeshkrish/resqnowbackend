@@ -51,7 +51,7 @@ import {
 } from "../services/marketplaceWithdrawalService.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { isTowingServiceType } from "../services/towingServiceType.js";
-import { isFleetDispatchTechnician } from "../services/technicianStateService.js";
+import { isFleetDispatchTechnician, saveWaitingTechnicianLocation } from "../services/technicianStateService.js";
 import { buildTechnicianJobDetails } from "../services/technicianJobDetails.js";
 import { getLiveTrackingRuntime } from "../services/liveTrackingRuntime.js";
 import { isLiveTrackingStatus } from "../services/liveTrackingIngestion.js";
@@ -194,6 +194,7 @@ export async function handleLiveTrackingRecovery(req, res, {
   publishAcceptedTracking = (result) => socketService.publishAcceptedTracking(result),
   markHeartbeat = markTechnicianHeartbeat,
   nextSequence = nextLegacyTrackingSequenceId,
+  saveWaitingLocation = async (technicianId, point) => saveWaitingTechnicianLocation(await db.getPool(), technicianId, point),
 } = {}) {
   try {
     const body = req.body || {};
@@ -202,7 +203,22 @@ export async function handleLiveTrackingRecovery(req, res, {
     const jobId = String(body.jobId ?? body.requestId ?? '').trim() ||
       await findJobId(req.technicianId);
     if (!jobId) {
-      return res.status(409).json({ error: 'No active job is available for tracking.', code: 'NO_ACTIVE_JOB' });
+      // Checklist #40: a technician waiting for work. Dispatch measures distance from this stored
+      // position, so refusing it (a 409 before) left them at their sign-up address and out of range.
+      const point = parseServicePoint(lat, lng);
+      if (!point) return res.status(400).json({ error: 'Location update rejected.', code: 'INVALID_LOCATION' });
+      const saved = await saveWaitingLocation(req.technicianId, point);
+      if (saved) {
+        void markHeartbeat({
+          technicianId: req.technicianId,
+          source: req.get('x-client-platform') || 'web',
+          metadata: { latitude: point.lat, longitude: point.lng },
+          createSessionIfMissing: false,
+        }).catch((trackingError) => {
+          console.error('[Technician waiting location heartbeat] failed:', trackingError?.message || trackingError);
+        });
+      }
+      return res.json({ success: true, location: null });
     }
 
     const result = await getRuntime().ingestion.ingest({

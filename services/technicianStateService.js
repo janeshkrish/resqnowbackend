@@ -225,6 +225,28 @@ export async function releaseTechnicianAvailability(connOrPool, technicianId, re
   return false;
 }
 
+// The app reports a position every 5 seconds. While the technician waits for work, save it only
+// after a real move (about 30 m) or once a minute, so many waiting phones do not flood the database.
+const WAITING_LOCATION_MIN_MOVE_DEGREES = 0.0003;
+const WAITING_LOCATION_MAX_AGE_MS = 60_000;
+
+/** The position dispatch measures from for a technician with no job. True when it was saved. */
+export async function saveWaitingTechnicianLocation(connOrPool, technicianId, { lat, lng }, now = new Date()) {
+  const techId = recordId(technicianId);
+  if (!techId) return false;
+  const [result] = await connOrPool.query(
+    `UPDATE technicians
+     SET latitude = ?, longitude = ?, current_lat = ?, current_lng = ?, last_location_update = ?
+     WHERE id = ? AND (
+       latitude IS NULL OR longitude IS NULL OR ABS(latitude - ?) > ? OR ABS(longitude - ?) > ?
+       OR last_location_update IS NULL OR last_location_update < ?
+     )`,
+    [lat, lng, lat, lng, now, techId, lat, WAITING_LOCATION_MIN_MOVE_DEGREES, lng, WAITING_LOCATION_MIN_MOVE_DEGREES,
+      new Date(now.getTime() - WAITING_LOCATION_MAX_AGE_MS)]
+  );
+  return Number(result?.affectedRows) === 1;
+}
+
 export async function reconcileTechnicianAvailability(connOrPool) {
   await connOrPool.query(
     `UPDATE technicians t
