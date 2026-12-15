@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import { Router } from "express";
 import multer from "multer";
-import jwt from "jsonwebtoken";
 import { getPool as defaultGetPool } from "../db.js";
 import { createMysqlThrottleStore } from "../services/loginThrottle.js";
 import { secondsLeft, UPLOAD_PREFIX, verifyUploadLink } from "../services/uploadLinks.js";
+import { requestIdentity } from "../services/uploadOwnership.js";
 import { normalizeIp } from "../utils/clientIp.js";
 
 // Uploaded files (launch checklist #4, QA-009).
@@ -68,18 +68,8 @@ function sanitizeFilename(name) {
     return normalized || "upload";
 }
 
-function uploaderIdentity(req) {
-    const header = String(req.headers.authorization || "");
-    if (!header.startsWith("Bearer ")) return null;
-    try {
-        const payload = jwt.verify(header.slice(7), String(process.env.JWT_SECRET || "").trim());
-        const role = String(payload.role || payload.type || "user").toLowerCase();
-        const id = payload.userId || payload.id || payload.technicianId;
-        return id ? { role, id: String(id) } : null;
-    } catch {
-        return null; // Treated as anonymous: still limited per IP.
-    }
-}
+// Signed out (or an invalid token) is limited per IP.
+const uploaderIdentity = requestIdentity;
 
 const bucket = (key) => crypto.createHash("sha256").update(`upload:${key}`).digest("hex");
 
@@ -149,9 +139,11 @@ export function createUploadRouter({
             const sanitizedOriginal = sanitizeFilename(req.file.originalname);
             const filename = `${uniqueSuffix}-${sanitizedOriginal}`;
 
+            // The uploader owns the file (#36). Signed-out uploads are claimed when first used.
+            const owner = uploaderIdentity(req);
             await pool.execute(
-                "INSERT INTO files (filename, content, mimetype, size) VALUES (?, ?, ?, ?)",
-                [filename, req.file.buffer, req.file.mimetype, req.file.size]
+                "INSERT INTO files (filename, content, mimetype, size, owner_type, owner_id) VALUES (?, ?, ?, ?, ?, ?)",
+                [filename, req.file.buffer, req.file.mimetype, req.file.size, owner?.role ?? null, owner?.id ?? null]
             );
 
             res.json({ url: `${UPLOAD_PREFIX}${filename}`, filename });

@@ -16,6 +16,7 @@ import { createAppAnalyticsRouter } from './routes/appAnalytics.js';
 import { createPublicPageVisitsRouter, createAdminPageVisitsRouter } from './routes/pageVisits.js';
 import { startPageVisitMaintenance } from './services/pageVisitService.js';
 import { startRateLimitMaintenance } from './services/rateLimitMaintenance.js';
+import { fileOwnershipGuard, startFileOwnerMaintenance } from './services/uploadOwnership.js';
 import { appAnalyticsEnabled, appAnalyticsService, startAppAnalyticsMaintenance } from './services/appAnalyticsService.js';
 import usersRouter from "./routes/users.js";
 import authRouter from "./routes/auth.js";
@@ -254,6 +255,9 @@ function createApp() {
   startRateLimitMaintenance();
   app.use(express.json({ limit: "2mb" }));
   app.use(express.urlencoded({ extended: true }));
+  // Requests may only send in uploaded files they own (#36).
+  app.use(fileOwnershipGuard());
+  startFileOwnerMaintenance();
 
   const otpLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,

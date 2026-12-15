@@ -523,6 +523,9 @@ export async function updateTechniciansTableSchema() {
 export async function ensureFilesTable() {
   const p = await getPool();
   await p.execute(TABLES.files);
+  // Who uploaded each file (#36); NULL for files from before, until backfillFileOwners runs.
+  await addColumnIfNotExists(p, "files", "owner_type VARCHAR(16) NULL");
+  await addColumnIfNotExists(p, "files", "owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL");
 }
 
 

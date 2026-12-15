@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS files (
   content LONGBLOB NOT NULL,
   mimetype VARCHAR(100),
   size INT,
+  owner_type VARCHAR(16) NULL,
+  owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 )
 `.trim();
