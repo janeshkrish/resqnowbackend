@@ -457,6 +457,7 @@ export const jobDispatchService = {
         let shouldRevokeOffers = false;
         let assignedAmount = null;
         let winningOffer = null;
+        let takenFromTechnicianIds = [];
 
         try {
             await conn.beginTransaction();
@@ -574,8 +575,15 @@ export const jobDispatchService = {
                 return { success: false, code: "job_taken", reason: "Job already accepted by another technician." };
             }
             await conn.query("UPDATE dispatch_offers SET status = 'accepted' WHERE id = ? AND status = 'pending'", [winningOffer.id]);
+            // The others are told the job is taken. Their offers are closed, not declined, so a
+            // search restarted after a quick cancel asks them again (#43).
+            const [openOffers] = await conn.query(
+                "SELECT technician_id FROM dispatch_offers WHERE service_request_id = ? AND id != ? AND status = 'pending'",
+                [requestId, winningOffer.id]
+            );
+            takenFromTechnicianIds = (openOffers || []).map((offer) => String(offer?.technician_id || "").trim()).filter(Boolean);
             await conn.query(
-                "UPDATE dispatch_offers SET status = 'rejected' WHERE service_request_id = ? AND id != ? AND status = 'pending'",
+                "UPDATE dispatch_offers SET status = 'expired', expires_at = COALESCE(expires_at, NOW()) WHERE service_request_id = ? AND id != ? AND status = 'pending'",
                 [requestId, winningOffer.id]
             );
             acceptedJob = {
@@ -642,13 +650,7 @@ export const jobDispatchService = {
                         : "Nearby";
 
                 if (shouldRevokeOffers) {
-                    const [rejectedOffers] = await pool.query(
-                        "SELECT technician_id FROM dispatch_offers WHERE service_request_id = ? AND status = 'rejected'",
-                        [requestId]
-                    );
-                    rejectedOffers.forEach((offer) => {
-                        const normalizedOfferTechnicianId = String(offer?.technician_id || "").trim();
-                        if (!normalizedOfferTechnicianId) return;
+                    [...new Set(takenFromTechnicianIds)].forEach((normalizedOfferTechnicianId) => {
 
                         const revokedPayload = {
                             requestId: String(requestId),

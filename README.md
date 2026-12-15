@@ -159,6 +159,7 @@ Update `.env` with local, staging, or production values before starting the serv
 | `DISPATCH_WORKER_CONCURRENCY` | `8` | Dispatch queue worker concurrency. |
 | `DISPATCH_OFFER_TIMEOUT_MS` | `25000` | How long technicians have to accept an offer. All eligible technicians get it at once; when nobody accepts, the search goes on. |
 | `DISPATCH_BROADCAST_LIMIT` | `25` | How many eligible technicians, nearest first, get one round of offers at once. |
+| `TECHNICIAN_CANCEL_REDISPATCH_SECONDS` | `60` | A technician who cancels within this many seconds of accepting gives the job back and the other technicians are asked again; later, the request is cancelled. |
 | `DISPATCH_RETRY_DELAY_MS` | `1500` | Delay between dispatch retries. |
 | `DISPATCH_MAX_RETRIES` | `40` | Maximum dispatch retry count. |
 | `DISPATCH_ETA_MATRIX_LIMIT` | `25` | Candidate limit for ETA matrix usage. |

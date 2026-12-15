@@ -56,6 +56,9 @@ import { recordRequestEvent, recordStatusChange } from "../services/requestEvent
 import { getVehicleServicePolicy, chargingCompatibility } from '../services/vehicleServiceCompatibility.js';
 import { DROP_LOCATION_ERROR, PICKUP_LOCATION_ERROR, parseServicePoint } from '../utils/coordinates.js';
 
+// A technician who cancels within this many seconds of accepting gives the job back to dispatch (#43).
+const TECHNICIAN_CANCEL_REDISPATCH_SECONDS = Math.max(0, Number(process.env.TECHNICIAN_CANCEL_REDISPATCH_SECONDS || 60));
+
 const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "");
 const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "");
 const hasRazorpayConfig = Boolean(
@@ -1154,6 +1157,38 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
             }
         }
 
+        // A technician who cancels soon after accepting gives the job back: everyone else is
+        // asked again. Later, the request is dropped (#43).
+        if (normalized === "cancelled") {
+            const [[timing]] = await conn.query(
+                "SELECT accepted_time IS NULL OR accepted_time > NOW() - INTERVAL ? SECOND AS recent FROM service_requests WHERE id = ?",
+                [TECHNICIAN_CANCEL_REDISPATCH_SECONDS, requestId]
+            );
+            if (Number(timing?.recent)) {
+                await releaseTechnicianAvailability(conn, technicianId, requestId);
+                await conn.query(
+                    "UPDATE dispatch_offers SET status = 'rejected' WHERE service_request_id = ? AND technician_id = ?",
+                    [requestId, technicianId]
+                );
+                // dispatch_restarted_at: technicians whose offer closed when this one accepted are asked again.
+                await conn.execute(
+                    `UPDATE service_requests SET status = 'pending', technician_id = NULL, pricing_snapshot = NULL, accepted_time = NULL,
+                        technician_estimated_earning = NULL, booking_dispatch_pending = 1, dispatch_exhausted_at = NULL,
+                        dispatch_restarted_at = NOW(), updated_at = NOW() WHERE id = ?`,
+                    [requestId]
+                );
+                await conn.commit();
+                committed = true;
+                void recordRequestEvent({ requestId, eventType: 'declined', status: 'pending', actorType: 'technician', actorId: technicianId,
+                    metadata: { technicianId: String(technicianId), nextTechnicianId: null, cancelledAfterAccepting: true } });
+                socketService.notifyUser(request.user_id, 'job:status_update', { requestId: String(requestId), id: String(requestId),
+                    status: 'pending', technicianId: null, dispatchOutcome: 'searching', reason: 'technician_cancelled' });
+                try { await deliverBookingDispatch(pool, requestId); }
+                catch (error) { console.error(`[Tech Status Update] Search again deferred to recovery requestId=${requestId}:`, error?.message || error); }
+                return res.json({ success: true, status: 'cancelled', redispatched: true });
+            }
+        }
+
         // Fetch user and tech info upfront
         const [users] = await conn.query("SELECT email, full_name FROM users WHERE id = ?", [request.user_id]);
         const userEmail = users[0]?.email;
@@ -1257,6 +1292,9 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
             timestampUpdate = ", started_at = COALESCE(started_at, NOW()), start_time = COALESCE(start_time, NOW())";
         } else if (newStatus === 'vehicle_loaded') {
             timestampUpdate = ", vehicle_loaded_time = COALESCE(vehicle_loaded_time, NOW()), started_at = COALESCE(started_at, NOW()), start_time = COALESCE(start_time, NOW())";
+        } else if (newStatus === 'cancelled') {
+            // More than TECHNICIAN_CANCEL_REDISPATCH_SECONDS after accepting: the request is dropped (#43).
+            timestampUpdate = ", cancelled_at = COALESCE(cancelled_at, NOW()), cancellation_reason = COALESCE(cancellation_reason, 'Cancelled by technician')";
         } else if (newStatus === 'arrived_drop') {
             timestampUpdate = ", drop_arrival_time = COALESCE(drop_arrival_time, NOW())";
         } else if (newStatus === 'service_completed' || normalized === 'completed' || newStatus === 'awaiting_payment' || newStatus === 'payment_pending' || newStatus === 'paid' || newStatus === 'completed' || newStatus === 'closed') {
