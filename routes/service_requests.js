@@ -1085,7 +1085,7 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
                 await conn.commit();
                 committed = true;
                 void recordRequestEvent({ requestId, eventType: 'declined', status: 'pending', actorType: 'technician', actorId: technicianId, metadata: { technicianId: String(technicianId), nextTechnicianId: null } });
-                await askNextTechnicianNow(requestId, technicianId);
+                await askNextTechnicianNow(requestId, technicianId, { pool });
                 return res.json({ success: true, status: 'rejected' });
             }
         }

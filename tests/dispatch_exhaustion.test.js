@@ -254,10 +254,10 @@ test("a job that runs again after sending its offer still schedules the offer's 
   } };
   const run = async (rerun) => {
     const timeouts = [];
-    await processNewDispatchJob({ jobId: REQUEST, userId: OWNER }, { pool, rerun, scheduleTimeout: async (payload) => timeouts.push(payload.technicianId) });
+    await processNewDispatchJob({ jobId: REQUEST, userId: OWNER }, { pool, rerun, scheduleTimeout: async (payload) => timeouts.push(payload.technicianIds) });
     return timeouts;
   };
-  assert.deepEqual(await run(true), [STRANGER]);
+  assert.deepEqual(await run(true), [[STRANGER]]);
   assert.deepEqual(await run(false), []);
 });
 

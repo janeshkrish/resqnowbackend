@@ -21,6 +21,8 @@ const DISPATCH_RETRY_DELAY_MS = Math.max(500, Number(process.env.DISPATCH_RETRY_
 // waits a little longer than the offer. Otherwise it can run just before the offer expires.
 const DISPATCH_EXPIRY_GRACE_MS = 1000;
 const DISPATCH_MAX_RETRIES = Math.max(1, Number(process.env.DISPATCH_MAX_RETRIES || 40));
+// How many technicians one round of offers reaches at once, nearest first (#42).
+const DISPATCH_BROADCAST_LIMIT = Math.max(1, Number(process.env.DISPATCH_BROADCAST_LIMIT || 25));
 const DISPATCH_REDIS_CONNECT_TIMEOUT_MS = Math.max(
   500,
   Number(process.env.DISPATCH_REDIS_CONNECT_TIMEOUT_MS || 5000)
@@ -361,21 +363,30 @@ async function scheduleDispatchTimeout(payload) {
 
   return q.add(DISPATCH_TIMEOUT_EVENT, payload, {
     delay: DISPATCH_OFFER_TIMEOUT_MS + DISPATCH_EXPIRY_GRACE_MS,
-    jobId: queueJobId(DISPATCH_TIMEOUT_EVENT, payload.jobId, payload.technicianId, Date.now()),
+    jobId: queueJobId(DISPATCH_TIMEOUT_EVENT, payload.jobId, roundTechnicianIds(payload)[0], Date.now()),
   });
 }
 
+/** Technicians a waiting timeout job covers: one round of offers (#42), or one technician in older jobs. */
+function roundTechnicianIds(data = {}) {
+  const ids = [...(Array.isArray(data.technicianIds) ? data.technicianIds : []), data.technicianId];
+  return [...new Set(ids.map(asPositiveInt).filter(Boolean).map(String))];
+}
+
 /**
- * A technician turned the offer down: run its waiting timeout job now, so the next technician is
- * asked straight away. The job carries the search's progress, and running it early (instead of
- * queueing another) keeps one search per request. If this fails, the job runs at its normal time.
+ * A technician turned the offer down. When nobody else in the round is still deciding, run the
+ * round's waiting timeout job now, so the search goes on straight away. The job carries the
+ * search's progress, and running it early (instead of queueing another) keeps one search per
+ * request. If this fails, the job runs at its normal time.
  */
-export async function askNextTechnicianNow(requestId, technicianId) {
+export async function askNextTechnicianNow(requestId, technicianId, { pool } = {}) {
   try {
+    const stillDeciding = await getActivePendingOffers(pool || await getPool(), requestId);
+    if (stillDeciding.length > 0) return false;
     const q = await getDispatchQueue();
     if (!q) return false;
     const timeout = (await q.getDelayed()).find((job) => job?.name === DISPATCH_TIMEOUT_EVENT
-      && String(job.data?.jobId) === String(requestId) && String(job.data?.technicianId) === String(technicianId));
+      && String(job.data?.jobId) === String(requestId) && roundTechnicianIds(job.data).includes(String(technicianId)));
     if (!timeout) return false;
     await timeout.promote();
     return true;
@@ -491,15 +502,14 @@ export async function processNewDispatchJob(data, options = {}) {
     // This job ran before and stopped (an error or a crash) after it sent the offer, maybe before
     // it scheduled the timeout. Without a timeout nobody else would ever be asked.
     if (options.rerun) {
-      for (const { technician_id } of activePendingOffers) {
-        await (options.scheduleTimeout || scheduleDispatchTimeout)({
-          jobId,
-          technicianId: technician_id,
-          retryCount: payload.retryCount + 1,
-          attemptedTechnicianIds: [...new Set([...payload.attemptedTechnicianIds, String(technician_id)])],
-          source: "offer_timeout",
-        });
-      }
+      const technicianIds = [...new Set(activePendingOffers.map(({ technician_id }) => String(technician_id)))];
+      await (options.scheduleTimeout || scheduleDispatchTimeout)({
+        jobId,
+        technicianIds,
+        retryCount: payload.retryCount + 1,
+        attemptedTechnicianIds: [...new Set([...payload.attemptedTechnicianIds, ...technicianIds])],
+        source: "offer_timeout",
+      });
     }
     return { skipped: true, reason: "pending_offer_active" };
   }
@@ -529,12 +539,14 @@ export async function processNewDispatchJob(data, options = {}) {
     `[Dispatch Queue] Technician candidates requestId=${jobId} count=${Array.isArray(candidates) ? candidates.length : 0}`
   );
 
-  let nextCandidate = (candidates || []).find((candidate) => {
+  // Every eligible technician not asked yet in this search gets the offer at once, nearest first;
+  // the first to accept gets the job (acceptJob locks the request) and the others are told (#42).
+  const fresh = (candidates || []).filter((candidate) => {
     const candidateId = String(candidate?.id || "").trim();
     return candidateId && !attemptedSet.has(candidateId);
-  });
+  }).slice(0, DISPATCH_BROADCAST_LIMIT);
 
-  if (!nextCandidate) {
+  if (fresh.length === 0) {
     const shouldResetAttempts = (candidates || []).length > 0 && attemptedSet.size >= (candidates || []).length;
     const nextAttempted = shouldResetAttempts ? [] : Array.from(attemptedSet);
 
@@ -553,77 +565,90 @@ export async function processNewDispatchJob(data, options = {}) {
     return { queued: true, reason: "no_available_candidate" };
   }
 
-  const technicianId = asPositiveInt(nextCandidate.id);
-  if (!technicianId) {
-    await (options.requeue || requeueJob)({ ...payload, retryCount: payload.retryCount + 1 }, DISPATCH_RETRY_DELAY_MS);
-    return { queued: true, reason: "invalid_candidate_id" };
+  const sockets = options.sockets || socketService;
+  const offered = [];
+  const passedOver = [];
+  for (const candidate of fresh) {
+    const technicianId = asPositiveInt(candidate.id);
+    if (!technicianId) continue;
+    let offer;
+    try {
+      offer = await createPricedDispatchOffer(pool, requestRow, candidate, { timeoutMs: DISPATCH_OFFER_TIMEOUT_MS,
+        ...(options.estimateEarning ? { estimateEarning: options.estimateEarning } : {}) });
+    } catch (error) {
+      // The request was taken or closed meanwhile: stop. Offers already out are closed by
+      // the acceptance (taken) or by the round's timeout.
+      if (error.code === "offer_unavailable") {
+        if (offered.length === 0) return { skipped: true, reason: error.code };
+        break;
+      }
+      // This technician can't be offered the job (no price, or unsupported EV connector): skip.
+      if (error.code !== "pricing_unavailable" && Number(error.statusCode) !== 409) throw error;
+      console.warn(`[Dispatch Queue] Skipped technicianId=${technicianId} requestId=${jobId}: ${
+        error.code === "pricing_unavailable" ? "no price for this vehicle and service" : error.code}.`);
+      passedOver.push(String(technicianId));
+      continue;
+    }
+    const offerPayload = buildOfferPayload(requestRow, candidate, offer);
+    console.log(
+      `[Dispatch Queue] Dispatching JOB_ALERT requestId=${jobId} technicianId=${technicianId} retryCount=${payload.retryCount}`
+    );
+    if (sockets.io) {
+      sockets.io.to(`technician_${technicianId}`).emit("JOB_ALERT", offerPayload);
+      sockets.io.to(`technician_${technicianId}`).emit("job:list_update", {
+        requestId: String(jobId),
+        action: "created",
+      });
+    }
+    sockets.notifyTechnician(technicianId, "job_offer", offerPayload);
+    offered.push(String(technicianId));
   }
 
-  let offer;
-  try { offer = await createPricedDispatchOffer(pool, requestRow, nextCandidate, { timeoutMs: DISPATCH_OFFER_TIMEOUT_MS,
-    ...(options.estimateEarning ? { estimateEarning: options.estimateEarning } : {}) }); }
-  catch (error) {
-    if (error.code === "offer_unavailable") return { skipped: true, reason: error.code };
-    if (error.code !== "pricing_unavailable") throw error;
-    console.warn(`[Dispatch Queue] Skipped technicianId=${technicianId} requestId=${jobId}: no price for this vehicle and service.`);
-    await (options.requeue || requeueJob)({ ...payload, attemptedTechnicianIds: [...attemptedSet, String(technicianId)],
+  const nextAttempted = [...new Set([...attemptedSet, ...passedOver, ...offered])];
+  if (offered.length === 0) {
+    await (options.requeue || requeueJob)({ ...payload, attemptedTechnicianIds: nextAttempted,
       retryCount: payload.retryCount + 1, source: "unpriced_candidate" });
     return { queued: true, reason: "pricing_unavailable" };
   }
-  const offerPayload = buildOfferPayload(requestRow, nextCandidate, offer);
-  const sockets = options.sockets || socketService;
-  console.log(
-    `[Dispatch Queue] Dispatching JOB_ALERT requestId=${jobId} technicianId=${technicianId} retryCount=${payload.retryCount}`
-  );
 
-  if (sockets.io) {
-    sockets.io.to(`technician_${technicianId}`).emit("JOB_ALERT", offerPayload);
-    sockets.io.to(`technician_${technicianId}`).emit("job:list_update", {
-      requestId: String(jobId),
-      action: "created",
-    });
-  }
-  sockets.notifyTechnician(technicianId, "job_offer", offerPayload);
-
-  const nextAttempted = [...new Set([...Array.from(attemptedSet), String(technicianId)])];
+  // One timeout for the whole round: it closes the offers nobody answered and searches again.
   await (options.scheduleTimeout || scheduleDispatchTimeout)({
     jobId,
-    technicianId,
+    technicianIds: offered,
     retryCount: payload.retryCount + 1,
     attemptedTechnicianIds: nextAttempted,
     source: "offer_timeout",
   });
   console.log(
-    `[Dispatch Queue] Timeout scheduled requestId=${jobId} technicianId=${technicianId} timeoutMs=${DISPATCH_OFFER_TIMEOUT_MS}`
+    `[Dispatch Queue] Offered requestId=${jobId} to ${offered.length} technician(s) at once; timeoutMs=${DISPATCH_OFFER_TIMEOUT_MS}`
   );
 
-  return { queued: true, technicianId };
+  return { queued: true, technicianId: asPositiveInt(offered[0]), technicianIds: offered.map(asPositiveInt) };
 }
 
 export async function processDispatchTimeoutJob(data, options = {}) {
   const payload = buildQueuePayload(data);
   const jobId = payload.jobId;
-  const technicianId = asPositiveInt(data?.technicianId);
-  if (!jobId || !technicianId) return { skipped: true, reason: "invalid_timeout_payload" };
+  const technicianIds = roundTechnicianIds(data);
+  if (!jobId || technicianIds.length === 0) return { skipped: true, reason: "invalid_timeout_payload" };
   console.log(
-    `[Dispatch Queue] Processing timeout requestId=${jobId} technicianId=${technicianId} retryCount=${payload.retryCount}`
+    `[Dispatch Queue] Processing timeout requestId=${jobId} technicians=${technicianIds.length} retryCount=${payload.retryCount}`
   );
 
-  const result = await jobDispatchService.expirePendingOffer(jobId, technicianId, options.pool ? { pool: options.pool } : {});
-  // Accepted, cancelled or closed: nothing more to do. Any other answer (the technician declined,
-  // or the offer was already closed) still leaves the customer waiting, so keep searching.
+  const result = await jobDispatchService.expirePendingOffer(jobId, technicianIds, options.pool ? { pool: options.pool } : {});
+  // Accepted, cancelled or closed: nothing more to do. Otherwise (offers ran out, or everyone
+  // declined) the customer is still waiting, so keep searching.
   if (result.reason === "request_resolved") return { skipped: true, reason: result.reason };
-  if (result.expired) {
+  const sockets = options.sockets || socketService;
+  for (const technicianId of result.expiredTechnicianIds || []) {
     console.log(`[Dispatch Queue] Offer expired requestId=${jobId} technicianId=${technicianId}`);
-    const sockets = options.sockets || socketService;
-    const takenPayload = {
-      jobId: String(jobId),
-      technicianId: null,
-      code: "offer_expired",
-      message: "Job offer timed out.",
-    };
     if (sockets.io) {
-      sockets.io.to(`technician_${technicianId}`).emit("JOB_TAKEN", takenPayload);
+      sockets.io.to(`technician_${technicianId}`).emit("JOB_TAKEN", {
+        jobId: String(jobId),
+        technicianId: null,
+        code: "offer_expired",
+        message: "Job offer timed out.",
+      });
     }
     sockets.notifyTechnician(technicianId, "job:revoked", {
       requestId: String(jobId),
@@ -633,7 +658,7 @@ export async function processDispatchTimeoutJob(data, options = {}) {
     });
   }
 
-  const nextAttempted = [...new Set([...payload.attemptedTechnicianIds, String(technicianId)])];
+  const nextAttempted = [...new Set([...payload.attemptedTechnicianIds, ...technicianIds])];
   await (options.requeue || requeueJob)(
     {
       ...payload,

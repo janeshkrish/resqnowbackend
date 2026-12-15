@@ -417,7 +417,8 @@ export const jobDispatchService = {
         return Number(result.affectedRows) > 0;
     },
 
-    async expirePendingOffer(requestId, technicianId, { pool: suppliedPool } = {}) {
+    /** Closes the offers in a round (one technician id or several) that ran out. */
+    async expirePendingOffer(requestId, technicianIds, { pool: suppliedPool } = {}) {
         const pool = suppliedPool || await db.getPool();
         const conn = await pool.getConnection();
         try {
@@ -427,14 +428,18 @@ export const jobDispatchService = {
                 await conn.rollback();
                 return { expired: false, reason: "request_resolved" };
             }
-            const [result] = await conn.query(
-                `UPDATE dispatch_offers SET status = 'expired'
-                 WHERE service_request_id = ? AND technician_id = ? AND status = 'pending'
-                   AND expires_at IS NOT NULL AND expires_at <= NOW()`,
-                [requestId, technicianId]
-            );
+            const expiredTechnicianIds = [];
+            for (const technicianId of [].concat(technicianIds)) {
+                const [result] = await conn.query(
+                    `UPDATE dispatch_offers SET status = 'expired'
+                     WHERE service_request_id = ? AND technician_id = ? AND status = 'pending'
+                       AND expires_at IS NOT NULL AND expires_at <= NOW()`,
+                    [requestId, technicianId]
+                );
+                if (Number(result.affectedRows) > 0) expiredTechnicianIds.push(technicianId);
+            }
             await conn.commit();
-            return { expired: Number(result.affectedRows) > 0, reason: "offer_already_handled" };
+            return { expired: expiredTechnicianIds.length > 0, expiredTechnicianIds, reason: "offer_already_handled" };
         } catch (error) {
             await conn.rollback();
             throw error;

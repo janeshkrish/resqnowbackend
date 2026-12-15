@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
-// Fix #38: dispatch run through the real BullMQ queue and a real Redis. The other dispatch tests
+// Fix #38 (and #42, all at once): dispatch run through the real BullMQ queue and a real Redis. The other dispatch tests
 // replace the queue, so they all passed while BullMQ refused every follow-up job: only the first
 // technician was ever asked, and "No technician free right now" and "Try again" did nothing.
 //
@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 const redisUrl = String(process.env.DISPATCH_TEST_REDIS_URL || "").trim();
 const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 
 // One booking and its offers, for the statements dispatch runs. Like the dispatch_offers table, it
 // keeps whole seconds: expires_at is rounded, NOW() is cut off.
@@ -69,7 +70,7 @@ async function until(check, what, timeoutMs = 20_000) {
 }
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test("the real queue asks one technician after another, says when nobody is free, and Try again searches again",
+test("the real queue asks every free technician at once, says when nobody is free, and Try again searches again",
   { skip: !redisUrl && "needs DISPATCH_TEST_REDIS_URL", timeout: 120_000 }, async (t) => {
     Object.assign(process.env, { REDIS_URL: redisUrl, DB_MIGRATION_MODE: "off", DISPATCH_OFFER_TIMEOUT_MS: "3000",
       DISPATCH_RETRY_DELAY_MS: "500", DISPATCH_MAX_RETRIES: "6" });
@@ -89,28 +90,34 @@ test("the real queue asks one technician after another, says when nobody is free
       estimateEarning: async () => ({ amount: 1200, source: "technician_pricing" }) }), true);
     const book = () => dispatch.deliverBookingDispatch(db.pool, db.row.id);
     const tryAgain = () => dispatch.retryExhaustedDispatch({ pool: db.pool, requestId: db.row.id, userId: db.row.user_id, sockets });
-    const asked = () => db.offers.map((offer) => (offer.technician_id === A ? "A" : "B")).join("");
+    const asked = () => db.offers.map((offer) => ({ [A]: "A", [B]: "B", [C]: "C" })[offer.technician_id]).join("");
+    const offerOf = (id) => db.offers.findLast((offer) => offer.technician_id === id);
     const told = () => Boolean(db.row.dispatch_exhausted_at);
 
     try {
-      await t.test("both technicians ignore the offer: each is asked once, then the customer is told", async () => {
+      await t.test("both technicians get the offer at the same time; nobody answers, so the customer is told", async () => {
         await book();
+        await until(() => asked() === "AB", "both are asked", 1500);
+        assert.ok(db.offers[1].sent_at - db.offers[0].sent_at <= 1, "the second offer doesn't wait for the first");
         await until(told, "the customer is told nobody is free");
         assert.equal(asked(), "AB");
         assert.deepEqual(db.offers.map((offer) => offer.status), ["expired", "expired"]);
         assert.deepEqual(revoked, [A, B]);
       });
 
-      await t.test("Try again asks them again; when one rejects the next is asked at once and can accept, and the search stops", async () => {
+      await t.test("Try again asks them again; once both reject the search goes on at once, and an accepted job stops it", async () => {
         assert.deepEqual(await tryAgain(), { ok: true });
-        await until(() => asked() === "ABA", "A is asked again");
-        db.offers.at(-1).status = "rejected";
-        await until(async () => dispatch.askNextTechnicianNow(db.row.id, A), "A's waiting timeout is moved up");
-        await until(() => asked() === "ABAB", "B is asked without waiting out A's 3 seconds", 2500);
-        db.offers.at(-1).status = "accepted";
-        Object.assign(db.row, { status: "accepted", technician_id: B });
+        await until(() => asked() === "ABAB", "both are asked again");
+        free = [A, B, C];
+        offerOf(A).status = "rejected";
+        assert.equal(await dispatch.askNextTechnicianNow(db.row.id, A, { pool: db.pool }), false, "B is still deciding");
+        offerOf(B).status = "rejected";
+        await until(async () => dispatch.askNextTechnicianNow(db.row.id, B, { pool: db.pool }), "the round's timeout is moved up");
+        await until(() => asked() === "ABABC", "C, now free, is asked without waiting out the 3 seconds", 2500);
+        offerOf(C).status = "accepted";
+        Object.assign(db.row, { status: "accepted", technician_id: C });
         await pause(6000);
-        assert.equal(asked(), "ABAB", "an accepted job is not offered again");
+        assert.equal(asked(), "ABABC", "an accepted job is not offered again");
         assert.equal(told(), false);
       });
 

@@ -157,7 +157,8 @@ Update `.env` with local, staging, or production values before starting the serv
 | --- | --- | --- |
 | `DISPATCH_WORKER_EMBEDDED` | `true` | Run dispatch worker inside web process. Set `false` when using a separate worker service. |
 | `DISPATCH_WORKER_CONCURRENCY` | `8` | Dispatch queue worker concurrency. |
-| `DISPATCH_OFFER_TIMEOUT_MS` | `25000` | How long a technician has to accept an offer before the next one is asked. |
+| `DISPATCH_OFFER_TIMEOUT_MS` | `25000` | How long technicians have to accept an offer. All eligible technicians get it at once; when nobody accepts, the search goes on. |
+| `DISPATCH_BROADCAST_LIMIT` | `25` | How many eligible technicians, nearest first, get one round of offers at once. |
 | `DISPATCH_RETRY_DELAY_MS` | `1500` | Delay between dispatch retries. |
 | `DISPATCH_MAX_RETRIES` | `40` | Maximum dispatch retry count. |
 | `DISPATCH_ETA_MATRIX_LIMIT` | `25` | Candidate limit for ETA matrix usage. |
