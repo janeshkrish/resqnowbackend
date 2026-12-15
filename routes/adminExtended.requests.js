@@ -65,7 +65,8 @@ router.post("/requests/manual-assign", async (req, res) => {
     return res.json({ success: true, result });
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to assign technician." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to assign technician.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to assign technician." });
   }
 });
 
@@ -100,7 +101,8 @@ router.post("/requests/escalate", async (req, res) => {
     return res.json({ success: true, request: requestRow, reroute: rerouteResult });
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to escalate request." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to escalate request.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to escalate request." });
   }
 });
 
@@ -134,7 +136,8 @@ router.post("/requests/high-priority", async (req, res) => {
       note: note || null,
     });
   } catch (error) {
-    return res.status(500).json({ error: error?.message || "Failed to mark request as high priority." });
+    console.error("[admin] Failed to mark request as high priority.", error);
+    return res.status(500).json({ error: "Failed to mark request as high priority." });
   }
 });
 
@@ -158,7 +161,8 @@ router.post("/dispatch/force-assign", async (req, res) => {
     return res.json({ success: true, result });
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to force-assign request." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to force-assign request.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to force-assign request." });
   }
 });
 
@@ -182,7 +186,8 @@ router.post("/dispatch/reroute", async (req, res) => {
     return res.json({ success: true, result });
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to reroute dispatch." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to reroute dispatch.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to reroute dispatch." });
   }
 });
 
@@ -207,7 +212,8 @@ router.post("/dispatch/manual-close", async (req, res) => {
     return res.json({ success: true, result });
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to manually close request." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to manually close request.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to manually close request." });
   }
 });
 

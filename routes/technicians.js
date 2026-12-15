@@ -71,6 +71,12 @@ import * as technicianPricingController from "../controllers/technicianPricingCo
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport } from '../services/vehicleServiceCompatibility.js';
 import { parseServicePoint } from "../utils/coordinates.js";
 
+/** Logs the real error on the server; the client gets only the plain message (#33). */
+function serverError(res, err, message) {
+  console.error(`[technicians] ${message}`, err);
+  return res.status(500).json({ error: message });
+}
+
 
 const router = Router();
 const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "");
@@ -1388,7 +1394,7 @@ router.post("/login", loginThrottle({ scope: "technician", account: technicianLo
     void technicianPasswordHelp.closeOnLogin(row.id);
     return res.json({ token, technician });
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Login failed." });
+    return serverError(res, err, "Login failed.");
   }
 });
 
@@ -1455,7 +1461,7 @@ router.post("/logout", verifyTechnicianChoosingPassword, async (req, res) => {
     return res.json({ success: true });
   } catch (err) {
     console.error("[Technician logout tracking] failed:", err);
-    return res.status(500).json({ error: err.message || "Failed to log out." });
+    return serverError(res, err, "Failed to log out.");
   }
 });
 
@@ -1470,7 +1476,7 @@ router.post("/activity/heartbeat", verifyTechnician, async (req, res) => {
     return res.json({ success: true, seenAt: new Date().toISOString() });
   } catch (err) {
     console.error("[Technician heartbeat tracking] failed:", err);
-    return res.status(500).json({ error: err.message || "Failed to update heartbeat." });
+    return serverError(res, err, "Failed to update heartbeat.");
   }
 });
 
@@ -1490,7 +1496,7 @@ router.get("/me", verifyTechnician, async (req, res) => {
     if (!row) return res.status(404).json({ error: "Technician not found." });
     return res.json(rowToTechnician(row));
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to fetch profile." });
+    return serverError(res, err, "Failed to fetch profile.");
   }
 });
 
@@ -2101,7 +2107,7 @@ router.patch("/me/status", verifyTechnician, async (req, res) => {
 
     return res.json({ success: true, active });
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to update status." });
+    return serverError(res, err, "Failed to update status.");
   }
 });
 
@@ -2478,7 +2484,7 @@ router.get("/public-list", async (req, res) => {
     return res.json(rows.map(rowToTechnician));
   } catch (err) {
     console.error("Public list error:", err);
-    return res.status(500).json({ error: err.message || "Failed to fetch technicians." });
+    return serverError(res, err, "Failed to fetch technicians.");
   }
 });
 
@@ -2487,7 +2493,7 @@ router.get("/pending", verifyAdmin, async (req, res) => {
     const rows = await db.query("SELECT * FROM technicians WHERE status = 'pending' ORDER BY created_at DESC");
     return res.json(rows.map(rowToTechnician));
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to fetch applications." });
+    return serverError(res, err, "Failed to fetch applications.");
   }
 });
 
@@ -2502,7 +2508,7 @@ router.get("/list", verifyAdmin, async (req, res) => {
     }
     return res.json(rows.map(rowToTechnician));
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to fetch technicians." });
+    return serverError(res, err, "Failed to fetch technicians.");
   }
 });
 
@@ -2832,7 +2838,7 @@ router.post("/create", verifyAdmin, async (req, res) => {
     if (err.code === "ER_DUP_ENTRY" || err.message?.includes("Duplicate")) {
       return res.status(409).json({ error: "This email is already registered." });
     }
-    return res.status(500).json({ error: err.message || "Failed to add technician." });
+    return serverError(res, err, "Failed to add technician.");
   } finally {
     creationConnection?.release();
   }
@@ -2895,7 +2901,7 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     if (err.code === "ER_DUP_ENTRY" || err.message?.includes("Duplicate")) {
       return res.status(409).json({ error: "This email is already registered." });
     }
-    return res.status(500).json({ error: err.message || "Failed to update technician." });
+    return serverError(res, err, "Failed to update technician.");
   } finally {
     connection?.release();
   }
@@ -3233,7 +3239,7 @@ router.get("/:id", verifyAdmin, async (req, res) => {
 
     return res.json(technician);
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to fetch technician." });
+    return serverError(res, err, "Failed to fetch technician.");
   }
 });
 
@@ -3248,7 +3254,7 @@ router.patch("/:id/approve", verifyAdmin, async (req, res) => {
     }
     return res.json({ success: true });
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to approve." });
+    return serverError(res, err, "Failed to approve.");
   }
 });
 
@@ -3284,7 +3290,7 @@ router.patch("/:id/reject", verifyAdmin, async (req, res) => {
     }
     return res.json({ success: true });
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to reject." });
+    return serverError(res, err, "Failed to reject.");
   }
 });
 
@@ -3294,7 +3300,7 @@ router.get("/:id/approval-audit", verifyAdmin, async (req, res) => {
     const rows = await listApprovalAudit(await db.getPool(), id);
     return res.json(rows);
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Failed to fetch approval audit trail." });
+    return serverError(res, err, "Failed to fetch approval audit trail.");
   }
 });
 export default router;

@@ -49,7 +49,8 @@ router.get("/tracks/:requestId", async (req, res) => {
     return res.json(data);
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to fetch technician track." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to fetch technician track.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to fetch technician track." });
   }
 });
 
@@ -63,7 +64,8 @@ router.post("/actions/remind-technician", async (req, res) => {
     return res.json(result);
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to send technician reminder." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to send technician reminder.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to send technician reminder." });
   }
 });
 
@@ -78,7 +80,8 @@ router.post("/actions/call-technician", async (req, res) => {
     });
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to prepare technician call." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to prepare technician call.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to prepare technician call." });
   }
 });
 
@@ -91,7 +94,8 @@ router.post("/actions/reassign", async (req, res) => {
     return res.json(result);
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to reassign request." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to reassign request.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to reassign request." });
   }
 });
 
@@ -103,7 +107,8 @@ router.post("/actions/escalate", async (req, res) => {
     return res.json({ success: true, ...result });
   } catch (error) {
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to escalate request." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to escalate request.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to escalate request." });
   }
 });
 

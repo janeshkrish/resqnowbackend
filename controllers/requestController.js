@@ -700,7 +700,8 @@ export async function closeRequest(req, res) {
   } catch (error) {
     console.error("[admin.requests.close] failed:", error?.message || error);
     const statusCode = Number(error?.statusCode) || 500;
-    return res.status(statusCode).json({ error: error?.message || "Failed to close request." });
+    if (statusCode >= 500) console.error("[admin] " + "Failed to close request.", error);
+    return res.status(statusCode).json({ error: statusCode < 500 && error?.message ? error.message : "Failed to close request." });
   }
 }
 

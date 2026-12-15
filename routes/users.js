@@ -214,11 +214,6 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
         success: false,
         error: "Unable to send OTP email right now. Please try again shortly.",
         message: "Failed to send OTP",
-        details:
-          String(mailerCheck?.error?.message || "").trim() ||
-          (mailerCheck.reason === "not_configured"
-            ? "SMTP email settings are missing or the backend was not restarted after the .env change."
-            : String(mailerCheck.reason || "mailer_unavailable")),
       });
     }
 
@@ -262,7 +257,6 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
         success: false,
         error: "Unable to deliver OTP email at the moment. Please try again.",
         message: "Failed to send OTP",
-        details: emailError.message,
       });
     }
 
@@ -298,7 +292,6 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
       success: false,
       error: "Internal server error while processing OTP request.",
       message: "Failed to send OTP",
-      details: error?.message || String(error),
     };
     if (debug) {
       responsePayload.debug = {
@@ -398,10 +391,7 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
 
   } catch (err) {
     console.error("[Verify OTP Error]", err);
-    res.status(500).json({
-      error: "Verification failed.",
-      details: err?.message || String(err),
-    });
+    res.status(500).json({ error: "Verification failed." });
   }
 });
 
@@ -708,7 +698,7 @@ router.post('/reviews', verifyUser, async (req, res) => {
 
   } catch (err) {
     console.error("Submit review error:", err);
-    res.status(500).json({ error: "Failed to submit review", details: err.sqlMessage || err.message });
+    res.status(500).json({ error: "Failed to submit review" });
   }
 });
 
