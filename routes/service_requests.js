@@ -30,6 +30,7 @@ import { answerValue, describeRequestDetails, sanitizeRequestDetails } from "../
 import { defaultTowTruckType, normalizeTowTruckType, normalizeVehicleSubtype } from "../services/vehicleClasses.js";
 import { buildTechnicianJobDetails } from "../services/technicianJobDetails.js";
 import { canonicalUploadPath } from "../services/uploadLinks.js";
+import { technicianRangeKm } from "../services/technicianRange.js";
 import {
     canCustomerCancelRequest,
     getTowingRealtimeEvent,
@@ -428,8 +429,7 @@ router.post("/", verifyUser, async (req, res) => {
             if (Number.isFinite(tLat) && Number.isFinite(tLng) && Number.isFinite(uLat) && Number.isFinite(uLng)) {
                 const dist = getDistanceFromLatLonInKm(uLat, uLng, tLat, tLng);
                 directDistanceKm = dist;
-                const techRange = Number(tech.service_area_range);
-                if (Number.isFinite(techRange) && techRange > 0 && dist > techRange) {
+                if (dist > technicianRangeKm(tech)) {
                     return res.status(400).json({ error: "Selected technician is out of service range for this location." });
                 }
             }

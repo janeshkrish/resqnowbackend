@@ -19,6 +19,7 @@ import { createPricedDispatchOffer, dispatchOfferPricingFields } from "./dispatc
 import { buildDispatchPricingSnapshot, readDispatchPricingSnapshot, customerPricingView } from "./dispatchPricingService.js";
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport, loadChargingServiceProfiles } from "./vehicleServiceCompatibility.js";
 import { parseServicePoint } from "../utils/coordinates.js";
+import { technicianRangeKm } from "./technicianRange.js";
 
 
 /**
@@ -162,8 +163,8 @@ export const jobDispatchService = {
         let distKm = null;
         if (Number.isFinite(tLat) && Number.isFinite(tLng)) {
             distKm = getDistanceFromLatLonInKm(userLat, userLng, tLat, tLng);
-            const techRange = Number(tech.service_area_range);
-            const allowedByTechRange = Number.isFinite(techRange) && techRange > 0 ? distKm <= techRange : true;
+            // A missing or 0 range is the 10 km default, never "anywhere".
+            const allowedByTechRange = distKm <= technicianRangeKm(tech);
             const allowedByGlobalRadius = globalRadius ? distKm <= globalRadius : true;
             if (!allowedByTechRange || !allowedByGlobalRadius) reasons.push("out_of_range");
         }
@@ -278,11 +279,24 @@ export const jobDispatchService = {
                         tech.etaSeconds = Number(route.durationMinutes || 0) * 60;
                         tech.etaText = `${Math.ceil(Number(route.durationMinutes || 0))} mins`;
                         tech.distanceText = `${Number(route.distanceKm || 0).toFixed(1)} km`;
+                        const roadKm = Number(route.distanceKm);
+                        if (Number.isFinite(roadKm) && roadKm > 0) tech.roadDistanceKm = roadKm;
                     } catch { }
                 }));
 
             } catch (err) {
                 console.error("[Dispatch] OSRM Error:", err.message);
+            }
+
+            // The range a technician sets is how far they drive: when the road distance is known,
+            // it decides. Without a route, the straight line (checked above) does.
+            const globalRadius = Number.isFinite(Number(radiusKm)) ? Number(radiusKm) : null;
+            const beyondRoad = candidates.filter((tech) => tech.roadDistanceKm != null &&
+                (tech.roadDistanceKm > technicianRangeKm(tech) || (globalRadius && tech.roadDistanceKm > globalRadius)));
+            if (beyondRoad.length) {
+                console.log(`[Dispatch] Request #${jobRequest.id}: ${beyondRoad.length} technician(s) out of range by road: ` +
+                    beyondRoad.map((tech) => `${tech.id} ${tech.roadDistanceKm.toFixed(1)}/${technicianRangeKm(tech)} km`).join(", "));
+                candidates = candidates.filter((tech) => !beyondRoad.includes(tech));
             }
 
             // 4. Sort by Fastest ETA

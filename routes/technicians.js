@@ -71,6 +71,7 @@ import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport } from '../services/vehicleServiceCompatibility.js';
 import { parseServicePoint } from "../utils/coordinates.js";
+import { DEFAULT_TECHNICIAN_RANGE_KM, MAX_TECHNICIAN_RANGE_KM, MIN_TECHNICIAN_RANGE_KM, parseTechnicianRangeKm } from "../services/technicianRange.js";
 
 /** Logs the real error on the server; the client gets only the plain message (#33). */
 function serverError(res, err, message) {
@@ -1136,7 +1137,7 @@ function technicianSignupColumns(body, credentials, passwordHash) {
     business_type: (business_type || "").trim(),
     gst_number: (gst_number || "").trim(),
     trade_license_number: (trade_license_number || "").trim(),
-    service_area_range: Number(serviceAreaRange) || 10,
+    service_area_range: parseTechnicianRangeKm(serviceAreaRange) ?? DEFAULT_TECHNICIAN_RANGE_KM,
     experience: Number(experience) || 0,
     specialties: JSON.stringify(normalizedSpecialties),
     pricing: JSON.stringify(pricing && typeof pricing === "object" ? pricing : {}),
@@ -1594,7 +1595,14 @@ router.patch("/me/profile", verifyTechnician, async (req, res) => {
     if (address) { fields.push("address = ?"); values.push(address.trim()); }
     if (specialtiesJson) { fields.push("specialties = ?"); values.push(specialtiesJson); }
     if (vehicleTypesJson) { fields.push("vehicle_types = ?"); values.push(vehicleTypesJson); }
-    if (service_area_range !== undefined) { fields.push("service_area_range = ?"); values.push(Number(service_area_range)); }
+    if (service_area_range !== undefined) {
+      // Dispatch offers jobs only within this distance, so it can't be cleared or set to 0.
+      const range = parseTechnicianRangeKm(service_area_range);
+      if (range == null) {
+        return res.status(400).json({ error: `Service range must be between ${MIN_TECHNICIAN_RANGE_KM} and ${MAX_TECHNICIAN_RANGE_KM} km.` });
+      }
+      fields.push("service_area_range = ?"); values.push(range);
+    }
     if (experience !== undefined) { fields.push("experience = ?"); values.push(Number(experience)); }
     if (documents !== undefined || profile_photo !== undefined) {
       fields.push("documents = ?");
