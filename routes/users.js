@@ -5,6 +5,7 @@ import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
 import { socketService } from "../services/socket.js";
 import bcrypt from "bcryptjs";
+import { passwordMatches } from "../services/passwordCheck.js";
 import jwt from "jsonwebtoken";
 import { signAdminToken, verifyUser } from "../middleware/auth.js";
 import { adminEmail as configuredAdminEmail, checkAdminLogin } from "../services/adminCredentials.js";
@@ -396,6 +397,8 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
 });
 
 // 3. Login
+const SIGN_IN_FAILED = "Invalid email or password. If you signed up with Google, use Continue with Google.";
+
 router.post('/login', loginThrottle({ scope: "user", account: emailFromBody }), async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -418,7 +421,7 @@ router.post('/login', loginThrottle({ scope: "user", account: emailFromBody }), 
       const outcome = await checkAdminLogin(normalizedEmail, rawPassword);
       if (outcome !== "ok") {
         console.warn(`[AUTH LOGIN] Admin sign-in rejected (${outcome}) from ${clientIp}`);
-        return res.status(401).json({ error: "Invalid email or password." });
+        return res.status(401).json({ error: SIGN_IN_FAILED });
       }
       const token = await signAdminToken(normalizedEmail);
       console.log(`[AUTH LOGIN] Admin login success from ${clientIp}`);
@@ -437,26 +440,17 @@ router.post('/login', loginThrottle({ scope: "user", account: emailFromBody }), 
 
     const [user] = await db.query("SELECT * FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
 
-    if (!user) {
-      console.warn(`[AUTH LOGIN] User not found: ${maskEmail(normalizedEmail)} from ${clientIp}`);
-      return res.status(401).json({ error: "Invalid email or password." });
+    // Password first, with one answer for every failure (and the same time, see passwordMatches),
+    // so sign-in can't be used to learn which emails have an account (#39).
+    if (!(await passwordMatches(rawPassword, user?.password_hash))) {
+      const reason = !user ? "unknown email" : (user.password_hash ? "wrong password" : "no password (Google sign-in)");
+      console.warn(`[AUTH LOGIN] Rejected (${reason}): ${maskEmail(normalizedEmail)} from ${clientIp}`);
+      return res.status(401).json({ error: SIGN_IN_FAILED });
     }
 
-    // Check Verify
     if (!user.is_verified) {
       console.warn(`[AUTH LOGIN] User not verified: ${maskEmail(normalizedEmail)} from ${clientIp}`);
       return res.status(403).json({ error: "Account not verified." });
-    }
-
-    if (!user.password_hash) {
-      console.warn(`[AUTH LOGIN] User has no password (Google auth only): ${maskEmail(normalizedEmail)} from ${clientIp}`);
-      return res.status(401).json({ error: "Please login with Google." });
-    }
-
-    const valid = await bcrypt.compare(rawPassword, user.password_hash);
-    if (!valid) {
-      console.warn(`[AUTH LOGIN] Invalid password for ${maskEmail(normalizedEmail)} from ${clientIp}`);
-      return res.status(401).json({ error: "Invalid email or password." });
     }
 
     const token = signUserToken(user.id, user.email, user.auth_version || 0);

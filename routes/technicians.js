@@ -6,6 +6,7 @@ import { recordApprovalAudit, listApprovalAudit } from "../models/audit.js";
 import { Router } from "express";
 import { socketService } from "../services/socket.js";
 import bcrypt from "bcryptjs";
+import { passwordMatches } from "../services/passwordCheck.js";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
 import Razorpay from "razorpay";
@@ -1318,11 +1319,13 @@ router.post("/login", loginThrottle({ scope: "technician", account: technicianLo
       : await db.query("SELECT * FROM technicians WHERE email = ? LIMIT 1", [normalizedEmail]);
     let row = null;
     for (const candidate of candidates) {
-      if (await bcrypt.compare(String(password), candidate.password_hash || "")) {
+      if (await passwordMatches(password, candidate.password_hash)) {
         row = candidate;
         break;
       }
     }
+    // An unknown number takes as long as a wrong password (#39).
+    if (candidates.length === 0) await passwordMatches(password, null);
     // Same answer for an unknown number and a wrong password, so sign-in cannot be
     // used to discover which numbers belong to registered technicians.
     if (!row) {
