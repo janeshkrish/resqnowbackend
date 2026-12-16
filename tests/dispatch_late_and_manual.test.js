@@ -163,9 +163,11 @@ test("if the round ended while joining, the new offer is closed unseen", async (
   assert.equal(db.offers.find((item) => item.technician_id === LATE).status, "expired");
 });
 
-test("admin re-dispatch, admin radius re-route and going on duty are wired in", () => {
+test("admin re-dispatch, Reassign > Send out again, widen search and going on duty are wired in", () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
   assert.match(read("../routes/admin.js"), /dispatchJob\(requestRow, candidates\);\s+\/\/ The search goes on[^\n]*\n\s+const \{ followUpManualOffers \}[^\n]*\n\s+await followUpManualOffers\(pool, requestId\)/);
+  assert.match(read("../services/operationsCommandCenterService.js"), /dispatchJob\(requestRow, topCandidates\);\s+\/\/ The search goes on[^\n]*\n\s+await followUpManualOffers\(pool, requestRow\.id\)/,
+    "the admin portal's Reassign > Send out again");
   assert.match(read("../services/adminExtendedDispatchOverride.js"), /dispatchJob\(requestRow, candidates\);\s+\/\/ The search goes on[^\n]*\n\s+await followUpManualOffers\(pool, requestRow\.id\)/);
   const technicians = read("../routes/technicians.js");
   assert.equal(technicians.match(/if \(active\) joinNowOnDuty\(req\.technicianId\);/g)?.length, 2, "both on-duty routes");

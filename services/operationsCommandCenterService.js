@@ -2,6 +2,7 @@ import { recordId, isRecordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { socketService } from "./socket.js";
 import { jobDispatchService } from "./jobDispatchService.js";
+import { followUpManualOffers } from "./dispatchQueueService.js";
 import { releaseTechnicianAvailability } from "./technicianStateService.js";
 import { MonitoringWorkerQueue } from "./monitoringWorkerQueue.js";
 import { getRoute } from "./routeService.js";
@@ -1238,6 +1239,9 @@ export async function reassignMonitoredRequest({ requestId, radiusKm = 35, maxCa
   }
 
   await jobDispatchService.dispatchJob(requestRow, topCandidates);
+  // The search goes on when these offers end (#45). This is the admin portal's Reassign > "Send out again".
+  await followUpManualOffers(pool, requestRow.id).catch((error) =>
+    console.error(`[Admin] Search after reassign not scheduled requestId=${requestRow.id}:`, error?.message || error));
   socketService.notifyAdmins("admin:command_center_reassign", {
     requestId: recordId(requestRow.id),
     candidates: topCandidates.map((candidate) => ({
