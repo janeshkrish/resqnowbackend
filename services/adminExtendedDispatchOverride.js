@@ -1,6 +1,7 @@
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { jobDispatchService } from "./jobDispatchService.js";
+import { followUpManualOffers } from "./dispatchQueueService.js";
 import { socketService } from "./socket.js";
 import { closeRequestWithFinanceSync } from "./requestClosureService.js";
 
@@ -50,6 +51,9 @@ export async function adminExtendedReRouteSearchRadius({ requestId, radiusKm }) 
   const requestRow = requestRows[0];
   const candidates = await jobDispatchService.findTopTechnicians(requestRow, resolvedRadius);
   await jobDispatchService.dispatchJob(requestRow, candidates);
+  // The search goes on when these offers end (#45).
+  await followUpManualOffers(pool, requestRow.id).catch((error) =>
+    console.error(`[Admin] Search after re-route not scheduled requestId=${requestRow.id}:`, error?.message || error));
 
   return {
     requestId: parsedRequestId,

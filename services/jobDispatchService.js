@@ -212,7 +212,8 @@ export const jobDispatchService = {
      * 3. Sort by ETA (fastest first).
      * 4. Return top candidates.
      */
-    async findTopTechnicians(jobRequest, radiusKm = null, { pool: suppliedPool, routeProvider = getRoute, throwOnError = false } = {}) {
+    async findTopTechnicians(jobRequest, radiusKm = null, { pool: suppliedPool, routeProvider = getRoute, throwOnError = false,
+        onlyTechnicianId = null, exclude = null } = {}) {
         console.log(`[Dispatch] Finding technicians for Job #${jobRequest.id} (Radius: ${radiusKm}km)`);
         const { userLat, userLng } = this.buildRequestCriteria(jobRequest, radiusKm);
 
@@ -224,7 +225,12 @@ export const jobDispatchService = {
         try {
             // 1. Get technicians from DB and analyze with strict eligibility rules
             const pool = suppliedPool || await db.getPool();
-            let [rows] = await pool.query("SELECT * FROM technicians");
+            // onlyTechnicianId / exclude: a technician joining a running round (#45) is matched by the
+            // same rules, without routing everyone already asked.
+            let [rows] = onlyTechnicianId
+                ? await pool.query("SELECT * FROM technicians WHERE id = ?", [onlyTechnicianId])
+                : await pool.query("SELECT * FROM technicians");
+            if (exclude?.size) rows = rows.filter((row) => !exclude.has(String(row.id)));
             rows = await loadChargingServiceProfiles(pool, jobRequest, rows);
             if (isTowingServiceType(jobRequest.service_type)) rows = await loadTechnicianFleetVehicles(pool, rows);
             rows = await attachFleetSpareUnits(pool, rows);

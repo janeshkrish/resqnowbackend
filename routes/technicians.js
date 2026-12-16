@@ -71,6 +71,12 @@ import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport } from '../services/vehicleServiceCompatibility.js';
 import { parseServicePoint } from "../utils/coordinates.js";
+import { joinRunningRounds } from "../services/dispatchQueueService.js";
+
+function joinNowOnDuty(technicianId) {
+  void joinRunningRounds({ technicianId }).catch((error) =>
+    console.error(`[Dispatch] Running rounds not joined technicianId=${technicianId}:`, error?.message || error));
+}
 import { DEFAULT_TECHNICIAN_RANGE_KM, MAX_TECHNICIAN_RANGE_KM, MIN_TECHNICIAN_RANGE_KM, parseTechnicianRangeKm } from "../services/technicianRange.js";
 
 /** Logs the real error on the server; the client gets only the plain message (#33). */
@@ -2096,6 +2102,8 @@ router.patch("/me/status", verifyTechnician, async (req, res) => {
       [active, active, req.technicianId]
     );
 
+    // On duty: join any booking being offered right now (#45), instead of waiting for the next round.
+    if (active) joinNowOnDuty(req.technicianId);
     // We could use socketService to handle this event if we were receiving it from client socket,
     // but here we are doing it via REST, so we can emit it to the system.
     // However, clients (technician UI) might emit 'technician:online' directly to socket too.
@@ -2547,6 +2555,8 @@ router.patch("/status", verifyTechnician, async (req, res) => {
        WHERE id = ?`,
       [active ? 1 : 0, active ? 1 : 0, req.technicianId]
     );
+    // On duty: join any booking being offered right now (#45), instead of waiting for the next round.
+    if (active) joinNowOnDuty(req.technicianId);
     void markTechnicianHeartbeat({
       technicianId: req.technicianId,
       source: req.get("x-client-platform") || "web",

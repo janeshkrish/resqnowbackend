@@ -718,6 +718,10 @@ router.post("/dispatch-retry/:requestId", async (req, res) => {
     const { jobDispatchService } = await import("../services/jobDispatchService.js");
     const candidates = await jobDispatchService.findTopTechnicians(requestRow, null);
     await jobDispatchService.dispatchJob(requestRow, candidates);
+    // The search goes on when these offers end (#45).
+    const { followUpManualOffers } = await import("../services/dispatchQueueService.js");
+    await followUpManualOffers(pool, requestId).catch((error) =>
+      console.error(`[Admin] Search after re-dispatch not scheduled requestId=${requestId}:`, error?.message || error));
 
     const [afterOffers] = await pool.query(
       "SELECT id, technician_id, status, sent_at FROM dispatch_offers WHERE service_request_id = ? ORDER BY sent_at DESC, id DESC",

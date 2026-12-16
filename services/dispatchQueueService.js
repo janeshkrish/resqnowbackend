@@ -396,6 +396,145 @@ export async function askNextTechnicianNow(requestId, technicianId, { pool } = {
   }
 }
 
+/** The waiting timeout of the request's running round, or null. When it fires: data.firesAt, if set. */
+async function findRoundTimeout(q, requestId) {
+  const delayed = await q.getDelayed();
+  return delayed.find((job) => job?.name === DISPATCH_TIMEOUT_EVENT && String(job.data?.jobId) === String(requestId)) || null;
+}
+
+function roundFiresAt(job) {
+  const firesAt = Number(job?.data?.firesAt);
+  return Number.isFinite(firesAt) && firesAt > 0 ? firesAt : Number(job?.timestamp) + Number(job?.delay);
+}
+
+/**
+ * #45: offers an admin sends by hand (re-dispatch, search radius) had no timeout. They ended after
+ * 20 seconds with nothing after them, and while they were open the running search stopped (a
+ * search step that finds open offers waits for their timeout). Now the open offers join the
+ * running round's timeout, or get one of their own, so the search goes on as after any round.
+ * A request that had run out of technicians shows "searching" again.
+ */
+export async function followUpManualOffers(pool, requestId, { queue, sockets = socketService, now = () => Date.now() } = {}) {
+  const requestRow = await fetchRequestRow(pool, requestId);
+  if (!isPendingUnassignedRequest(requestRow)) return { followedUp: false, reason: "not_waiting" };
+  const [open] = await pool.query(
+    `SELECT technician_id, expires_at FROM dispatch_offers WHERE service_request_id = ? AND status = 'pending'
+       AND pricing_snapshot IS NOT NULL AND (expires_at IS NULL OR expires_at > NOW())`,
+    [requestId]
+  );
+  const technicianIds = [...new Set((open || []).map(({ technician_id }) => asPositiveInt(technician_id)).filter(Boolean).map(String))];
+  if (!technicianIds.length) return { followedUp: false, reason: "no_open_offers" };
+  const q = queue || await getDispatchQueue();
+  if (!q) return { followedUp: false, reason: "queue_unavailable" };
+
+  // The round must not end before these offers do.
+  const offersEnd = Math.max(now() + DISPATCH_OFFER_TIMEOUT_MS,
+    ...(open || []).map(({ expires_at }) => (expires_at ? new Date(expires_at).getTime() : 0)).filter(Number.isFinite));
+  const firesAt = offersEnd + DISPATCH_EXPIRY_GRACE_MS;
+  const round = await findRoundTimeout(q, requestId);
+  if (round) {
+    const ids = [...new Set([...roundTechnicianIds(round.data), ...technicianIds])];
+    const current = roundFiresAt(round);
+    const later = Math.max(current, firesAt);
+    await round.updateData({ ...round.data, technicianIds: ids, technicianId: undefined, firesAt: later });
+    if (later > current) await round.changeDelay(Math.max(0, later - now()));
+  } else {
+    await q.add(DISPATCH_TIMEOUT_EVENT, { jobId: requestRow.id, technicianIds, retryCount: 1, attemptedTechnicianIds: technicianIds,
+      source: "offer_timeout", firesAt }, { delay: Math.max(0, firesAt - now()),
+      jobId: queueJobId(DISPATCH_TIMEOUT_EVENT, requestRow.id, technicianIds[0], now()) });
+  }
+  const [cleared] = await pool.execute(
+    `UPDATE service_requests SET dispatch_exhausted_at = NULL WHERE id = ? AND ${WAITING_FOR_TECHNICIAN} AND dispatch_exhausted_at IS NOT NULL`,
+    [requestRow.id]
+  );
+  if (Number(cleared?.affectedRows) === 1) {
+    sockets.notifyUser(requestRow.user_id, "job:status_update", {
+      requestId: String(requestRow.id), id: String(requestRow.id), status: "pending", dispatchOutcome: "searching",
+    });
+  }
+  return { followedUp: true, technicianIds, joinedRound: Boolean(round) };
+}
+
+const LATE_JOIN_MIN_MS = Math.max(0, Number(process.env.DISPATCH_LATE_JOIN_MIN_MS || 8000));
+let lateJoinChain = Promise.resolve();
+
+/**
+ * #45: a technician who comes on duty, finishes a job or moves into range while a booking is being
+ * offered used to wait for the round to end (up to 25 seconds). They now join the running round:
+ * same rules, an offer that ends with the round, and the round's timeout covers it, so each
+ * request still has one search. Rounds ending in under 8 seconds are left alone: the next round
+ * starts moments later. One run at a time.
+ */
+export function joinRunningRounds(options = {}) {
+  const run = lateJoinChain.then(() => joinRunningRoundsNow(options));
+  lateJoinChain = run.catch(() => {});
+  return run;
+}
+
+async function joinRunningRoundsNow({ technicianId = null, pool: suppliedPool, queue, sockets = socketService,
+  findTechnicians, estimateEarning, now = () => Date.now() } = {}) {
+  const q = queue || await getDispatchQueue();
+  if (!q) return [];
+  const rounds = (await q.getDelayed()).filter((job) => job?.name === DISPATCH_TIMEOUT_EVENT && job.data?.jobId != null);
+  if (!rounds.length) return [];
+  const pool = suppliedPool || await getPool();
+  const find = findTechnicians || ((request, options) => jobDispatchService.findTopTechnicians(request, null, { pool, ...options }));
+  const joined = [];
+  for (const round of rounds.slice(0, 50)) {
+    const offersEnd = roundFiresAt(round) - DISPATCH_EXPIRY_GRACE_MS;
+    if (offersEnd - now() < LATE_JOIN_MIN_MS) continue;
+    const requestRow = await fetchRequestRow(pool, round.data.jobId);
+    if (!isPendingUnassignedRequest(requestRow)) continue;
+    const roundIds = roundTechnicianIds(round.data);
+    const room = DISPATCH_BROADCAST_LIMIT - roundIds.length;
+    if (room <= 0) continue;
+    // Anyone this search already asked, or who is deciding now, is not asked again.
+    const asked = await getAttemptedTechnicianSet(pool, requestRow.id, round.data.attemptedTechnicianIds);
+    for (const { technician_id } of await getActivePendingOffers(pool, requestRow.id)) asked.add(String(technician_id));
+    roundIds.forEach((id) => asked.add(id));
+    if (technicianId != null && asked.has(String(technicianId))) continue;
+    const candidates = ((await find(requestRow, { exclude: asked, onlyTechnicianId: technicianId })) || [])
+      .filter((candidate) => asPositiveInt(candidate?.id) && !asked.has(String(asPositiveInt(candidate.id))))
+      .slice(0, room);
+    if (!candidates.length) continue;
+
+    // Join the round before the offers exist, so its timeout closes them too.
+    const ids = candidates.map((candidate) => String(asPositiveInt(candidate.id)));
+    await round.updateData({ ...round.data, technicianIds: [...roundIds, ...ids], technicianId: undefined, firesAt: roundFiresAt(round) });
+    const created = [];
+    for (const candidate of candidates) {
+      try {
+        const offer = await createPricedDispatchOffer(pool, requestRow, candidate, { expiresAt: new Date(offersEnd),
+          ...(estimateEarning ? { estimateEarning } : {}) });
+        created.push({ candidate, offer });
+      } catch (error) {
+        if (error.code === "offer_unavailable") break;
+        if (error.code !== "pricing_unavailable" && Number(error.statusCode) !== 409) throw error;
+      }
+    }
+    if (!created.length) continue;
+    // The round may have ended meanwhile, and then its timeout did not see these offers: close them unseen.
+    if (await round.getState() !== "delayed") {
+      await pool.query(
+        `UPDATE dispatch_offers SET status = 'expired', expires_at = NOW() WHERE status = 'pending' AND id IN (${created.map(() => "?").join(",")})`,
+        created.map(({ offer }) => offer.id)
+      );
+      continue;
+    }
+    const expiresIn = Math.max(1, Math.ceil((offersEnd - now()) / 1000));
+    for (const { candidate, offer } of created) {
+      const id = asPositiveInt(candidate.id);
+      const offerPayload = { ...buildOfferPayload(requestRow, candidate, offer), expiresIn };
+      sockets.io?.to(`technician_${id}`).emit("JOB_ALERT", offerPayload);
+      sockets.io?.to(`technician_${id}`).emit("job:list_update", { requestId: String(requestRow.id), action: "created" });
+      sockets.notifyTechnician(id, "job_offer", offerPayload);
+      joined.push({ requestId: String(requestRow.id), technicianId: String(id) });
+    }
+    console.log(`[Dispatch Queue] ${created.length} technician(s) joined the running round requestId=${requestRow.id}; ${expiresIn}s left`);
+  }
+  return joined;
+}
+
 async function requeueJob(payload, delayMs = DISPATCH_RETRY_DELAY_MS) {
   const result = await enqueueDispatchJob(payload, { delayMs, fromWorker: true });
   // Without this job the search stops, so fail the current one: BullMQ runs it again and logs it.
@@ -782,6 +921,12 @@ export function startBookingDispatchRecovery() {
   };
   const timer = setInterval(() => void sweep(), 15_000);
   timer.unref();
+  // Technicians who became free some other way (finished a job, approved, moved into range) join
+  // running rounds within 10 seconds (#45). Going on duty joins them at once (routes/technicians.js).
+  const lateJoin = setInterval(() => {
+    void joinRunningRounds().catch((error) => console.error("[Dispatch Queue] Late join failed:", error?.message || error));
+  }, 10_000);
+  lateJoin.unref();
   return timer;
 }
 
