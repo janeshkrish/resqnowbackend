@@ -1,6 +1,7 @@
 import { adminActorId } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { compactPaymentReceipt } from "../utils/paymentReference.js";
+import { describeGatewayError, gatewayErrorResponse, isGatewayError } from "../services/razorpayGateway.js";
 import { recordApprovalAudit, listApprovalAudit } from "../models/audit.js";
 
 import { Router } from "express";
@@ -87,8 +88,8 @@ function serverError(res, err, message) {
 
 
 const router = Router();
-const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "");
-const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "");
+const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "").trim();
+const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "").trim();
 let legacyTrackingSequenceId = 0;
 const hasRazorpayConfig = Boolean(
   RAZORPAY_KEY_ID &&
@@ -102,6 +103,28 @@ const razorpay = hasRazorpayConfig
     key_secret: RAZORPAY_KEY_SECRET,
   })
   : null;
+
+// Razorpay takes orders of ₹1 or more.
+const RAZORPAY_MIN_ORDER_PAISE = 100;
+
+/** A dues order from Razorpay, or the reason there is none, with the key the app must open checkout with. */
+async function sendDuesOrder(res, { total, currency, receipt, label }) {
+  const amount = Math.round(Number(total) * 100);
+  if (amount < RAZORPAY_MIN_ORDER_PAISE) {
+    return res.status(400).json({ code: "DUES_BELOW_MINIMUM", error: "Dues under ₹1 can't be paid online. They are added to your next dues." });
+  }
+  try {
+    const order = await razorpay.orders.create({ amount, currency: currency || "INR", receipt, payment_capture: 1 });
+    return res.json({ ...order, key_id: RAZORPAY_KEY_ID });
+  } catch (err) {
+    console.error(`${label}: ${describeGatewayError(err)}`, isGatewayError(err) ? "" : err);
+    if (isGatewayError(err)) {
+      const failure = gatewayErrorResponse(err, { action: "start the dues payment" });
+      return res.status(failure.status).json(failure.body);
+    }
+    return res.status(500).json({ error: "Failed to create order" });
+  }
+}
 
 const ensureRazorpayConfigured = (res) => {
   if (hasRazorpayConfig) return true;
@@ -2240,13 +2263,8 @@ router.post('/me/pay-dues/order', verifyTechnician, async (req, res) => {
 
     if (total <= 0) return res.status(400).json({ error: "No pending dues" });
 
-    const options = {
-      amount: Math.round(total * 100),
-      currency: pricingConfig.currency || "INR",
-      receipt: compactPaymentReceipt(`dues_${technicianId}_${Date.now()}`)
-    };
-    const order = await razorpay.orders.create(options);
-    res.json(order);
+    return await sendDuesOrder(res, { total, currency: pricingConfig.currency,
+      receipt: compactPaymentReceipt(`dues_${technicianId}_${Date.now()}`), label: "Pay dues order error" });
   } catch (err) {
     console.error("Pay dues order error:", err);
     res.status(500).json({ error: "Failed to create order" });
@@ -3102,15 +3120,8 @@ router.post("/me/pay-dues", verifyTechnician, async (req, res) => {
     const amount = snapshot.pending_dues;
     if (amount <= 0) return res.status(400).json({ error: "No pending dues" });
 
-    const options = {
-      amount: Math.round(amount * 100),
-      currency: pricingConfig.currency || "INR",
-      receipt: compactPaymentReceipt(`tech_dues_${technicianId}_${Date.now()}`),
-      payment_capture: 1
-    };
-
-    const order = await razorpay.orders.create(options);
-    res.json(order);
+    return await sendDuesOrder(res, { total: amount, currency: pricingConfig.currency,
+      receipt: compactPaymentReceipt(`tech_dues_${technicianId}_${Date.now()}`), label: "Create dues order error" });
   } catch (err) {
     console.error("Create dues order error:", err);
     res.status(500).json({ error: "Failed to create payment order" });

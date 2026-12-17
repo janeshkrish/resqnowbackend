@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { compactPaymentReceipt } from '../utils/paymentReference.js';
+import { describeGatewayError, isGatewayError } from './razorpayGateway.js';
 
 const failure = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
 const positiveInteger = value => (typeof value === 'number' || typeof value === 'string') &&
@@ -143,7 +144,10 @@ export function createAccountPaymentService({ pool, gateway, keySecret }) {
       try {
         order = await gateway.orders.create({ amount: Number(amountPaise), currency, notes,
           receipt: compactPaymentReceipt(`${purpose}_${ownerId}_${crypto.randomUUID()}`) });
-      } catch {
+      } catch (error) {
+        // Razorpay's reason goes to the log (it was dropped before); the app gets a clear message.
+        console.error(`[Payments] ${purpose} order not created: ${describeGatewayError(error)}`);
+        if (isGatewayError(error)) throw error;
         throw failure(503, 'PAYMENT_GATEWAY_UNAVAILABLE', 'Unable to create payment order. Please retry.');
       }
       if (!identifier(order?.id) || !positiveInteger(order.amount) || Number(order.amount) !== Number(amountPaise) || order.currency !== currency) {

@@ -52,6 +52,7 @@ import { socketService } from "./services/socket.js";
 import { notificationService } from "./services/notificationService.js";
 import { enableRequestEvents } from "./services/requestEvents.js";
 import { trafficEtaReadiness } from "./services/trafficEtaService.js";
+import { razorpayReadiness, startRazorpayCredentialCheck } from "./services/razorpayGateway.js";
 import {
   closeLiveTrackingRuntime,
   getLiveTrackingRuntime,
@@ -258,6 +259,8 @@ function createApp() {
   // Requests may only send in uploaded files they own (#36).
   app.use(fileOwnershipGuard());
   startFileOwnerMaintenance();
+  // Logs, and shows in /ready, whether Razorpay accepts the payment keys (live or test).
+  startRazorpayCredentialCheck();
 
   const otpLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
@@ -368,6 +371,9 @@ function createApp() {
       push: { configured: notificationService.isInitialized },
       // Whether ETAs are served to the tracking screens, and whether they include live traffic.
       trafficEta: trafficEtaReadiness(),
+      // Which Razorpay keys are in use (live or test) and whether Razorpay accepts them. Never the keys.
+      // Informational: online payment being down does not take the server out of service.
+      payments: razorpayReadiness(),
     };
     res.set("Cache-Control", "no-store");
     return res.status(live.ok ? 200 : 503).json(payload);

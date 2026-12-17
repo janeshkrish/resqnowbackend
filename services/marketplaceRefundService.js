@@ -18,8 +18,8 @@ import {
 } from "../models/marketplaceConstants.js";
 import { roundMoney, subtractMoney } from "../utils/money.js";
 
-const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "");
-const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "");
+const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "").trim();
+const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "").trim();
 const hasRazorpayConfig = Boolean(
   RAZORPAY_KEY_ID &&
   RAZORPAY_KEY_SECRET &&

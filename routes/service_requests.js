@@ -60,8 +60,8 @@ import { DROP_LOCATION_ERROR, PICKUP_LOCATION_ERROR, parseServicePoint } from '.
 // A technician who cancels within this many seconds of accepting gives the job back to dispatch (#43).
 const TECHNICIAN_CANCEL_REDISPATCH_SECONDS = Math.max(0, Number(process.env.TECHNICIAN_CANCEL_REDISPATCH_SECONDS || 60));
 
-const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "");
-const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "");
+const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "").trim();
+const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "").trim();
 const hasRazorpayConfig = Boolean(
     RAZORPAY_KEY_ID &&
     RAZORPAY_KEY_SECRET &&

@@ -1,5 +1,6 @@
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { compactPaymentReceipt } from "../utils/paymentReference.js";
+import { describeGatewayError, gatewayErrorResponse, isGatewayError } from "../services/razorpayGateway.js";
 import { createAccountPaymentService } from "../services/accountPaymentService.js";
 import { assertCashPayable, readCashIntent, createCashIntent, assertCashReceipt, publicCashIntent } from "../services/cashReceiptPolicy.js";
 import { serviceSettlementKey, findCompletedServiceSettlement, assertRequestNotCancelled, settlementConflict } from "../services/servicePaymentSettlement.js";
@@ -35,9 +36,9 @@ import { recordRequestEvent } from "../services/requestEvents.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing } from "../services/dispatchPricingService.js";
 
 const router = express.Router();
-const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "");
-const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "");
-const RAZORPAY_WEBHOOK_SECRET = String(process.env.RAZORPAY_WEBHOOK_SECRET || RAZORPAY_KEY_SECRET || "");
+const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || "").trim();
+const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || "").trim();
+const RAZORPAY_WEBHOOK_SECRET = String(process.env.RAZORPAY_WEBHOOK_SECRET || RAZORPAY_KEY_SECRET || "").trim();
 const hasRazorpayConfig = Boolean(
     RAZORPAY_KEY_ID &&
     RAZORPAY_KEY_SECRET &&
@@ -55,7 +56,9 @@ const razorpay = hasRazorpayConfig
 const accountPayments = async () => createAccountPaymentService({
     pool: await getPool(), gateway: razorpay, keySecret: RAZORPAY_KEY_SECRET,
 });
-const accountPaymentError = (res, error) => res.status(error.statusCode || 503).json({
+const accountPaymentError = (res, error) => isGatewayError(error)
+    ? res.status(502).json(gatewayErrorResponse(error).body)
+    : res.status(error.statusCode || 503).json({
     error: error.statusCode ? error.message : "Payment could not be saved. Please retry confirmation.",
     code: error.code && error.statusCode ? error.code : "PAYMENT_STORAGE_UNAVAILABLE",
 });
@@ -1366,8 +1369,13 @@ router.post('/create-order', verifyUser, async (req, res) => {
             key_id: RAZORPAY_KEY_ID
         });
     } catch (err) {
-        console.error('Create order error:', err);
-        paymentDiag("create_order_failed", { requestId: req?.body?.requestId, userId: req?.user?.userId, error: err?.message || String(err) });
+        console.error('Create order error:', describeGatewayError(err), isGatewayError(err) ? '' : err);
+        paymentDiag("create_order_failed", { requestId: req?.body?.requestId, userId: req?.user?.userId, error: describeGatewayError(err) });
+        // Razorpay refused (wrong keys, account not live yet, ...): say so, never as the customer's own 401.
+        if (isGatewayError(err)) {
+            const failure = gatewayErrorResponse(err, { action: "start the online payment" });
+            return res.status(failure.status).json(failure.body);
+        }
         res.status(err.statusCode || 500).json({ error: err.statusCode ? err.message : 'Failed to create payment order', ...(err.statusCode ? { code: err.code } : {}) });
     }
 });
@@ -1483,8 +1491,12 @@ router.post('/confirm', verifyUser, async (req, res) => {
         });
 
     } catch (err) {
-        console.error('Confirm payment error:', err);
-        paymentDiag("confirm_payment_failed", { requestId: req?.body?.requestId, userId: req?.user?.userId, error: err?.message || String(err) });
+        console.error('Confirm payment error:', describeGatewayError(err), isGatewayError(err) ? '' : err);
+        paymentDiag("confirm_payment_failed", { requestId: req?.body?.requestId, userId: req?.user?.userId, error: describeGatewayError(err) });
+        if (isGatewayError(err)) {
+            const failure = gatewayErrorResponse(err, { action: "confirm the payment" });
+            return res.status(failure.status).json(failure.body);
+        }
         res.status(err.statusCode || 500).json({ error: err.statusCode === 409 ? err.message : 'Failed to confirm payment', ...(err.code ? { code: err.code } : {}) });
     }
 });

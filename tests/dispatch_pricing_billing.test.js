@@ -20,6 +20,8 @@ process.env.RAZORPAY_WEBHOOK_SECRET = "simulated-secret";
 const gatewayMock = mock.method(Razorpay.prototype, "addResources", function () {
   this.orders = { create: async data => {
     state.gatewayCalls.push(data);
+    // Razorpay's SDK rejects with a plain object, not an Error.
+    if (state.gatewayRefusal) throw state.gatewayRefusal;
     return { id: "order_simulated", amount: data.amount, currency: data.currency };
   } };
   this.payments = { fetch: async id => {
@@ -415,5 +417,22 @@ for (const status of ["pending", "assigned"]) {
     await handler("/cash")({ body: { requestId: 501 }, user: { userId: 3 } }, res);
     assert.equal(res.statusCode, 409);
     assert.match(res.body.error, /accept/i);
+  });
+}
+
+for (const [refusal, code, says] of [
+  [{ statusCode: 401, error: { code: "BAD_REQUEST_ERROR", description: "Authentication failed" } }, "PAYMENT_GATEWAY_AUTH", /did not accept ResQNow's payment keys/],
+  [{ statusCode: 400, error: { code: "BAD_REQUEST_ERROR", description: "Your account is not activated for live payments" } }, "PAYMENT_GATEWAY_REJECTED", /not activated for live payments/],
+]) {
+  test(`a Razorpay refusal (${refusal.statusCode}) reaches the customer as a 502 with the reason, not as their own ${refusal.statusCode}`, async () => {
+    state.gatewayRefusal = refusal;
+    const res = response();
+    await handler("/create-order")({ body: { requestId: 501 }, user: { userId: 3 } }, res);
+    assert.equal(res.statusCode, 502, "never Razorpay's 401/400, which the app would read as its own");
+    assert.equal(res.body.code, code);
+    assert.match(res.body.error, says);
+    assert.equal(res.body.gatewayStatus, refusal.statusCode);
+    assert.equal(res.body.gatewayReason, refusal.error.description);
+    assert.equal(state.payments.length, 0, "no pending payment is saved for an order that doesn't exist");
   });
 }
