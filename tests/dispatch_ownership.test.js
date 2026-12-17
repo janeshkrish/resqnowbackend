@@ -394,7 +394,7 @@ test('admin assignment cannot override technician capacity', async () => {
   const row = { id: 101, technician_id: null, status: 'pending' };
   const conn = db.connection();
   const query = conn.query;
-  conn.query = async (sql, params) => /SELECT \* FROM service_requests/.test(sql) ? [[{ ...row }]] : query(sql, params);
+  conn.query = async (sql, params) => /SELECT \* FROM service_requests/.test(sql) ? [[{ ...row }]] : /FROM dispatch_offers/.test(sql) ? [[]] : query(sql, params);
   const pool = { query: async sql => /FROM technicians/.test(sql) ? [[{ ...db.technician }]] : [[{ ...row }]], getConnection: async () => conn };
   const res = responseRecorder();
   await assignRequest({ params: { requestId: 101 }, body: { technicianId: 7 } }, res, { getPool: async () => pool });

@@ -46,6 +46,12 @@ const pool = { query: async (sql, params = []) => {
   }
   if (/FROM service_requests/.test(sql) && /sr.id <>|id <>/.test(sql)) return [[]];
   if (/FROM service_requests/.test(sql) && /SELECT/.test(sql)) return [[clone(state.request)]];
+  if (/SELECT status FROM dispatch_offers/.test(sql)) return [state.offers.filter(offer => offer.technician_id === Number(params[1]) && offer.status === "rejected")];
+  if (/SELECT technician_id FROM dispatch_offers/.test(sql) && /technician_id <> \?/.test(sql)) return [state.offers.filter(offer => offer.technician_id !== Number(params[1]) && offer.status === "pending")];
+  if (/UPDATE dispatch_offers/.test(sql) && /technician_id <> \?/.test(sql)) {
+    for (const offer of state.offers) if (offer.technician_id !== Number(params[1]) && offer.status === "pending") offer.status = "expired";
+    return [{ affectedRows: 1 }];
+  }
   if (/UPDATE dispatch_offers/.test(sql)) {
     for (const offer of state.offers) if (offer.technician_id === Number(params[1]) && offer.status === "pending") offer.status = "expired";
     return [{ affectedRows: 1 }];
@@ -191,4 +197,29 @@ test("historical accepted requests preserve recorded prices without a versioned 
   assert.equal(res.body.code, "pricing_locked");
   assert.equal(state.request.amount, 700);
   assert.equal(state.events.length, 0);
+});
+
+test("an admin cannot give the job directly to a technician who turned it down", async () => {
+  state.offers.push({ id: 60, service_request_id: 101, technician_id: 7, status: "rejected", expires_at: null, pricing_snapshot: "{}" });
+  const res = await assignment(7);
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.body.code, "technician_declined");
+  assert.equal(state.request.technician_id, null);
+  assert.equal(state.request.status, "pending");
+  assert.equal(state.offers.length, 1, "no new offer");
+  assert.equal(state.events.length, 0, "nobody is told anything");
+});
+
+test("assigning directly sends the job to that technician only and withdraws everyone else's offer", async () => {
+  state.offers.push(
+    { id: 58, service_request_id: 101, technician_id: 8, status: "pending", expires_at: new Date(Date.now() + 20_000), pricing_snapshot: "{}" },
+    { id: 59, service_request_id: 101, technician_id: 9, status: "pending", expires_at: new Date(Date.now() + 20_000), pricing_snapshot: "{}" });
+  const res = await assignment(7);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(state.offers.filter(offer => offer.status === "pending").map(offer => offer.technician_id), [7]);
+  const told = (name) => state.events.filter(event => event.method === "notifyTechnician" && event.args[1] === name).map(event => Number(event.args[0]));
+  assert.deepEqual(told("job:assigned"), [7]);
+  assert.deepEqual(told("job:revoked").sort(), [8, 9]);
+  assert.equal(state.events.some(event => event.method === "notifyTechnician" && event.args[1] === "job_offer"), false, "no new offers go out");
+  assert.equal(state.events.some(event => event.method === "broadcast"), false);
 });

@@ -1162,9 +1162,12 @@ export async function reassignMonitoredRequest({ requestId, radiusKm = 35, maxCa
   const { analysis } = jobDispatchService.analyzeTechnicians(requestRow, technicianRows, radiusKm);
 
   const currentTechnicianId = requestRow.technician_id == null ? null : recordId(requestRow.technician_id);
+  // Those who turned this job down are not offered it again, so they don't take the top places.
+  const declined = await jobDispatchService.declinedTechnicianIds(requestRow.id, { pool });
   const ranked = analysis
     .filter((row) => row.eligible)
     .filter((row) => recordId(row.technicianId) !== currentTechnicianId)
+    .filter((row) => !declined.has(String(row.technicianId)))
     .map((row) => {
       const source = technicianRows.find((item) => recordId(item.id) === recordId(row.technicianId)) || {};
       const acceptanceRate = Number(source.acceptance_rate ?? 0);
@@ -1189,7 +1192,9 @@ export async function reassignMonitoredRequest({ requestId, radiusKm = 35, maxCa
       success: false,
       requestId: recordId(requestRow.id),
       candidatesFound: 0,
-      message: "No eligible technicians found for reassignment.",
+      message: declined.size
+        ? "No other technician can take it within that distance. Those who turned it down are not asked again."
+        : "No eligible technicians found for reassignment.",
       candidates: [],
     };
   }

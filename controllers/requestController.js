@@ -388,6 +388,7 @@ export async function assignRequest(req, res, { getPool: resolvePool = getPool }
     const conn = await pool.getConnection();
     let assignmentOffer;
     let previousTechnicianId;
+    let withdrawnTechnicianIds = [];
     try {
       await conn.beginTransaction();
       const [lockedRequests] = await conn.query("SELECT * FROM service_requests WHERE id = ? FOR UPDATE", [requestId]);
@@ -402,10 +403,31 @@ export async function assignRequest(req, res, { getPool: resolvePool = getPool }
       if (hasAcceptedRequestPricing(requestRow)) {
         throw new JobOwnershipError("job_already_accepted", "The accepted technician and agreed price cannot be replaced through assignment.");
       }
+      // A technician who turned this job down is not given it, not even by an admin.
+      const [declined] = await conn.query(
+        "SELECT status FROM dispatch_offers WHERE service_request_id = ? AND technician_id = ? AND status = 'rejected' LIMIT 1",
+        [requestId, technicianId]
+      );
+      if ((declined || []).some((offer) => offer?.status === "rejected")) {
+        throw new JobOwnershipError("technician_declined", `${technicianRows[0].name || "This technician"} turned this job down, so it can't be given to them.`);
+      }
       // Lock both capacity rows in ID order when replacing an owner.
       const technicianIds = [...new Set([technicianId, recordId(requestRow.technician_id)].filter(Boolean))].sort((a, b) => String(a).localeCompare(String(b)));
       await conn.query(`SELECT id FROM technicians WHERE id IN (${technicianIds.map(() => "?").join(",")}) ORDER BY id FOR UPDATE`, technicianIds);
       await markTechnicianReserved(conn, technicianId, requestId, { alreadyOwned: recordId(requestRow.technician_id) === technicianId });
+      // The job goes to this technician only: everyone else still deciding loses the offer, as when
+      // a technician accepts. Closed, not declined, so a search restarted later asks them again.
+      const [openOffers] = await conn.query(
+        "SELECT technician_id FROM dispatch_offers WHERE service_request_id = ? AND technician_id <> ? AND status = 'pending'",
+        [requestId, technicianId]
+      );
+      withdrawnTechnicianIds = [...new Set((openOffers || []).map((offer) => recordId(offer?.technician_id)).filter(Boolean))];
+      if (withdrawnTechnicianIds.length) {
+        await conn.query(
+          "UPDATE dispatch_offers SET status = 'expired', expires_at = COALESCE(expires_at, NOW()) WHERE service_request_id = ? AND technician_id <> ? AND status = 'pending'",
+          [requestId, technicianId]
+        );
+      }
       await conn.execute(
         `UPDATE service_requests
          SET technician_id = ?,
@@ -483,6 +505,16 @@ export async function assignRequest(req, res, { getPool: resolvePool = getPool }
     const technicianAssignmentPayload = { ...assignmentPayload, ...dispatchOfferPricingFields(assignmentOffer) };
     if (previousTechnicianId && recordId(previousTechnicianId) !== technicianId) {
       socketService.notifyTechnician(previousTechnicianId, "job:revoked", assignmentPayload);
+    }
+    for (const withdrawnId of withdrawnTechnicianIds) {
+      if (recordId(previousTechnicianId) === withdrawnId) continue;
+      // Over socket and push, so a ringing phone in the background stops too.
+      socketService.notifyTechnician(withdrawnId, "job:revoked", {
+        requestId: String(requestId), jobId: String(requestId), code: "assigned_to_other",
+        message: "This job was given to another technician.",
+      });
+      socketService.io?.to(`technician_${withdrawnId}`).emit("JOB_TAKEN", { jobId: String(requestId), technicianId });
+      socketService.io?.to(`technician_${withdrawnId}`).emit("job:list_update", { requestId: String(requestId), action: "revoked" });
     }
     socketService.notifyTechnician(technicianId, "job:assigned", technicianAssignmentPayload);
     socketService.notifyUser(requestRow.user_id, "job:status_update", customerPricingView(technicianAssignmentPayload));

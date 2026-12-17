@@ -572,6 +572,8 @@ router.get("/dispatch-audit/:requestId", async (req, res) => {
       [requestId]
     );
     const offerMap = new Map((offerRows || []).map((o) => [String(o.technician_id), o]));
+    // A technician who turned this job down shows as declined, whatever offer came after.
+    const declinedIds = new Set((offerRows || []).filter((o) => String(o.status) === "rejected").map((o) => String(o.technician_id)));
 
     const { jobDispatchService } = await import("../services/jobDispatchService.js");
     const { criteria, analysis, reasonCounts } = jobDispatchService.analyzeTechnicians(
@@ -588,9 +590,16 @@ router.get("/dispatch-audit/:requestId", async (req, res) => {
       reasonCounts.no_price = (reasonCounts.no_price || 0) + 1;
     }
 
+    // Turned it down: neither dispatch nor an admin gives it to them, so "Yes" would be wrong.
+    for (const row of analysis.filter((entry) => entry.eligible && declinedIds.has(String(entry.technicianId)))) {
+      row.eligible = false;
+      row.reasons.push("declined_this_job");
+      reasonCounts.declined_this_job = (reasonCounts.declined_this_job || 0) + 1;
+    }
+
     const enriched = analysis
       .map((row) => {
-        const offer = offerMap.get(String(row.technicianId));
+        const offer = declinedIds.has(String(row.technicianId)) ? { ...offerMap.get(String(row.technicianId)), status: "rejected" } : offerMap.get(String(row.technicianId));
         return {
           technician_id: row.technicianId,
           name: row.name,

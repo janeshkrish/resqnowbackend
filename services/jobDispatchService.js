@@ -322,6 +322,16 @@ export const jobDispatchService = {
      * Dispatch Job to Technicians.
      * Creates offers and sends socket notifications.
      */
+    /** Technicians who turned this request down (declined, or gave it back after accepting). */
+    async declinedTechnicianIds(requestId, { pool: suppliedPool } = {}) {
+        const pool = suppliedPool || await db.getPool();
+        const [rows] = await pool.query(
+            "SELECT technician_id, status FROM dispatch_offers WHERE service_request_id = ? AND status = 'rejected'",
+            [requestId]
+        );
+        return new Set((rows || []).filter((row) => String(row?.status) === "rejected").map((row) => String(row.technician_id)));
+    },
+
     async dispatchJob(jobRequest, technicians, { pool: suppliedPool, sockets = socketService, estimateEarning = estimateTechnicianEarningForRequest,
         connection, notify = action => action() } = {}) {
         if (!technicians || technicians.length === 0) return;
@@ -333,6 +343,8 @@ export const jobDispatchService = {
             [jobRequest.id]
         );
         const offeredSet = new Set((existingOffers || []).map((o) => String(o.technician_id)));
+        // One who turned this job down is not asked again, whoever sends it out (an admin too).
+        for (const id of await this.declinedTechnicianIds(jobRequest.id, { pool })) offeredSet.add(id);
         const freshTechnicians = technicians.filter((t) => !offeredSet.has(String(t.id)));
         if (freshTechnicians.length === 0) {
             console.log(`[Dispatch] No new technicians to notify for request #${jobRequest.id}.`);
