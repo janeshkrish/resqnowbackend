@@ -42,3 +42,15 @@ test("a taken job's push closes the alert on the phone", async () => {
   assert.equal(payload.data.requestId, "6101");
   assert.equal(payload.android.priority, "high");
 });
+
+test("a technician's pushes name the customer, never the request ID", async () => {
+  const requestId = "0896f096-49af-598c-9c58-336d51b12a81";
+  const db = { query: async () => [[{ customer_name: "Asha Raman" }]] };
+  const cancelled = await notificationService.buildPayload(7, "technician", "job:status_update", { requestId, status: "cancelled" }, db);
+  assert.equal(cancelled.notification.body, "The job for Asha Raman was cancelled.");
+  assert.equal(cancelled.data.requestId, requestId, "the app still gets the whole ID");
+  const unknown = await notificationService.buildPayload(7, "technician", "job:status_update", { requestId, status: "cancelled" }, null);
+  assert.equal(unknown.notification.body, "Your assigned job was cancelled.");
+  const taken = await notificationService.buildPayload(7, "technician", "job:revoked", { requestId }, db);
+  assert.ok(!taken.data.body.includes("0896"));
+});

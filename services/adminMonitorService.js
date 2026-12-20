@@ -1,4 +1,4 @@
-import { recordId } from "../models/identifiers.js";
+import { recordId, shortId } from "../models/identifiers.js";
 import { istDayStart } from "./istTime.js";
 import { normalizeRequestStatus } from "./requestStatusWorkflow.js";
 import { titleForEvent } from "./requestEvents.js";
@@ -212,7 +212,7 @@ function summarise(row, extras, now) {
     vehicleModel: [row.vehicle_brand, row.vehicle_model].filter(Boolean).join(" ") || null,
     customer: { id: row.user_id == null ? null : recordId(row.user_id), name: row.contact_name || row.user_name || "Customer", phoneMasked: maskPhone(row.contact_phone || row.user_phone) },
     technician: row.technician_id
-      ? { id: recordId(row.technician_id), name: row.technician_name || `Technician #${row.technician_id}`, rating: toNumber(row.technician_rating), serviceType: row.technician_service_type || null }
+      ? { id: recordId(row.technician_id), name: row.technician_name || `Technician #${shortId(row.technician_id)}`, rating: toNumber(row.technician_rating), serviceType: row.technician_service_type || null }
       : null,
     address: row.address || null,
     location: { lat: toNumber(row.location_lat), lng: toNumber(row.location_lng) },
@@ -371,7 +371,7 @@ export function buildTimeline({ request, timeline = [], offers = [], alerts = []
     if (at && !seen.has(kind)) items.push({ at: toIso(at), kind, title, description: kind === "cancelled" ? request.cancellation_reason || null : null, actorType: null, actorId: null, meta: {}, source: "stored" });
   }
   for (const o of offers) {
-    items.push({ at: toIso(o.sent_at), kind: "offer", title: `Offered to ${o.technician_name || `technician #${o.technician_id}`}`, description: null, actorType: "system", actorId: null, meta: { technicianId: recordId(o.technician_id), result: o.status }, source: "offers" });
+    items.push({ at: toIso(o.sent_at), kind: "offer", title: `Offered to ${o.technician_name || `technician #${shortId(o.technician_id)}`}`, description: null, actorType: "system", actorId: null, meta: { technicianId: recordId(o.technician_id), result: o.status }, source: "offers" });
   }
   for (const a of alerts) {
     items.push({ at: toIso(a.first_detected_at), kind: "alert", title: a.reason_text || a.reason_code, description: a.resolved_at ? `Cleared ${toIso(a.resolved_at)}` : null, actorType: "system", actorId: null, meta: { code: a.reason_code, level: a.risk_level, active: Boolean(a.is_active) }, source: "alerts" });
@@ -425,7 +425,7 @@ export async function getRequestMonitor({ pool, requestId, runtime = null, now =
     bill: billFrom(row),
     cancellationReason: row.cancellation_reason || null,
     timeline: buildTimeline({ request: row, timeline, offers, alerts, actions }),
-    offers: offers.map((o) => ({ technicianId: recordId(o.technician_id), name: o.technician_name || `Technician #${o.technician_id}`, result: o.status, sentAt: toIso(o.sent_at) })),
+    offers: offers.map((o) => ({ technicianId: recordId(o.technician_id), name: o.technician_name || `Technician #${shortId(o.technician_id)}`, result: o.status, sentAt: toIso(o.sent_at) })),
     trail: trail.slice().reverse().map((p) => ({ lat: Number(p.latitude), lng: Number(p.longitude), at: toIso(p.recorded_at) })),
   };
 }
@@ -588,10 +588,10 @@ export async function getTechnicianRecord({ pool, technicianId, now = Date.now()
 
   const flags = [];
   if (lateThisWeek.length) {
-    flags.push({ kind: "late", title: `${lateThisWeek.length} late arrival${lateThisWeek.length === 1 ? "" : "s"} this week`, text: lateThisWeek.slice(0, 3).map((a) => `#${a.requestId} by ${a.lateMinutes} min`).join(", "), tab: "reliability" });
+    flags.push({ kind: "late", title: `${lateThisWeek.length} late arrival${lateThisWeek.length === 1 ? "" : "s"} this week`, text: lateThisWeek.slice(0, 3).map((a) => `#${shortId(a.requestId)} by ${a.lateMinutes} min`).join(", "), tab: "reliability" });
   }
   for (const r of lowReviews.slice(0, 2)) {
-    flags.push({ kind: "review", title: `A ${Number(r.rating)}-star review`, text: r.comment ? `“${String(r.comment).slice(0, 120)}” — ${r.full_name || "Customer"}, #${r.service_request_id}` : `${r.full_name || "Customer"}, #${r.service_request_id}, no comment`, at: toIso(r.created_at), tab: "reviews" });
+    flags.push({ kind: "review", title: `A ${Number(r.rating)}-star review`, text: r.comment ? `“${String(r.comment).slice(0, 120)}” — ${r.full_name || "Customer"}, #${shortId(r.service_request_id)}` : `${r.full_name || "Customer"}, #${shortId(r.service_request_id)}, no comment`, at: toIso(r.created_at), tab: "reviews" });
   }
   for (const d of expiredDays) {
     flags.push({ kind: "expired", title: `Let ${Number(d.n)} offers expire on ${new Date(d.day).toDateString().slice(4, 10)}`, text: "Offers sent while on duty that got no answer.", tab: "reliability" });
@@ -663,7 +663,7 @@ export async function getTechnicianJobs({ pool, technicianId, page = 1, limit = 
   } else if (status === "cancelled") {
     where.push("LOWER(COALESCE(sr.status, '')) IN ('cancelled', 'rejected')");
   }
-  const term = String(search || "").trim().toLowerCase();
+  const term = String(search || "").trim().toLowerCase().replace(/^#/, "");
   if (term) {
     where.push("(CAST(sr.id AS CHAR) LIKE ? OR LOWER(COALESCE(sr.contact_name, u.full_name, '')) LIKE ?)");
     values.push(`%${term}%`, `%${term}%`);

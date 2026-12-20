@@ -1,4 +1,4 @@
-import { recordId, isRecordId } from "../models/identifiers.js";
+import { recordId, isRecordId, shortId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { socketService } from "./socket.js";
 import { jobDispatchService } from "./jobDispatchService.js";
@@ -750,7 +750,7 @@ async function persistAlertsForJob(pool, job, alerts, existingAlerts, resolveQue
       riskLevel: alert.riskLevel,
       etaMinutes: alert.etaMinutes != null ? round(alert.etaMinutes, 2) : null,
       at: new Date().toISOString(),
-      message: `Potential Delay Detected - Job #${recordId(job.request_id)}`,
+      message: `Potential Delay Detected - Job #${shortId(job.request_id)}`,
     });
   }
 
@@ -964,7 +964,7 @@ export async function getActiveMonitoringAlerts() {
         },
         technician: {
           id: recordId(row.technician_id),
-          name: row.technician_name || `Technician #${row.technician_id}`,
+          name: row.technician_name || `Technician #${shortId(row.technician_id)}`,
           phone: row.technician_phone || "",
           rating: toNumber(row.technician_rating),
           acceptanceRate: toNumber(row.acceptance_rate),
@@ -1106,7 +1106,7 @@ export async function triggerTechnicianReminder({ requestId, adminId }) {
 
   const payload = {
     requestId: recordId(requestRow.id),
-    message: `Reminder from Operations Command Center for Job #${recordId(requestRow.id)}.`,
+    message: `Reminder from Operations Command Center for Job #${shortId(requestRow.id)}.`,
     at: new Date().toISOString(),
   };
   socketService.notifyTechnician(requestRow.technician_id, "command_center:reminder", payload);
@@ -1118,7 +1118,7 @@ export async function triggerTechnicianReminder({ requestId, adminId }) {
     [
       "command_center_reminder",
       "Ops Reminder",
-      `Admin ${String(adminId || "admin")} sent a reminder for job #${recordId(requestRow.id)}.`,
+      `Admin ${String(adminId || "admin")} sent a reminder for job #${shortId(requestRow.id)}.`,
     ]
   );
 
@@ -1149,7 +1149,7 @@ export async function prepareTechnicianCall({ requestId }) {
   return {
     requestId: recordId(requestRow.id),
     technicianId: recordId(requestRow.technician_id),
-    technicianName: requestRow.technician_name || `Technician #${recordId(requestRow.technician_id)}`,
+    technicianName: requestRow.technician_name || `Technician #${shortId(requestRow.technician_id)}`,
     technicianPhone: requestRow.technician_phone || "",
   };
 }

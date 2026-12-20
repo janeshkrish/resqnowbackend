@@ -1,3 +1,4 @@
+import { shortId } from "../models/identifiers.js";
 import {
   getDefaultFromAddress,
   getEmailErrorDetails as buildEmailErrorDetails,
@@ -178,14 +179,14 @@ export async function sendInvoiceEmail(to, invoiceData, pdfBuffer = null) {
 
   const mailOptions = {
     to,
-    subject: `Invoice - Service #${invoiceData.requestId || invoiceData.orderId || "N/A"}`,
+    subject: `Invoice - Service #${shortId(invoiceData.requestId || invoiceData.orderId || "N/A")}`,
     html,
     attachments: [],
   };
 
   if (pdfBuffer) {
     mailOptions.attachments = [{
-      filename: `invoice_${invoiceData.requestId || invoiceData.orderId || Date.now()}.pdf`,
+      filename: `invoice_${shortId(invoiceData.requestId || invoiceData.orderId || Date.now())}.pdf`,
       content: pdfBuffer,
       contentType: "application/pdf",
     }];
