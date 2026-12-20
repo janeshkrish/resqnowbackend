@@ -1,4 +1,8 @@
 import PDFDocument from "pdfkit";
+import { isUuid } from "../models/identifiers.js";
+
+// Longer than shortId: two invoices must never print the same number.
+export const invoiceNumber = (id) => (isUuid(id) ? id.replaceAll("-", "").slice(0, 12).toUpperCase() : String(id ?? ""));
 
 /**
  * Generates a professional PDF invoice for a service request as an in-memory buffer.
@@ -20,7 +24,7 @@ export async function generateInvoicePDF(data) {
             doc.fontSize(10).font("Helvetica").fillColor("#64748B").text("Roadside Assistance Services", 50, 75);
 
             doc.fontSize(16).font("Helvetica-Bold").fillColor("#0F172A").text("TAX INVOICE", 400, 45, { align: "right" });
-            doc.fontSize(10).font("Helvetica").fillColor("#64748B").text(`Invoice #: ${data.invoiceId}`, 400, 70, { align: "right" });
+            doc.fontSize(10).font("Helvetica").fillColor("#64748B").text(`Invoice #: ${invoiceNumber(data.invoiceId)}`, 400, 70, { align: "right" });
             doc.text(`Date: ${new Date().toLocaleDateString()}`, 400, 85, { align: "right" });
 
             doc.moveDown(2);

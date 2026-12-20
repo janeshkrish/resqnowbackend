@@ -1,4 +1,4 @@
-import { recordId } from "../models/identifiers.js";
+import { recordId, shortId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { buildPagination, likeFilter, resolveAdminId, toPositiveInt } from "./utils.js";
 import { socketService } from "../services/socket.js";
@@ -468,8 +468,8 @@ export async function assignRequest(req, res, { getPool: resolvePool = getPool }
     if (adminNotificationEmail) {
       const [detailRows] = await pool.query(
         `SELECT
-           COALESCE(sr.contact_name, u.full_name, CONCAT('User #', sr.user_id)) AS user_name,
-           COALESCE(t.name, CONCAT('Technician #', sr.technician_id)) AS technician_name
+           COALESCE(sr.contact_name, u.full_name) AS user_name,
+           t.name AS technician_name
          FROM service_requests sr
          LEFT JOIN users u ON u.id = sr.user_id
          LEFT JOIN technicians t ON t.id = sr.technician_id
@@ -480,9 +480,9 @@ export async function assignRequest(req, res, { getPool: resolvePool = getPool }
       const detail = detailRows?.[0] || {};
       void sendEventEmail("ADMIN_TECHNICIAN_ASSIGNED", {
         email: adminNotificationEmail,
-        requestId,
+        requestId: shortId(requestId),
         name: detail.user_name || "Customer",
-        technicianName: detail.technician_name || technicianRows[0]?.name || `Technician #${technicianId}`,
+        technicianName: detail.technician_name || technicianRows[0]?.name || `Technician #${shortId(technicianId)}`,
       });
     }
 

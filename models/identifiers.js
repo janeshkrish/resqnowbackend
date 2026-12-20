@@ -17,6 +17,23 @@ export function recordId(value) {
 
 export const isRecordId = (value) => recordId(value) !== null;
 
+/**
+ * A record's ID as people see it in messages, emails and the admin portal: the first 6 characters
+ * of a UUID ("0896F0"). Keep in step with the frontend's lib/recordId.ts.
+ */
+export function shortId(value) {
+  const text = String(value ?? "");
+  return isUuid(text) ? text.slice(0, 6).toUpperCase() : text;
+}
+
+/** What an admin typed ("#0896F0", a whole UUID, an old number) as a LIKE pattern for an ID column. */
+export function idSearch(value) {
+  const text = String(value ?? "").trim().toLowerCase().replace(/^#/, "");
+  if (isUuid(text)) return text;
+  if (/^[0-9a-f]{6,8}$/.test(text)) return `${text}%`;
+  return /^\d+$/.test(text) ? Number(text) : "no-id";
+}
+
 // Stable UUIDv5 mapping lets an interrupted migration resume without a mapping table.
 const MIGRATION_NAMESPACE = Buffer.from("d3738ebdf8334d20a1ca594d168bf276", "hex");
 export function migratedId(table, value) {

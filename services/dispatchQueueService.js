@@ -1,4 +1,4 @@
-import { recordId } from "../models/identifiers.js";
+import { recordId, shortId } from "../models/identifiers.js";
 import IORedis from "ioredis";
 import { Queue, QueueEvents, Worker } from "bullmq";
 import { getPool } from "../db.js";
@@ -575,7 +575,7 @@ export async function markDispatchExhausted(pool, requestId, { sockets = socketS
 
   const title = "No technician available";
   const where = row.address ? ` at ${row.address}` : "";
-  const message = `Request #${requestId} (${row.service_type || "service"})${where} found no technician. Assign one manually or contact the customer.`;
+  const message = `Request #${shortId(requestId)} (${row.service_type || "service"})${where} found no technician. Assign one manually or contact the customer.`;
   try {
     await pool.execute("INSERT INTO notifications (type, title, message) VALUES (?, ?, ?)",
       [ADMIN_NOTIFICATION_TYPES.SYSTEM_ALERT, title, message]);

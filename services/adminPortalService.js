@@ -1,4 +1,4 @@
-import { recordId } from "../models/identifiers.js";
+import { recordId, idSearch, shortId } from "../models/identifiers.js";
 import { ACTIVE_STATUSES, DONE_STATUSES, maskPhone, phaseOf } from "./adminMonitorService.js";
 import { ADMIN_NOTIFICATION_TYPE_FILTER_VALUES } from "./adminNotificationTypes.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceNormalization.js";
@@ -178,24 +178,24 @@ export async function search({ pool, q }) {
   const like = `%${text.toLowerCase().replace(/[%_]/g, "\\$&")}%`;
   const digits = text.replace(/\D/g, "");
   const phoneLike = digits.length >= 4 ? `%${digits}%` : "__no_phone__";
-  const id = /^#?\d+$/.test(text) ? Number(text.replace("#", "")) : -1;
+  const id = idSearch(text);
   const [requests, customers, technicians, payments, payouts] = await Promise.all([
     rows(pool, `SELECT sr.id, sr.status, sr.service_type, sr.vehicle_type, sr.vehicle_model, sr.address, sr.created_at,
                        COALESCE(sr.final_price, sr.amount, sr.estimated_price) AS fare,
                        u.full_name AS customer_name, t.name AS technician_name
                 FROM service_requests sr LEFT JOIN users u ON u.id = sr.user_id LEFT JOIN technicians t ON t.id = sr.technician_id
-                WHERE sr.id = ? OR LOWER(COALESCE(u.full_name, '')) LIKE ? OR REPLACE(COALESCE(sr.contact_phone, ''), ' ', '') LIKE ?
+                WHERE sr.id LIKE ? OR LOWER(COALESCE(u.full_name, '')) LIKE ? OR REPLACE(COALESCE(sr.contact_phone, ''), ' ', '') LIKE ?
                    OR REPLACE(COALESCE(u.phone, ''), ' ', '') LIKE ? OR LOWER(COALESCE(t.name, '')) LIKE ?
-                ORDER BY sr.created_at DESC LIMIT 6`, [id, like, phoneLike, phoneLike, like]),
+                ORDER BY (sr.id LIKE ?) DESC, sr.created_at DESC LIMIT 6`, [id, like, phoneLike, phoneLike, like, id]),
     rows(pool, `SELECT u.id, u.full_name, u.email, u.phone, u.created_at, u.subscription,
                        (SELECT COUNT(*) FROM service_requests sr WHERE sr.user_id = u.id) AS requests
-                FROM users u WHERE u.id = ? OR LOWER(COALESCE(u.full_name, '')) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ?
+                FROM users u WHERE u.id LIKE ? OR LOWER(COALESCE(u.full_name, '')) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ?
                    OR REPLACE(COALESCE(u.phone, ''), ' ', '') LIKE ? ORDER BY u.created_at DESC LIMIT 5`, [id, like, like, phoneLike]),
     rows(pool, `SELECT id, name, proprietor_name, phone, status, is_active, current_job_id, service_type FROM technicians
-                WHERE id = ? OR LOWER(COALESCE(name, '')) LIKE ? OR LOWER(COALESCE(proprietor_name, '')) LIKE ?
+                WHERE id LIKE ? OR LOWER(COALESCE(name, '')) LIKE ? OR LOWER(COALESCE(proprietor_name, '')) LIKE ?
                    OR REPLACE(COALESCE(phone, ''), ' ', '') LIKE ? OR LOWER(COALESCE(email, '')) LIKE ? LIMIT 5`, [id, like, like, phoneLike, like]),
     rows(pool, `SELECT p.id, p.service_request_id, p.payment_method, p.status, p.amount, p.razorpay_payment_id, p.razorpay_order_id, p.created_at
-                FROM payments p WHERE p.id = ? OR p.service_request_id = ? OR LOWER(COALESCE(p.razorpay_payment_id, '')) LIKE ?
+                FROM payments p WHERE p.id LIKE ? OR p.service_request_id LIKE ? OR LOWER(COALESCE(p.razorpay_payment_id, '')) LIKE ?
                    OR LOWER(COALESCE(p.razorpay_order_id, '')) LIKE ? ORDER BY p.created_at DESC LIMIT 5`, [id, id, like, like]),
     rows(pool, `SELECT p.id, p.technician_id, p.amount, p.status, p.external_reference, p.destination_reference, p.processed_at, t.name AS technician_name
                 FROM payouts p LEFT JOIN technicians t ON t.id = p.technician_id
@@ -254,9 +254,9 @@ export async function listRequests({ pool, query = {}, now = Date.now() }) {
     const text = String(query.search).trim();
     const like = `%${text.toLowerCase()}%`;
     const digits = text.replace(/\D/g, "");
-    where.push(`(CAST(sr.id AS CHAR) = ? OR LOWER(COALESCE(u.full_name, '')) LIKE ? OR LOWER(COALESCE(t.name, '')) LIKE ?
+    where.push(`(sr.id LIKE ? OR LOWER(COALESCE(u.full_name, '')) LIKE ? OR LOWER(COALESCE(t.name, '')) LIKE ?
                  OR LOWER(COALESCE(sr.address, '')) LIKE ? OR (? <> '' AND REPLACE(COALESCE(sr.contact_phone, u.phone, ''), ' ', '') LIKE ?))`);
-    params.push(text.replace("#", ""), like, like, like, digits, `%${digits}%`);
+    params.push(idSearch(text), like, like, like, digits, `%${digits}%`);
   }
   const base = await rows(pool, `SELECT sr.id, sr.status, sr.service_type, sr.vehicle_type, sr.vehicle_model, sr.vehicle_brand, sr.address, sr.drop_address,
          sr.created_at, sr.completed_at, sr.payment_status, sr.payment_method AS request_payment_method,
@@ -411,7 +411,7 @@ export async function listTechnicians({ pool, query = {}, now = Date.now() }) {
     offline: (row) => row.now.state === "offline", hidden: (row) => row.hidden, needs_look: needsLook,
   };
   const tab = tabs[query.tab] ? query.tab : "all";
-  const text = lower(query.search);
+  const text = lower(query.search).replace(/^#/, "");
   const domains = (row) => new Set(row.services.map(domainOf));
   const matches = {
     text: (row) => !text || [row.name, row.owner, row.phoneMasked, row.area, row.place.area, row.place.district, String(row.id)].some((value) => lower(value).includes(text)),
@@ -574,7 +574,7 @@ export async function listCustomers({ pool, query = {}, now = Date.now(), covera
   const inJoined = (row) => !joined || (joined === "asked" ? row.requests > 0 : (toMs(row.joinedAt) ?? -Infinity) >= joinedSince[joined]);
   const inArea = (place) => !area || (area === "unknown" ? !place : place?.ref === area);
 
-  const text = lower(query.search);
+  const text = lower(query.search).replace(/^#/, "");
   const digits = text.replace(/\D/g, "");
   const found = (row) => !text || [row.name, row.email, String(row.id)].some((value) => lower(value).includes(text))
     || (digits.length >= 4 && phones.get(String(row.id))?.includes(digits));
@@ -582,7 +582,7 @@ export async function listCustomers({ pool, query = {}, now = Date.now(), covera
   const people = new Map(list.map((row) => [String(row.id), row]));
   const missedRows = missed.filter(({ row, place }) => {
     const who = people.get(String(row.user_id));
-    return inArea(place) && (!who || inJoined(who)) && (!text || String(row.id) === text || (who && found(who)));
+    return inArea(place) && (!who || inJoined(who)) && (!text || [String(row.id), shortId(row.id).toLowerCase()].includes(text) || (who && found(who)));
   });
 
   const monthStart = now - 30 * DAY;
@@ -861,7 +861,7 @@ export async function listAudit({ pool, query = {}, now = Date.now() }) {
     const plain = String(type || "").replace(/^adminExtended\.[a-z]+\./i, "");
     return Object.entries(AUDIT_GROUPS).find(([, types]) => types.includes(plain))?.[0] || "other";
   };
-  const text = lower(query.search);
+  const text = lower(query.search).replace(/^#/, "");
   const enriched = list.map((row) => ({
     id: row.id, by: row.admin_id || "admin", type: String(row.action_type || "").replace(/^adminExtended\.[a-z]+\./i, ""), group: groupOf(row.action_type),
     targetType: row.target_type || null, targetId: row.target_id ?? null, metadata: parseJson(row.metadata, null), at: iso(row.created_at),

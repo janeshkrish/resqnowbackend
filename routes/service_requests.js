@@ -1,4 +1,4 @@
-import { recordId, isRecordId } from "../models/identifiers.js";
+import { recordId, isRecordId, shortId } from "../models/identifiers.js";
 import { findCompletedServiceSettlement, settlementConflict } from "../services/servicePaymentSettlement.js";
 
 import express from "express";
@@ -597,7 +597,7 @@ router.post("/", verifyUser, async (req, res) => {
         const requestUserName = String(
             req.body.contact_name ||
             requestUser.full_name ||
-            `User #${userId}`
+            `User #${shortId(userId)}`
         ).trim();
         const adminNotificationEmail = String(process.env.ADMIN_EMAIL || "").trim().toLowerCase();
         const dispatchTowingFields = towingQuote
@@ -622,7 +622,7 @@ router.post("/", verifyUser, async (req, res) => {
         if (adminNotificationEmail) {
             void sendEventEmail("ADMIN_NEW_USER_REQUEST", {
                 email: adminNotificationEmail,
-                requestId: String(newRequestId),
+                requestId: shortId(newRequestId),
                 serviceType: canonicalServiceType,
                 name: requestUserName,
                 userEmail: String(req.body.contact_email || requestUser.email || "").trim(),
@@ -634,9 +634,9 @@ router.post("/", verifyUser, async (req, res) => {
             if (adminNotificationEmail) {
                 void sendEventEmail("ADMIN_TECHNICIAN_ASSIGNED", {
                     email: adminNotificationEmail,
-                    requestId: String(newRequestId),
+                    requestId: shortId(newRequestId),
                     name: requestUserName,
-                    technicianName: selectedTechnician?.name || `Technician #${directTechnicianId}`,
+                    technicianName: selectedTechnician?.name || `Technician #${shortId(directTechnicianId)}`,
                 });
             }
         }
@@ -844,9 +844,9 @@ router.post("/:id/accept", verifyTechnician, async (req, res) => {
 
                 void sendEventEmail("ADMIN_TECHNICIAN_ASSIGNED", {
                     email: adminNotificationEmail,
-                    requestId: String(responseJob.id || requestId),
+                    requestId: shortId(responseJob.id || requestId),
                     name: assignedUserName || "Customer",
-                    technicianName: result?.technician?.name || `Technician #${technicianId}`,
+                    technicianName: result?.technician?.name || `Technician #${shortId(technicianId)}`,
                 });
             }
         }
@@ -1777,7 +1777,7 @@ router.get("/:id/invoice/pdf", verifyUser, async (req, res) => {
             return res.status(404).json({ error: "Invoice PDF not available" });
         }
 
-        const fileName = `invoice_${invoice.order_id || requestId}.pdf`;
+        const fileName = `invoice_${shortId(requestId)}.pdf`;
         res.setHeader("Content-Type", "application/pdf");
         res.setHeader("Content-Disposition", `inline; filename=\"${fileName}\"`);
         return res.send(invoice.invoice_pdf);

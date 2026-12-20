@@ -293,6 +293,25 @@ class NotificationService {
     }
   }
 
+  /** Who the job is for, so a technician's push names the customer instead of a request ID. */
+  async resolveCustomerName(requestId, pool) {
+    if (!pool || !requestId) return "";
+    try {
+      const [rows] = await pool.query(
+        `SELECT COALESCE(NULLIF(TRIM(sr.contact_name), ''), u.full_name) AS customer_name
+           FROM service_requests sr
+           LEFT JOIN users u ON u.id = sr.user_id
+          WHERE sr.id = ?
+          LIMIT 1`,
+        [requestId]
+      );
+      return normalizeText(rows?.[0]?.customer_name);
+    } catch (error) {
+      console.warn(`[NotificationService] Customer name unavailable for request ${requestId}:`, error?.message || error);
+      return "";
+    }
+  }
+
   /** False only when the customer switched trip alerts off. A failed lookup still sends. */
   async customerWantsTripAlerts(userId, pool) {
     if (!pool || !userId) return true;
@@ -383,9 +402,7 @@ class NotificationService {
 
     if (userType === "technician" && event === "job:revoked") {
       const requestId = normalizeText(data?.requestId || data?.jobId || data?.id);
-      const body = requestId
-        ? `Job #${requestId} has already been taken by another technician.`
-        : "This job has already been taken by another technician.";
+      const body = "This job has already been taken by another technician.";
       const dashboardPath = "/technician/dashboard";
       const dashboardLink = frontendBaseUrl ? `${frontendBaseUrl}${dashboardPath}` : undefined;
 
@@ -444,12 +461,11 @@ class NotificationService {
       if (status !== "cancelled") return null;
 
       const requestId = normalizeText(data?.requestId || data?.id);
+      const customerName = await this.resolveCustomerName(requestId, pool);
       return {
         notification: {
           title: "Job Cancelled",
-          body: requestId
-            ? `Customer cancelled request #${requestId}.`
-            : "The assigned job was cancelled by the customer.",
+          body: customerName ? `The job for ${customerName} was cancelled.` : "Your assigned job was cancelled.",
         },
         data: stringifyDataPayload({
           event,
