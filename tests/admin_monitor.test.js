@@ -11,6 +11,7 @@ import {
 import {
   buildTimeline,
   getLiveRequests,
+  getRequestMonitor,
   getTechnicianJobs,
   getTechnicianRecord,
   getTechnicianReviews,
@@ -190,6 +191,58 @@ test('the live list: phase, minutes from the shared ETA, last seen, alerts, offe
   assert.deepEqual(result.kpis, {
     live: 3, finding: 1, needsAttention: 1, acceptSecondsToday: 34, arrivalMinutesToday: 11, arrivalsMeasuredToday: 2, completedToday: 46,
   });
+});
+
+test('a fleet job shows its driver and truck, and only that driver’s own position and minutes', async () => {
+  const sent = ago(5);
+  const trips = [{ id: 'trip-2', request_id: 5502, status: 'active', created_at: sent, driver_name: 'Kumar S', driver_phone: '9876500013', vehicle_number: 'TN37TR1002' }];
+  const fleetRoutes = (tripRows, status = 'on-the-way') => {
+    const routes = liveRoutes();
+    const rows = routes[0][1].map((row) => ({ ...row, technician_fleet_dispatch: row.id === 5502 ? 1 : 0, ...(row.id === 5502 ? { status, technician_name: 'Sri Murugan Towing', technician_phone: '9876500000' } : {}) }));
+    return [
+      [/WHERE sr\.id = \? LIMIT 1/, [rows[0]]],
+      [routes[0][0], rows],
+      [/FROM fleet_trips ft/, (params) => { assert.deepEqual(params, [5502], 'only fleet jobs are looked up'); return tripRows; }],
+      [/FROM technician_location_history h/, (params) => [
+        // The last stored point of #5502 is from before this driver was sent.
+        { service_request_id: 5502, latitude: 10.9, longitude: 76.8, recorded_at: ago(9), speed_mps: 0, heading_degrees: 0 },
+        { service_request_id: 5499, latitude: 11.0, longitude: 76.93, recorded_at: ago(4), speed_mps: 0, heading_degrees: 90 },
+      ].filter((row) => params.includes(row.service_request_id))],
+      ...routes.slice(1),
+      [/FROM request_timeline WHERE request_id = \?|WHERE o\.service_request_id = \?|FROM job_monitoring_alerts WHERE service_request_id = \?|FROM admin_actions_log|FROM technician_location_history WHERE/, []],
+      [/COUNT\(\*\) AS n FROM service_requests/, [{ n: 1 }]],
+    ];
+  };
+  const runtime = (fleetTripId, etaMinutesAgo) => ({
+    store: { getForRequest: async (techId, reqId) => (reqId === '5502' ? { lat: 11.005, lng: 76.93, fleetTripId, recordedAt: new Date(NOW - 8_000).toISOString() } : null) },
+    trafficEta: { readCachedEta: async (id) => (id === '5502' ? { etaSeconds: 360, distanceMeters: 2400, trafficAware: true, calculatedAt: ago(etaMinutesAgo).toISOString() } : null) },
+  });
+  const first = async (tripRows, live, status) => (await getLiveRequests({ pool: fakePool(fleetRoutes(tripRows, status)), runtime: live, now: NOW })).requests;
+
+  const [driven, solo] = await first(trips, runtime('trip-2', 1));
+  assert.deepEqual(driven.fleet, { company: 'Sri Murugan Towing', driverSent: true, driverName: 'Kumar S', vehicleNumber: 'TN37TR1002', sentAt: sent.toISOString() });
+  assert.deepEqual([driven.live.lat, driven.live.etaSeconds], [11.005, 360]);
+  assert.equal(solo.fleet, null);
+  assert.equal(solo.live.lat, 11.0);
+
+  // A second driver just took over: the first one's last point and minutes are not theirs.
+  const [replaced] = await first(trips, runtime('trip-1', 7));
+  assert.deepEqual([replaced.live.lat, replaced.live.lastSeenAt, replaced.live.etaSeconds, replaced.live.distanceKm], [null, null, null, null]);
+
+  // Accepted, nobody sent (or the link ran out): said plainly, with no position from the yard.
+  for (const none of [[], [{ ...trips[0], status: 'ended' }]]) {
+    const [waiting] = await first(none, runtime('trip-1', 1));
+    assert.deepEqual([waiting.fleet.driverSent, waiting.fleet.driverName, waiting.live.lat, waiting.live.etaSeconds], [false, null, null, null]);
+  }
+
+  // Once the job is over its last driver stays on it; a finished job with no link is just the owner's.
+  assert.equal((await first([{ ...trips[0], status: 'ended' }], null, 'payment_pending'))[0].fleet.driverName, 'Kumar S');
+  assert.equal((await first([], null, 'payment_pending'))[0].fleet, null);
+
+  // The list carries no driver phone; the opened job does.
+  assert.equal('driverPhone' in driven.fleet, false);
+  const opened = await getRequestMonitor({ pool: fakePool(fleetRoutes(trips)), requestId: 5502, runtime: runtime('trip-2', 1), now: NOW });
+  assert.deepEqual([opened.fleet.driverPhone, opened.fleet.driverPhoneMasked, opened.technician.phone], ['9876500013', '+91 98••• ••013', '9876500000']);
 });
 
 test('the timeline merges recorded events, offers, alerts and stored times, newest first', () => {

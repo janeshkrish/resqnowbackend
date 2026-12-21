@@ -109,14 +109,60 @@ function latestBy(rows, key) {
   return map;
 }
 
-/** Last known technician position for a request: the live store first, history second. */
-async function livePositions(pool, rows, runtime) {
+const RUNNING_PHASES = ["accepted", "on_the_way", "arrived", "working", "towing"];
+const isFleetRow = (row) => Boolean(row.technician_id) && Number(row.technician_fleet_dispatch) === 1;
+
+/**
+ * Fleet jobs are done by a driver on a link: who they are, their truck, and since when. While a job
+ * runs only the link in force counts; once the job is over, its last driver is kept.
+ */
+async function loadFleetTrips(pool, rows) {
+  const result = new Map();
+  const fleetRows = rows.filter(isFleetRow);
+  if (!fleetRows.length) return result;
+  let trips;
+  try {
+    [trips] = await pool.query(
+      `SELECT ft.id, ft.request_id, ft.status, ft.created_at,
+              m.name AS driver_name, m.phone AS driver_phone, v.vehicle_number
+       FROM fleet_trips ft
+       JOIN service_requests sr ON sr.id = ft.request_id AND sr.technician_id = ft.technician_id
+       LEFT JOIN technician_team_members m ON m.id = ft.member_id
+       LEFT JOIN technician_fleet_vehicles v ON v.id = ft.vehicle_id
+       WHERE ft.status IN ('active', 'ended') AND ft.request_id IN (${placeholders(fleetRows)})
+       ORDER BY ft.created_at ASC`,
+      fleetRows.map((row) => row.id)
+    );
+  } catch (error) {
+    // Before the fleet tables exist there are no driver trips.
+    if (error?.code === "ER_NO_SUCH_TABLE") return result;
+    throw error;
+  }
+  const running = new Set(fleetRows.filter((row) => RUNNING_PHASES.includes(phaseOf(row.status))).map((row) => String(row.id)));
+  for (const trip of trips) {
+    const key = String(trip.request_id);
+    if (trip.status === "active" || !running.has(key)) result.set(key, trip);
+  }
+  return result;
+}
+
+/** True when a time belongs to this driver, not to whoever had the job before them. */
+const sinceTripStart = (trip, at) => Boolean(trip && at) && new Date(at).getTime() >= new Date(trip.created_at).getTime();
+
+/**
+ * Last known position for a request: the live store first, history second. On a fleet job that is
+ * the driver's phone since they were sent, never the owner's yard or the driver before them.
+ */
+async function livePositions(pool, rows, runtime, trips) {
   const result = new Map();
   const store = runtime?.store;
   await Promise.all(rows.map(async (row) => {
     if (!row.technician_id || !store || typeof store.getForRequest !== "function") return;
+    const trip = trips.get(String(row.id));
+    if (isFleetRow(row) && !trip) return;
     try {
       const snap = await store.getForRequest(String(row.technician_id), String(row.id));
+      if (isFleetRow(row) && String(snap?.fleetTripId ?? "") !== String(trip.id)) return;
       if (snap && toNumber(snap.lat) != null && toNumber(snap.lng) != null) {
         result.set(String(row.id), {
           lat: Number(snap.lat), lng: Number(snap.lng),
@@ -129,7 +175,10 @@ async function livePositions(pool, rows, runtime) {
       // The store is optional here; history below covers it.
     }
   }));
-  const missing = rows.filter((row) => row.technician_id && !result.has(String(row.id))).map((row) => row.id);
+  const fleetIds = new Set(rows.filter(isFleetRow).map((row) => String(row.id)));
+  const missing = rows
+    .filter((row) => row.technician_id && !result.has(String(row.id)) && (!isFleetRow(row) || trips.has(String(row.id))))
+    .map((row) => row.id);
   if (missing.length) {
     const [hist] = await pool.query(
       `SELECT h.service_request_id, h.latitude, h.longitude, h.recorded_at, h.speed_mps, h.heading_degrees
@@ -139,6 +188,8 @@ async function livePositions(pool, rows, runtime) {
       missing
     );
     for (const h of hist) {
+      const key = String(h.service_request_id);
+      if (fleetIds.has(key) && !sinceTripStart(trips.get(key), h.recorded_at)) continue;
       result.set(String(h.service_request_id), {
         lat: Number(h.latitude), lng: Number(h.longitude), at: toIso(h.recorded_at),
         speedMps: toNumber(h.speed_mps), heading: toNumber(h.heading_degrees), source: "history",
@@ -184,6 +235,20 @@ function liveFields(row, position, eta, now) {
   };
 }
 
+/** The driver on a fleet job. Null for everyone else, and until the owner has accepted. */
+function fleetFields(row, trip, phase) {
+  if (!isFleetRow(row) || phase === "finding" || phase === "offered") return null;
+  // A finished job with no link was done by the owner, or before drivers were sent this way.
+  if (!trip && !RUNNING_PHASES.includes(phase)) return null;
+  return {
+    company: row.technician_name || null,
+    driverSent: Boolean(trip),
+    driverName: trip ? trip.driver_name || "Driver" : null,
+    vehicleNumber: trip?.vehicle_number || null,
+    sentAt: toIso(trip?.created_at),
+  };
+}
+
 const ALERT_LEVEL = { high: 3, critical: 3, medium: 2, low: 1 };
 
 function summarise(row, extras, now) {
@@ -196,8 +261,10 @@ function summarise(row, extras, now) {
     .map((a) => ({ code: a.reason_code, text: a.reason_text, level: String(a.risk_level || "medium").toLowerCase(), since: toIso(a.first_detected_at), etaMinutes: toNumber(a.eta_minutes) }))
     .sort((a, b) => (ALERT_LEVEL[b.level] || 0) - (ALERT_LEVEL[a.level] || 0));
   const offers = extras.offers.get(String(row.id)) || { sent: 0, declined: 0, expired: 0, pending: 0, accepted: 0 };
-  const live = row.technician_id && ["accepted", "on_the_way", "arrived", "working", "towing"].includes(phase)
-    ? liveFields(row, extras.positions.get(String(row.id)), extras.etas.get(String(row.id)), now)
+  const trip = extras.trips.get(String(row.id));
+  const eta = extras.etas.get(String(row.id));
+  const live = row.technician_id && RUNNING_PHASES.includes(phase)
+    ? liveFields(row, extras.positions.get(String(row.id)), isFleetRow(row) && !sinceTripStart(trip, eta?.calculatedAt) ? null : eta, now)
     : null;
   const promisedAt = acceptedMeta.promisedAt || toIso(row.sla_deadline);
   return {
@@ -214,6 +281,7 @@ function summarise(row, extras, now) {
     technician: row.technician_id
       ? { id: recordId(row.technician_id), name: row.technician_name || `Technician #${shortId(row.technician_id)}`, rating: toNumber(row.technician_rating), serviceType: row.technician_service_type || null }
       : null,
+    fleet: fleetFields(row, trip, phase),
     address: row.address || null,
     location: { lat: toNumber(row.location_lat), lng: toNumber(row.location_lng) },
     drop: row.drop_latitude == null ? null : { lat: toNumber(row.drop_latitude), lng: toNumber(row.drop_longitude), address: row.drop_address || null },
@@ -234,7 +302,7 @@ function summarise(row, extras, now) {
 
 async function loadExtras(pool, rows, runtime) {
   const ids = rows.map((r) => r.id);
-  const empty = { accepted: new Map(), arrived: new Map(), alerts: new Map(), offers: new Map(), positions: new Map(), etas: new Map() };
+  const empty = { accepted: new Map(), arrived: new Map(), alerts: new Map(), offers: new Map(), positions: new Map(), etas: new Map(), trips: new Map() };
   if (!ids.length) return empty;
   const [timeline] = await pool.query(
     `SELECT request_id, event_type, metadata, created_at FROM request_timeline
@@ -268,7 +336,8 @@ async function loadExtras(pool, rows, runtime) {
     const key = String(a.service_request_id);
     alertMap.set(key, [...(alertMap.get(key) || []), a]);
   }
-  const [positions, etas] = await Promise.all([livePositions(pool, rows, runtime), cachedEtas(rows, runtime)]);
+  const trips = await loadFleetTrips(pool, rows);
+  const [positions, etas] = await Promise.all([livePositions(pool, rows, runtime, trips), cachedEtas(rows, runtime)]);
   return {
     accepted: latestBy(timeline.filter((t) => t.event_type === "accepted"), "request_id"),
     arrived: latestBy(timeline.filter((t) => t.event_type === "arrived"), "request_id"),
@@ -276,6 +345,7 @@ async function loadExtras(pool, rows, runtime) {
     offers: offerMap,
     positions,
     etas,
+    trips,
   };
 }
 
@@ -286,7 +356,8 @@ const REQUEST_COLUMNS = `
   sr.created_at, sr.updated_at, sr.accepted_time, sr.started_at, sr.start_time, sr.completed_at, sr.cancelled_at,
   sr.cancellation_reason, sr.sla_deadline, sr.route_distance_km, sr.pricing_breakdown_json,
   u.full_name AS user_name, u.phone AS user_phone,
-  t.name AS technician_name, t.rating AS technician_rating, t.service_type AS technician_service_type`;
+  t.name AS technician_name, t.rating AS technician_rating, t.service_type AS technician_service_type,
+  t.fleet_dispatch AS technician_fleet_dispatch`;
 
 /** GET /api/admin/monitor/live — every live request with its live line, and today's numbers. */
 export async function getLiveRequests({ pool, runtime = null, now = Date.now() }) {
@@ -416,8 +487,10 @@ export async function getRequestMonitor({ pool, requestId, runtime = null, now =
     pool.query(`SELECT latitude, longitude, recorded_at FROM technician_location_history WHERE service_request_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 300`, [requestId]),
     row.user_id == null ? Promise.resolve([[{ n: 0 }]]) : pool.query(`SELECT COUNT(*) AS n FROM service_requests WHERE user_id = ? AND (created_at < ? OR (created_at = ? AND id <= ?))`, [row.user_id, row.created_at, row.created_at, requestId]),
   ]);
+  const driverPhone = extras.trips.get(String(row.id))?.driver_phone || null;
   return {
     ...summary,
+    fleet: summary.fleet ? { ...summary.fleet, driverPhone, driverPhoneMasked: maskPhone(driverPhone) } : null,
     customer: { ...summary.customer, phone: row.contact_phone || row.user_phone || null, requestNumber: Number(customerCount?.[0]?.n || 0) || null },
     technician: summary.technician
       ? { ...summary.technician, phone: row.technician_phone || null, phoneMasked: maskPhone(row.technician_phone), jobsCompleted: toNumber(row.technician_jobs) }
