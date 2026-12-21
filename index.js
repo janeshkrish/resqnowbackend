@@ -70,6 +70,8 @@ import { mountCredentialSessions } from './middleware/credentialSessions.js';
 import { createPasswordRecoveryRouter } from './routes/passwordRecovery.js';
 import { ensurePasswordRecoverySchema } from './models/recoverySchema.js';
 import { ensurePasswordHelpSchema } from './models/passwordHelpSchema.js';
+import { ensureJoinRequestSchema } from './models/joinRequestSchema.js';
+import { createTechnicianJoinRouter } from './routes/technicianJoin.js';
 import { ensureFleetTripsSchema } from './models/fleetTripsSchema.js';
 import { createFleetDriverRouter, createFleetOwnerRouter } from './routes/fleetTrips.js';
 import { sweepFleetTrips } from './services/fleetTrips.js';
@@ -216,6 +218,7 @@ async function bootstrapDatabase() {
 
   await ensurePasswordRecoverySchema(await getPool());
   await ensurePasswordHelpSchema({ getPool });
+  await ensureJoinRequestSchema({ getPool });
   // Before availability is reconciled: it reads the fleet switch.
   await ensureFleetTripsSchema({ getPool });
   await ensureGoogleLoginSchema(await getPool());
@@ -303,6 +306,7 @@ function createApp() {
   // Route mounts
   // Before the technicians router: its admin "/:id" routes would otherwise take "/fleet".
   app.use("/api/technicians/fleet", createFleetOwnerRouter());
+  app.use("/api/technicians/join", createTechnicianJoinRouter());
   app.use("/api/public/fleet-trips", createFleetDriverRouter());
   app.use("/api/technicians", techniciansRouter);
   app.use("/api/technician", techniciansRouter);

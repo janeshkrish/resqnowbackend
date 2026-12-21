@@ -67,6 +67,7 @@ import {
   markTechnicianLogout,
 } from "../services/technicianActivityService.js";
 import { sendEventEmail } from "../utils/eventEmail.js";
+import { technicianJoinRequests } from "../services/joinRequestsDefault.js";
 import { ensureCoverageSchema } from "../models/coverageSchema.js";
 import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
@@ -1286,6 +1287,7 @@ router.post("/register", async (req, res) => {
     const insertedId = await insertTechnicianSignup(registrationConnection, req.body, credentials);
     await registrationConnection.commit();
     registrationCommitted = true;
+    void technicianJoinRequests.applied(phone);
 
     // Notification Logic
     const title = "New Technician Application";
@@ -2851,6 +2853,7 @@ router.post("/create", verifyAdmin, async (req, res) => {
     const id = await insertTechnicianSignup(creationConnection, req.body, credentials);
     await creationConnection.commit();
     creationCommitted = true;
+    void technicianJoinRequests.applied(phone);
 
     const trimmedName = String(name || "").trim();
     const approveNow = String(req.body.status || "").toLowerCase() === "approved";

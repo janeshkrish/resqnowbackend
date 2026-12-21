@@ -10,6 +10,7 @@ import * as portal from "../services/adminPortalService.js";
 import { coverage as defaultCoverage } from "../services/coverage/index.js";
 import { createAppAnalyticsAdminRouter } from './appAnalytics.js';
 import { technicianPasswordHelp } from "../services/passwordHelpDefault.js";
+import { technicianJoinRequests } from "../services/joinRequestsDefault.js";
 
 // Reads for the redesigned admin portal. Every action (assign, refund, approve, pay out…) keeps
 // using the existing admin endpoints; this router only adds the views those endpoints lacked.
@@ -20,6 +21,7 @@ export function createAdminPortalRouter({
   now = () => Date.now(),
   coverage = defaultCoverage,
   passwordHelp = technicianPasswordHelp,
+  joinRequests = technicianJoinRequests,
 } = {}) {
   const router = Router();
   router.use(guard);
@@ -85,6 +87,10 @@ export function createAdminPortalRouter({
     passwordHelp.close({ id: requestId(req), reason: String(req.body?.reason || ""), ...who(req) })));
   router.post("/technicians/:id/temporary-password", act("technicianTemporaryPassword", (req) =>
     passwordHelp.giveTemporaryPassword({ technicianId: requestId(req), checked: req.body?.checked === true, ...who(req) })));
+  // People who left their details on the sign-up page. They stand in Applications beside the full forms.
+  router.get("/join-requests", act("joinRequests", () => joinRequests.list()));
+  router.post("/join-requests/:id/decision", act("joinDecision", (req) =>
+    joinRequests.decide({ id: requestId(req), decision: String(req.body?.decision || ""), note: req.body?.note, by: req.adminEmail || null })));
   router.get("/reports", read("reports", (pool, req) => portal.getReports({ pool, days: req.query.days, now: now() })));
   router.get("/services/stats", read("serviceStats", (pool) => portal.getServiceStats({ pool, now: now() })));
   router.get("/prices/medians", read("priceMedians", (pool) => portal.getPriceMedians({ pool })));

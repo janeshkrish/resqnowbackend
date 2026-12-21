@@ -6,6 +6,7 @@ import { istDayStart, istHour, istWeekday } from "./istTime.js";
 import { loadBases } from "./coverage/bases.js";
 import { NOT_SET, baseOf, loadPlaceBook } from "./coverage/places.js";
 import { distanceKm, toPoint } from "./coverage/geo.js";
+import { waitingJoinRequests } from "./technicianJoinRequests.js";
 
 // What the redesigned admin portal reads: Today, search, the request / technician / customer lists,
 // reports and the smaller lookups. Every number comes from the database; nothing is invented.
@@ -58,7 +59,7 @@ async function rows(pool, sql, params = []) {
 
 /** Counts for the side bar: live jobs, open alerts, waiting applications, payout requests and open complaints. */
 export async function getNavCounts({ pool }) {
-  const [live, alerts, applications, payouts, complaints, prospects, passwordRequests] = await Promise.all([
+  const [live, alerts, applications, payouts, complaints, prospects, passwordRequests, joining] = await Promise.all([
     rows(pool, `SELECT COUNT(*) AS n FROM service_requests WHERE LOWER(COALESCE(status, '')) IN (${placeholders(ACTIVE_STATUSES)})`, ACTIVE_STATUSES),
     rows(pool, "SELECT COUNT(*) AS n FROM job_monitoring_alerts WHERE is_active = 1"),
     rows(pool, "SELECT COUNT(*) AS n FROM technicians WHERE LOWER(COALESCE(status, 'pending')) = 'pending'"),
@@ -66,9 +67,10 @@ export async function getNavCounts({ pool }) {
     rows(pool, "SELECT COUNT(*) AS n FROM admin_complaints WHERE LOWER(COALESCE(status, 'open')) <> 'resolved'"),
     rows(pool, "SELECT COUNT(*) AS n FROM technician_prospects WHERE stage NOT IN ('joined', 'no', 'dnc')"),
     rows(pool, "SELECT COUNT(*) AS n FROM technician_password_requests WHERE status = 'open'"),
+    waitingJoinRequests(pool),
   ]);
   return {
-    live: num(live[0]?.n), alerts: num(alerts[0]?.n), applications: num(applications[0]?.n),
+    live: num(live[0]?.n), alerts: num(alerts[0]?.n), applications: num(applications[0]?.n) + joining.count,
     payouts: num(payouts[0]?.n), complaints: num(complaints[0]?.n), prospects: num(prospects[0]?.n),
     passwordRequests: num(passwordRequests[0]?.n),
   };
@@ -79,7 +81,7 @@ export async function getToday({ pool, now = Date.now() }) {
   const dayStart = istDayStart(now);
   const weekAgo = dayStart - 7 * DAY;
   const sinceDayStart = now - dayStart;
-  const [requests, payments, payouts, dues, technicians, alerts, pending, complaints] = await Promise.all([
+  const [requests, payments, payouts, dues, technicians, alerts, pending, complaints, joining] = await Promise.all([
     rows(pool, "SELECT id, status, service_type, created_at, completed_at, updated_at FROM service_requests WHERE created_at >= ?", [new Date(weekAgo)]),
     rows(pool, "SELECT payment_method, status, amount, technician_amount, created_at FROM payments WHERE created_at >= ?", [new Date(dayStart)]),
     rows(pool, `SELECT w.amount, w.created_at, t.name FROM withdrawal_requests w LEFT JOIN technicians t ON t.id = w.technician_id
@@ -96,6 +98,7 @@ export async function getToday({ pool, now = Date.now() }) {
                 WHERE a.is_active = 1 ORDER BY a.first_detected_at ASC LIMIT 20`),
     rows(pool, "SELECT id, name, created_at FROM technicians WHERE LOWER(COALESCE(status, 'pending')) = 'pending' ORDER BY created_at ASC"),
     rows(pool, "SELECT id, title, status, created_at FROM admin_complaints WHERE LOWER(COALESCE(status, 'open')) <> 'resolved' ORDER BY created_at DESC"),
+    waitingJoinRequests(pool),
   ]);
 
   const hours = Array.from({ length: 24 }, () => 0);
@@ -138,7 +141,8 @@ export async function getToday({ pool, now = Date.now() }) {
     return lat == null || lng == null ? null : { lat, lng };
   };
 
-  const oldestPending = pending[0];
+  const applicants = [pending[0] ? { id: pending[0].id, name: pending[0].name, since: iso(pending[0].created_at) } : null, joining.oldest].filter(Boolean);
+  const oldestApplicant = applicants.sort((a, b) => (toMs(a.since) ?? 0) - (toMs(b.since) ?? 0))[0] || null;
   const openOld = complaints.filter((row) => now - (toMs(row.created_at) ?? now) > DAY).length;
   return {
     generatedAt: new Date(now).toISOString(),
@@ -164,7 +168,7 @@ export async function getToday({ pool, now = Date.now() }) {
         requestId: row.service_request_id, code: row.reason_code, text: row.reason_text, level: row.risk_level,
         since: iso(row.first_detected_at), service: row.service_type, customer: row.customer_name || null, technician: row.technician_name || null,
       })),
-      applications: { count: pending.length, oldest: oldestPending ? { id: oldestPending.id, name: oldestPending.name, since: iso(oldestPending.created_at) } : null },
+      applications: { count: pending.length + joining.count, oldest: oldestApplicant },
       payouts: { count: payouts.length, amount: sum(payouts, "amount"), names: payouts.map((row) => row.name).filter(Boolean).slice(0, 3) },
       complaints: { count: complaints.length, olderThanDay: openOld, latest: complaints[0] ? { id: complaints[0].id, title: complaints[0].title } : null },
     },

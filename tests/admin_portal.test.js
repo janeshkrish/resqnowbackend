@@ -48,8 +48,9 @@ test("side bar counts come from live jobs, open alerts, applications, payout req
     [/FROM admin_complaints/, [{ n: 5 }]],
     [/FROM technician_prospects/, [{ n: 6 }]],
     [/FROM technician_password_requests WHERE status = 'open'/, [{ n: 7 }]],
+    [/FROM technician_join_requests WHERE status = 'waiting'/, [{ id: "join-1", name: "Senthil", asked_at: "2026-10-14T09:00:00.000Z" }]],
   ]);
-  assert.deepEqual(await getNavCounts({ pool }), { live: 8, alerts: 2, applications: 4, payouts: 3, complaints: 5, prospects: 6, passwordRequests: 7 });
+  assert.deepEqual(await getNavCounts({ pool }), { live: 8, alerts: 2, applications: 5, payouts: 3, complaints: 5, prospects: 6, passwordRequests: 7 });
 });
 
 test("a table the database does not have yet counts as nothing, other errors still fail", async () => {
@@ -62,6 +63,7 @@ test("a table the database does not have yet counts as nothing, other errors sti
 test("Today buckets requests by Indian hour, compares with last week and splits the money", async () => {
   const weekAgo = DAY_START - 7 * 86_400_000;
   const pool = fakePool([
+    [/FROM technician_join_requests WHERE status = 'waiting'/, [{ id: "join-1", name: "Senthil", asked_at: at(NOW - 60_000) }]],
     [/FROM service_requests WHERE created_at/, [
       { id: 1, status: "completed", service_type: "car-towing", created_at: today(9, 10), completed_at: today(10) },
       { id: 2, status: "on-the-way", service_type: "flat-tire", created_at: today(16, 30) },
@@ -104,6 +106,7 @@ test("Today buckets requests by Indian hour, compares with last week and splits 
   assert.deepEqual(result.technicians.freePositions, [{ id: 2, name: "Murugan", position: { lat: 11.01, lng: 76.95 } }]);
   assert.equal(result.needs.alerts[0].requestId, 5499);
   assert.equal(result.needs.applications.oldest.name, "MK Tyre Works");
+  assert.equal(result.needs.applications.count, 2, "a full form and a short sign-up request both wait in Applications");
   assert.deepEqual(result.needs.payouts.names, ["Selvam R", "Vijay P"]);
   assert.equal(result.needs.complaints.olderThanDay, 1);
   assert.deepEqual(result.serviceMix.map((row) => row.service).sort(), ["battery", "flat-tire", "towing"]);

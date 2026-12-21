@@ -10,6 +10,7 @@ import { signAdminToken, verifyAdmin } from "../middleware/auth.js";
 import { adminEmail as configuredAdminEmail, checkAdminLogin } from "../services/adminCredentials.js";
 import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
 import { PHONE_TAKEN, isTechnicianPhoneTaken, loginPhone } from "../services/technicianLoginPhone.js";
+import { waitingJoinRequests } from "../services/technicianJoinRequests.js";
 import { getFrontendUrl } from "../config/network.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "../services/serviceNormalization.js";
 import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.js";
@@ -464,7 +465,7 @@ router.get("/notifications/count", async (_req, res) => {
     const unreadCount = Number(rows?.[0]?.count || 0);
 
     const [pendingRows] = await pool.query("SELECT COUNT(*) as count FROM technicians WHERE status = 'pending'");
-    const pendingApplications = Number(pendingRows?.[0]?.count || 0);
+    const pendingApplications = Number(pendingRows?.[0]?.count || 0) + (await waitingJoinRequests(pool)).count;
 
     return res.json({ count: unreadCount, pendingApplications });
   } catch (err) {

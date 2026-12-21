@@ -11,6 +11,7 @@ import * as recovery from "./recovery.js";
 import * as pageVisit from "./pageVisit.js";
 import * as coverage from "./coverage.js";
 import * as passwordHelp from "./passwordHelp.js";
+import * as joinRequests from "./joinRequests.js";
 
 export const TABLES = Object.freeze({
   ...identity,
@@ -26,4 +27,5 @@ export const TABLES = Object.freeze({
   ...pageVisit,
   ...coverage,
   ...passwordHelp,
+  ...joinRequests,
 });
