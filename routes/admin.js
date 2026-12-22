@@ -1674,6 +1674,9 @@ router.delete("/users/:id", async (req, res) => {
       );
     }
 
+    for (const table of ["voice_learning_conversations", "voice_learning_consents"]) {
+      await executeIfTableExists(conn, hasTable, table, `DELETE FROM ${table} WHERE user_id = ?`, [userId]);
+    }
     await (await import('../services/appAnalyticsStore.js')).deleteInstallationAccountLinks({connection:conn,kind:'user',accountId:userId});
     const [result] = await conn.execute("DELETE FROM users WHERE id = ?", [userId]);
     await conn.commit();

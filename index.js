@@ -71,6 +71,8 @@ import { createPasswordRecoveryRouter } from './routes/passwordRecovery.js';
 import { ensurePasswordRecoverySchema } from './models/recoverySchema.js';
 import { ensurePasswordHelpSchema } from './models/passwordHelpSchema.js';
 import { ensureJoinRequestSchema } from './models/joinRequestSchema.js';
+import { ensureVoiceLearningSchema } from './models/voiceLearningSchema.js';
+import { startVoiceLearningMaintenance } from './services/voiceLearning.js';
 import { createTechnicianJoinRouter } from './routes/technicianJoin.js';
 import { ensureFleetTripsSchema } from './models/fleetTripsSchema.js';
 import { createFleetDriverRouter, createFleetOwnerRouter } from './routes/fleetTrips.js';
@@ -219,6 +221,7 @@ async function bootstrapDatabase() {
   await ensurePasswordRecoverySchema(await getPool());
   await ensurePasswordHelpSchema({ getPool });
   await ensureJoinRequestSchema({ getPool });
+  await ensureVoiceLearningSchema({ getPool });
   // Before availability is reconciled: it reads the fleet switch.
   await ensureFleetTripsSchema({ getPool });
   await ensureGoogleLoginSchema(await getPool());
@@ -257,6 +260,7 @@ function createApp() {
   app.use('/api/page-visits', createPublicPageVisitsRouter());
   startPageVisitMaintenance();
   startRateLimitMaintenance();
+  startVoiceLearningMaintenance();
   app.use(express.json({ limit: "2mb" }));
   app.use(express.urlencoded({ extended: true }));
   // Requests may only send in uploaded files they own (#36).

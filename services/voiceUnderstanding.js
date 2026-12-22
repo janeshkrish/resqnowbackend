@@ -1,7 +1,8 @@
 // ResQNow-Thozhan's AI step. The app understands most sentences on the phone with its own word
 // lists; only the ones it can't fully read come here. A small Claude model turns the words into
 // the request form's own fields, and every value it returns is checked against the form's ids and
-// options before it goes back. Nothing the customer says is stored or logged.
+// options before it goes back. The words are not stored or logged here. What a
+// customer chose to share is saved separately (services/voiceLearning.js).
 
 import { createVoiceCapacity } from "./voiceCapacity.js";
 

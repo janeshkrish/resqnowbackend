@@ -1,6 +1,7 @@
 import express from "express";
 import rateLimit from "express-rate-limit";
 import { verifyUser } from "../middleware/auth.js";
+import { voiceLearning } from "../services/voiceLearning.js";
 import { createVoiceSpeech, sanitizeSpeech, speechConfig } from "../services/voiceSpeech.js";
 import { createVoiceUnderstanding, sanitizeVoiceContext, voiceConfig, voiceEnabledFor } from "../services/voiceUnderstanding.js";
 
@@ -8,7 +9,7 @@ import { createVoiceUnderstanding, sanitizeVoiceContext, voiceConfig, voiceEnabl
  * ResQNow-Thozhan: whether voice requests are on for this customer, the AI step for sentences the
  * app can't read alone, and its natural voice.
  */
-export function createVoiceRouter({ config = voiceConfig(), understanding = createVoiceUnderstanding(config), speech = createVoiceSpeech(speechConfig()), auth = verifyUser } = {}) {
+export function createVoiceRouter({ config = voiceConfig(), understanding = createVoiceUnderstanding(config), speech = createVoiceSpeech(speechConfig()), learning = voiceLearning, auth = verifyUser } = {}) {
   const router = express.Router();
 
   router.get("/status", auth, (req, res) => {
@@ -82,6 +83,32 @@ export function createVoiceRouter({ config = voiceConfig(), understanding = crea
       return res.status(error.status || 502).json({ error: "The natural voice is unavailable." });
     }
   });
+
+  // "Help Thozhan learn": the customer's choice, and what they agreed to share.
+  const learningLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => `voice-learning:${req.user?.userId ?? "anon"}`,
+    handler: (_req, res) => res.status(429).json({ error: "Too many requests. Try again in a minute." }),
+  });
+  const learn = (work) => async (req, res) => {
+    res.set("Cache-Control", "private, no-store");
+    try {
+      return res.json(await work(req.user?.userId ?? req.user?.id, req));
+    } catch (error) {
+      if (error.status) return res.status(error.status).json({ error: error.message });
+      // Never the words, only what went wrong.
+      console.error("[voice] learning failed:", error?.code || error?.name || "error");
+      return res.status(500).json({ error: "That didn’t work. Please try again." });
+    }
+  };
+  router.get("/learning", auth, learningLimiter, learn((user) => learning.status(user)));
+  router.put("/learning", auth, learningLimiter, learn((user, req) => learning.choose(user, req.body?.on, req.body?.policyVersion)));
+  router.delete("/learning/conversations", auth, learningLimiter, learn((user) => learning.forget(user)));
+  router.post("/learning/conversations", auth, learningLimiter, learn((user, req) => learning.save(user, req.body)));
+  router.post("/learning/conversations/:key/sent", auth, learningLimiter, learn((user, req) => learning.confirm(user, req.params.key, req.body)));
 
   return router;
 }
