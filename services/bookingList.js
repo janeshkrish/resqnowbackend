@@ -14,6 +14,8 @@ const DONE = `${STATUS} IN ('completed', 'paid')`;
 // The same rule as isPast in the app (src/lib/myRequests.ts): cancelled, or done and paid.
 const PAST = `(${CANCELLED} OR ${STATUS} = 'paid' OR (${STATUS} = 'completed' AND LOWER(COALESCE(payment_status, '')) IN ('completed', 'paid')))`;
 const SHOW = { past: PAST, "past-done": `(${PAST} AND NOT ${CANCELLED})`, done: DONE, cancelled: CANCELLED };
+// A job the technician turned down is not a cancelled one in their own list: it says "You said no", under All.
+const JOB_SHOW = { ...SHOW, cancelled: `${STATUS} IN ('cancelled', 'canceled')` };
 
 /** Which bookings one page holds. `column` is whose list it is: user_id or technician_id. */
 export async function bookingPage(pool, { column, owner, query = {} }) {
@@ -21,7 +23,8 @@ export async function bookingPage(pool, { column, owner, query = {} }) {
   const asked = Number.parseInt(query.limit, 10);
   const paged = Number.isInteger(asked);
   const limit = paged ? Math.min(MOST, Math.max(1, asked)) : WITHOUT_LIMIT;
-  const show = Object.hasOwn(SHOW, String(query.show)) ? SHOW[query.show] : null;
+  const parts = column === "technician_id" ? JOB_SHOW : SHOW;
+  const show = Object.hasOwn(parts, String(query.show)) ? parts[query.show] : null;
   const before = recordId(query.before);
   const first = !isRecordId(before);
 
@@ -39,7 +42,7 @@ export async function bookingPage(pool, { column, owner, query = {} }) {
       ? pool.query(`SELECT id FROM service_requests WHERE ${column} = ? AND NOT ${PAST} ORDER BY created_at DESC, id DESC LIMIT ${WITHOUT_LIMIT}`, [owner])
       : [[]],
     paged && first
-      ? pool.query(`SELECT COUNT(*) AS total, SUM(${PAST}) AS past, SUM(${DONE}) AS done, SUM(${CANCELLED}) AS cancelled FROM service_requests WHERE ${column} = ?`, [owner])
+      ? pool.query(`SELECT COUNT(*) AS total, SUM(${PAST}) AS past, SUM(${DONE}) AS done, SUM(${parts.cancelled}) AS cancelled FROM service_requests WHERE ${column} = ?`, [owner])
       : [[null]],
   ]);
   const ids = page.slice(0, limit).map((row) => String(row.id));

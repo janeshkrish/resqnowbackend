@@ -102,6 +102,15 @@ test("job history comes in pages, each part of it too", run, async () => {
   assert.deepEqual(new Set(all.flatMap((page) => page.items.map((row) => row.id))), new Set(bookings.map((row) => row.id)));
   const done = (await walk("/api/technicians/jobs/history?limit=50&show=done", technicianToken)).flatMap((page) => page.items.map((row) => row.id));
   assert.deepEqual(done, bookings.filter((row) => row.status === "completed").map((row) => row.id));
+
+  // A job the technician turned down is under All, not under Cancelled. For the customer it is a cancelled request.
+  const cancelled = bookings.filter((row) => row.status === "cancelled").map((row) => row.id);
+  await server.pool.query("UPDATE service_requests SET status = 'rejected' WHERE id = ?", [cancelled[0]]);
+  const mine = await walk("/api/technicians/jobs/history?limit=50&show=cancelled", technicianToken);
+  assert.deepEqual(mine.flatMap((page) => page.items.map((row) => row.id)), cancelled.slice(1));
+  assert.equal(mine[0].counts.cancelled, cancelled.length - 1);
+  assert.equal((await server.call("GET", "/api/service-requests?limit=1", { token: userToken })).body.counts.cancelled, cancelled.length);
+  await server.pool.query("UPDATE service_requests SET status = 'cancelled' WHERE id = ?", [cancelled[0]]);
 });
 
 test("replies are compressed", run, async () => {
