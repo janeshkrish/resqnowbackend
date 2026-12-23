@@ -1,7 +1,7 @@
 export const account_payment_orders = `
 CREATE TABLE IF NOT EXISTS account_payment_orders (
   id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
-  purpose ENUM('registration', 'subscription') NOT NULL,
+  purpose ENUM('registration', 'subscription', 'dues') NOT NULL,
   user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
   technician_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
   plan_code VARCHAR(50) NULL,
@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS account_payment_orders (
   status ENUM('created', 'completed') NOT NULL DEFAULT 'created',
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   completed_at DATETIME NULL,
+  covered_items JSON NULL,
   FOREIGN KEY (user_id) REFERENCES users(id),
   FOREIGN KEY (technician_id) REFERENCES technicians(id),
   INDEX idx_account_payment_user (user_id, created_at),

@@ -20,7 +20,7 @@ function createResponse() {
 }
 
 /** The customer's request row, the database around it, and everything the route tells other people. */
-function setup({ status = 'pending', technicianId = null, owner = 41, statusAtLock = status, technicianAtLock = technicianId } = {}) {
+function setup({ status = 'pending', technicianId = null, owner = 41, statusAtLock = status, technicianAtLock = technicianId, offers = [] } = {}) {
   const row = { id: 5502, user_id: owner, status, technician_id: technicianId };
   const seen = { updates: [], released: [], toTechnician: [], toUser: [], transactions: [] };
   const find = (params) => (Number(params[0]) === row.id && Number(params[1]) === row.user_id ? [{ ...row }] : []);
@@ -30,6 +30,7 @@ function setup({ status = 'pending', technicianId = null, owner = 41, statusAtLo
     rollback: async () => { seen.transactions.push('rollback'); },
     release: () => { seen.transactions.push('release'); },
     query: async (sql, params) => {
+      if (/^SELECT technician_id FROM dispatch_offers/.test(sql)) return [offers.filter((offer) => offer.status === 'pending')];
       assert.match(sql, /FOR UPDATE/);
       // Whatever changed between the customer tapping Cancel and the row being locked.
       row.status = statusAtLock;
@@ -37,6 +38,12 @@ function setup({ status = 'pending', technicianId = null, owner = 41, statusAtLo
       return [find(params)];
     },
     execute: async (sql, params) => {
+      if (/^UPDATE dispatch_offers SET status = 'expired'/.test(sql)) {
+        assert.deepEqual(params, ['5502']);
+        assert.equal(seen.transactions.at(-1), 'begin', 'closed together with the request');
+        offers.forEach((offer) => { if (offer.status === 'pending') offer.status = 'expired'; });
+        return [{ affectedRows: offers.length }];
+      }
       seen.updates.push({ sql, params });
       row.status = params[0];
       row.technician_id = null;
@@ -61,7 +68,7 @@ function setup({ status = 'pending', technicianId = null, owner = 41, statusAtLo
       notifyUser: (user, event, data) => seen.toUser.push({ user, event, data }),
     },
   };
-  return { row, seen, deps };
+  return { row, seen, deps, offers };
 }
 
 const cancel = async (world, { user = 41, reason = 'Taking too long' } = {}) => {
@@ -206,4 +213,22 @@ test('a customer cannot reactivate a completed job through the legacy status rou
   assert.equal(res.body.code, 'CUSTOMER_STATUS_NOT_ALLOWED');
   assert.equal(world.row.status, 'completed');
   assert.equal(world.seen.updates.length, 0);
+});
+
+test('technicians still looking at the offer are told it is closed, and only they are', async () => {
+  const world = setup({ offers: [
+    { technician_id: 8, status: 'pending' }, { technician_id: 9, status: 'pending' }, { technician_id: 9, status: 'pending' }, { technician_id: 10, status: 'rejected' },
+  ] });
+  const res = await cancel(world);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(world.offers.map((offer) => offer.status), ['expired', 'expired', 'expired', 'rejected']);
+  assert.deepEqual(world.seen.toTechnician, [8, 9].map((technician) => ({ technician, event: 'job:revoked',
+    data: { requestId: '5502', jobId: '5502', code: 'request_cancelled', message: 'The customer cancelled this request.' } })));
+});
+
+test('a refused cancellation closes no offers', async () => {
+  const world = setup({ status: 'on-the-way', technicianId: 7, offers: [{ technician_id: 8, status: 'pending' }] });
+  assert.equal((await cancel(world)).statusCode, 409);
+  assert.equal(world.offers[0].status, 'pending');
+  assert.equal(world.seen.toTechnician.length, 0);
 });

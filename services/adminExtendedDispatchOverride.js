@@ -4,6 +4,7 @@ import { jobDispatchService } from "./jobDispatchService.js";
 import { followUpManualOffers } from "./dispatchQueueService.js";
 import { socketService } from "./socket.js";
 import { closeRequestWithFinanceSync } from "./requestClosureService.js";
+import { tellOffersClosed } from "./dispatchOfferService.js";
 
 function adminExtendedParsePositiveInt(value, fieldName) {
   const parsed = recordId(value);
@@ -79,6 +80,7 @@ export async function adminExtendedManualCloseRequest({ requestId, status, reaso
     });
   }
 
+  tellOffersClosed(socketService, result.closedOfferTechnicianIds, parsedRequestId, "This request was closed by ResQNow.");
   if (result.technicianId) {
     socketService.notifyTechnician(result.technicianId, "job:status_update", {
       requestId: parsedRequestId,

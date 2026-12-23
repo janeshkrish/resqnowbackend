@@ -54,6 +54,23 @@ export async function createPricedDispatchOffer(pool, request, technician, optio
   } finally { if (ownsTransaction) conn.release(); }
 }
 
+/** Closes every open offer of a request that no longer needs a technician. Returns who had one. */
+export async function closePendingOffers(conn, requestId) {
+  const [open] = await conn.query("SELECT technician_id FROM dispatch_offers WHERE service_request_id = ? AND status = 'pending' FOR UPDATE", [requestId]);
+  if (!open?.length) return [];
+  await conn.execute("UPDATE dispatch_offers SET status = 'expired', expires_at = COALESCE(expires_at, NOW()) WHERE service_request_id = ? AND status = 'pending'", [requestId]);
+  return [...new Set(open.map((offer) => String(offer.technician_id)))];
+}
+
+/** Closes the offer card on those technicians' phones, by socket and push. */
+export function tellOffersClosed(sockets, technicianIds, requestId, message) {
+  for (const id of technicianIds || []) {
+    const technicianId = recordId(id);
+    sockets.notifyTechnician(technicianId, "job:revoked", { requestId: String(requestId), jobId: String(requestId), code: "request_cancelled", message });
+    sockets.io?.to(`technician_${technicianId}`).emit("job:list_update", { requestId: String(requestId), action: "revoked" });
+  }
+}
+
 /** Same earnings meaning in queue, fallback, direct booking, list and push payloads. */
 export function dispatchOfferPricingFields(offer) {
   const snapshot = readDispatchPricingSnapshot(offer?.pricing_snapshot);

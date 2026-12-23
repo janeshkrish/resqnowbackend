@@ -24,7 +24,7 @@ import { buildTowingQuote, normalizeTowingQuoteError } from "../services/towingQ
 import { isTowingServiceType } from "../services/towingServiceType.js";
 import { buildTowingRouteResponseFields } from "../services/towingRouteResponse.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing, customerPricingView, readDispatchPricingSnapshot, buildDispatchPricingSnapshot } from "../services/dispatchPricingService.js";
-import { createPricedDispatchOffer, dispatchOfferPricingFields } from "../services/dispatchOfferService.js";
+import { createPricedDispatchOffer, dispatchOfferPricingFields, closePendingOffers, tellOffersClosed } from "../services/dispatchOfferService.js";
 import { estimateTechnicianEarningForRequest } from "../services/technicianEarningsService.js";
 import { answerValue, describeRequestDetails, sanitizeRequestDetails } from "../services/requestDetails.js";
 import { defaultTowTruckType, normalizeTowTruckType, normalizeVehicleSubtype } from "../services/vehicleClasses.js";
@@ -908,6 +908,7 @@ router.get("/:id/technician-offer", verifyTechnician, async (req, res) => {
                 d.status AS offer_status,
                 d.expires_at AS offer_expires_at,
                 d.expires_at IS NOT NULL AND d.expires_at <= NOW() AS offer_expired,
+                TIMESTAMPDIFF(SECOND, NOW(), d.expires_at) AS offer_seconds_left,
                 t.latitude AS technician_lat,
                 t.longitude AS technician_lng,
                 t.pricing AS technician_pricing,
@@ -969,6 +970,7 @@ router.get("/:id/technician-offer", verifyTechnician, async (req, res) => {
                 savedPricing = refreshed.pricing_snapshot;
                 row.offer_id = refreshed.id;
                 row.offer_status = "pending";
+                row.offer_seconds_left = null;
             } catch (error) {
                 if (!["pricing_unavailable", "offer_unavailable"].includes(error.code)) throw error;
                 return res.status(409).json({ available: false, reason: "offer_price_unavailable", message: "This job offer needs valid registered pricing." });
@@ -1007,6 +1009,7 @@ router.get("/:id/technician-offer", verifyTechnician, async (req, res) => {
                 offer_status: row.offer_status || null,
                 offerId: recordId(row.offer_id),
                 offer_id: recordId(row.offer_id),
+                expiresIn: row.offer_seconds_left == null ? null : Math.max(0, Number(row.offer_seconds_left)),
                 location: {
                     lat: Number.isFinite(customerLat) ? customerLat : null,
                     lng: Number.isFinite(customerLng) ? customerLng : null,
@@ -1482,6 +1485,7 @@ export async function handleCustomerCancel(req, res, deps = {}) {
                 'UPDATE service_requests SET status = ?, technician_id = NULL, cancelled_at = NOW(), cancellation_reason = ? WHERE id = ?',
                 ['cancelled', reason || null, requestId]
             );
+            const offeredTo = await closePendingOffers(conn, requestId);
 
             // Release Technician
             if (current.technician_id) {
@@ -1496,6 +1500,7 @@ export async function handleCustomerCancel(req, res, deps = {}) {
             if (current.technician_id) {
                 sockets.notifyTechnician(current.technician_id, 'job:status_update', { requestId, status: 'cancelled', reason: reason || "User cancelled" });
             }
+            tellOffersClosed(sockets, offeredTo, requestId, 'The customer cancelled this request.');
             sockets.notifyUser(userId, 'job:status_update', { requestId, status: 'cancelled' });
 
             const [updatedRows] = await pool.query('SELECT * FROM service_requests WHERE id = ?', [requestId]);

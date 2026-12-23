@@ -48,6 +48,7 @@ const query = async (sql, params = []) => {
     state.profileQueries++;
     return [[{ id: 7, pricing: [{ service_domain: "battery", vehicle_type: "car", service_charge: 9000 }] }]];
   }
+  if (/^SELECT technician_id FROM dispatch_offers/.test(sql)) return [[]];
   throw new Error(`Unexpected simulated database query: ${sql}`);
 };
 const execute = async (sql, params = []) => {

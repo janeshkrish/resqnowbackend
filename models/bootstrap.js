@@ -350,6 +350,7 @@ export async function ensureEmailTemplatesTable() {
 export async function ensureReviewsTable() {
   const p = await getPool();
   await p.execute(TABLES.reviews);
+  await addUniqueIndexIfNotExists(p, 'reviews', 'uniq_reviews_service_request', 'service_request_id');
 }
 
 // Helper to add columns if they don't exist
@@ -588,6 +589,14 @@ export async function ensureDeviceTokensTable() {
 export async function ensureAccountPaymentOrdersTable() {
   const p = await getPool();
   await p.execute(TABLES.account_payment_orders);
+  // Older databases: dues payments are saved here too, with the dues each one covers.
+  await addColumnIfNotExists(p, 'account_payment_orders', 'covered_items JSON NULL');
+  const [columns] = await p.query(`SELECT column_type AS column_type FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, ['account_payment_orders', 'purpose']);
+  if (columns.length && !String(columns[0].column_type).includes("'dues'")) {
+    await runDdlWithRetry(p, 'extend account_payment_orders.purpose', () => p.query(
+      "ALTER TABLE account_payment_orders MODIFY COLUMN purpose ENUM('registration', 'subscription', 'dues') NOT NULL"));
+  }
 }
 
 export async function ensureServicePaymentSettlementSchema(p) {

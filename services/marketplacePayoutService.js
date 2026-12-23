@@ -207,6 +207,7 @@ export async function settlePaymentToTechnician({
       alreadyCompleted: false,
       paymentId,
       payoutId,
+      technicianId: recordId(paymentRow.technician_id),
       amount: remainingAmount,
       idempotencyReused: false,
     };

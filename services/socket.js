@@ -283,6 +283,12 @@ export class SocketService {
     });
   }
 
+  /** An event for this technician's open apps only; no push alert. */
+  tellTechnician(technicianId, event, data) {
+    if (!this.io || !technicianId) return;
+    this.io.to(`technician_${String(technicianId)}`).emit(event, data);
+  }
+
   notifyUser(userId, event, data) {
     if (!this.io || !userId) return;
     const room = `user_${String(userId)}`;
@@ -295,11 +301,6 @@ export class SocketService {
     notificationService.sendPushNotification(userId, 'user', event, data).catch(err => {
       console.error("[SocketService] Push notification error:", err);
     });
-  }
-
-  notifyAllTechnicians(event, data) {
-    if (!this.io) return;
-    this.io.emit(event, data);
   }
 
   publishTechnicianLocation(data = {}, event = "location_update") {

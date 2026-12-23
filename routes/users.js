@@ -1,4 +1,4 @@
-import { enforceOtpRateLimit } from "../models/otp.js";
+import { enforceOtpRateLimit, OTP_COOLDOWN_SECONDS } from "../models/otp.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { Router } from "express";
 import * as db from "../db.js";
@@ -182,7 +182,7 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
       if (otpRequestMap.get(normalizedEmail) === nowMs) {
         otpRequestMap.delete(normalizedEmail);
       }
-    }, OTP_COOLDOWN_SECONDS * 1000);
+    }, OTP_COOLDOWN_SECONDS * 1000).unref();
 
     const existingUser = await db.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
     if (existingUser.length > 0) {
@@ -620,29 +620,30 @@ router.post('/reviews', verifyUser, async (req, res) => {
     if (!Number.isFinite(normalizedRating) || normalizedRating < 1 || normalizedRating > 5) {
       return res.status(400).json({ error: "Rating must be between 1 and 5." });
     }
-    if (normalizedRequestId !== null && (!isRecordId(normalizedRequestId))) {
+    if (normalizedRequestId === null) {
+      return res.status(400).json({ error: "Choose the booking you want to review." });
+    }
+    if (!isRecordId(normalizedRequestId)) {
       return res.status(400).json({ error: "Invalid request id." });
     }
 
     const pool = await db.getPool();
-    if (normalizedRequestId !== null) {
-      const [requestRows] = await pool.query(
-        "SELECT id, user_id, technician_id, status FROM service_requests WHERE id = ? LIMIT 1",
-        [normalizedRequestId]
-      );
-      if (requestRows.length === 0) {
-        return res.status(404).json({ error: "Service request not found." });
-      }
-      const request = requestRows[0];
-      if (String(request.user_id) !== String(authUserId)) {
-        return res.status(403).json({ error: "You can only review your own request." });
-      }
-      if (String(request.technician_id) !== String(normalizedTechnicianId)) {
-        return res.status(400).json({ error: "Technician mismatch for this request." });
-      }
-      if (!['completed', 'paid'].includes(String(request.status || '').toLowerCase())) {
-        return res.status(400).json({ error: "Review allowed only after completion/payment." });
-      }
+    const [requestRows] = await pool.query(
+      "SELECT id, user_id, technician_id, status FROM service_requests WHERE id = ? LIMIT 1",
+      [normalizedRequestId]
+    );
+    if (requestRows.length === 0) {
+      return res.status(404).json({ error: "Service request not found." });
+    }
+    const request = requestRows[0];
+    if (String(request.user_id) !== String(authUserId)) {
+      return res.status(403).json({ error: "You can only review your own request." });
+    }
+    if (String(request.technician_id) !== String(normalizedTechnicianId)) {
+      return res.status(400).json({ error: "Technician mismatch for this request." });
+    }
+    if (!['completed', 'paid'].includes(String(request.status || '').toLowerCase())) {
+      return res.status(400).json({ error: "Review allowed only after completion/payment." });
     }
 
     const [existing] = await pool.query(
@@ -661,9 +662,10 @@ router.post('/reviews', verifyUser, async (req, res) => {
       [authUserId, normalizedTechnicianId, normalizedRating, comment || '', normalizedRequestId]
     );
 
-    // Update technician average rating
-    const [rows] = await pool.query("SELECT AVG(rating) as avg_rating FROM reviews WHERE technician_id = ?", [normalizedTechnicianId]);
-    const avg = rows[0]?.avg_rating || 0;
+    // Update technician average rating. Old reviews that name no booking could come from anyone, so
+    // they are left out. MySQL sends an average as text.
+    const [rows] = await pool.query("SELECT AVG(rating) as avg_rating FROM reviews WHERE technician_id = ? AND service_request_id IS NOT NULL", [normalizedTechnicianId]);
+    const avg = Number(rows[0]?.avg_rating) || 0;
 
     await pool.execute("UPDATE technicians SET rating = ? WHERE id = ?", [avg.toFixed(1), normalizedTechnicianId]);
 
@@ -691,6 +693,10 @@ router.post('/reviews', verifyUser, async (req, res) => {
     });
 
   } catch (err) {
+    // Two taps at the same moment: both passed the check above, the database kept one.
+    if (err?.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ error: "Review already submitted for this request." });
+    }
     console.error("Submit review error:", err);
     res.status(500).json({ error: "Failed to submit review" });
   }

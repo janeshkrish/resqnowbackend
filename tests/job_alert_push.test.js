@@ -54,3 +54,9 @@ test("a technician's pushes name the customer, never the request ID", async () =
   const taken = await notificationService.buildPayload(7, "technician", "job:revoked", { requestId }, db);
   assert.ok(!taken.data.body.includes("0896"));
 });
+
+test("a cancelled request says so in the alert, instead of 'taken by another technician'", async () => {
+  const payload = await notificationService.buildPayload(7, "technician", "job:revoked", { requestId: "6101", code: "request_cancelled", message: "The customer cancelled this request." }, null);
+  assert.equal(payload.data.type, "JOB_REVOKED");
+  assert.equal(payload.data.body, "The customer cancelled this request.");
+});

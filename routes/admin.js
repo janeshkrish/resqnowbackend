@@ -199,7 +199,7 @@ function emitAdminNotification(req, payload = {}) {
   const message = String(payload.message || "").trim();
   if (!title || !message) return;
 
-  req.io?.emit?.("admin:notification", {
+  socketService.notifyAdmins("admin:notification", {
     id: payload.id ?? null,
     type: payload.type || ADMIN_NOTIFICATION_TYPES.SYSTEM_ALERT,
     title,

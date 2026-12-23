@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   rating DECIMAL(2, 1) NOT NULL,
   comment TEXT,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uniq_reviews_service_request (service_request_id),
   FOREIGN KEY (technician_id) REFERENCES technicians(id),
   FOREIGN KEY (user_id) REFERENCES users(id),
   FOREIGN KEY (service_request_id) REFERENCES service_requests(id)

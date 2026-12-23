@@ -1,7 +1,8 @@
 import { adminActorId } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
-import { compactPaymentReceipt } from "../utils/paymentReference.js";
-import { describeGatewayError, gatewayErrorResponse, isGatewayError } from "../services/razorpayGateway.js";
+import { gatewayErrorResponse, isGatewayError } from "../services/razorpayGateway.js";
+import { createAccountPaymentService } from "../services/accountPaymentService.js";
+import { loadPendingDues } from "../services/technicianDues.js";
 import { recordApprovalAudit, listApprovalAudit } from "../models/audit.js";
 
 import { Router } from "express";
@@ -11,7 +12,6 @@ import { passwordMatches } from "../services/passwordCheck.js";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
 import Razorpay from "razorpay";
-import crypto from "crypto";
 import { verifyTechnician, verifyTechnicianChoosingPassword, verifyAdmin, signTechnicianToken } from "../middleware/auth.js";
 import { loginThrottle } from "../services/loginThrottle.js";
 import { technicianPasswordHelp } from "../services/passwordHelpDefault.js";
@@ -108,22 +108,46 @@ const razorpay = hasRazorpayConfig
 // Razorpay takes orders of ₹1 or more.
 const RAZORPAY_MIN_ORDER_PAISE = 100;
 
-/** A dues order from Razorpay, or the reason there is none, with the key the app must open checkout with. */
-async function sendDuesOrder(res, { total, currency, receipt, label }) {
-  const amount = Math.round(Number(total) * 100);
-  if (amount < RAZORPAY_MIN_ORDER_PAISE) {
-    return res.status(400).json({ code: "DUES_BELOW_MINIMUM", error: "Dues under ₹1 can't be paid online. They are added to your next dues." });
-  }
+const accountPayments = async () => createAccountPaymentService({ pool: await db.getPool(), gateway: razorpay, keySecret: RAZORPAY_KEY_SECRET });
+
+/** A saved checkout for everything this technician owes now, with the key the app must open it with. */
+async function sendDuesOrder(req, res) {
+  if (!ensureRazorpayConfigured(res)) return;
   try {
-    const order = await razorpay.orders.create({ amount, currency: currency || "INR", receipt, payment_capture: 1 });
+    const { total, covers } = await loadPendingDues(await db.getPool(), req.technicianId);
+    if (total <= 0) return res.status(400).json({ error: "No pending dues" });
+    const amountPaise = Math.round(total * 100);
+    if (amountPaise < RAZORPAY_MIN_ORDER_PAISE) {
+      return res.status(400).json({ code: "DUES_BELOW_MINIMUM", error: "Dues under ₹1 can't be paid online. They are added to your next dues." });
+    }
+    const { currency } = await getPlatformPricingConfig();
+    const order = await (await accountPayments()).createOrder({ purpose: "dues", ownerId: req.technicianId, amountPaise, currency: currency || "INR", covers });
     return res.json({ ...order, key_id: RAZORPAY_KEY_ID });
   } catch (err) {
-    console.error(`${label}: ${describeGatewayError(err)}`, isGatewayError(err) ? "" : err);
     if (isGatewayError(err)) {
       const failure = gatewayErrorResponse(err, { action: "start the dues payment" });
       return res.status(failure.status).json(failure.body);
     }
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    console.error("Pay dues order error:", err);
     return res.status(500).json({ error: "Failed to create order" });
+  }
+}
+
+/** Clears the dues a checkout covers, once, after Razorpay confirms this technician paid it. */
+async function confirmDuesPayment(req, res) {
+  if (!ensureRazorpayConfigured(res)) return;
+  try {
+    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body || {};
+    await (await accountPayments()).verifyPayment({ purpose: "dues", ownerId: req.technicianId,
+      orderId: razorpay_order_id, paymentId: razorpay_payment_id, signature: razorpay_signature });
+    const snapshot = await fetchTechnicianFinancialSnapshot(await db.getPool(), req.technicianId);
+    socketService.notifyTechnician(req.technicianId, "technician:financials_update", snapshot);
+    return res.json({ success: true, financials: snapshot });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    console.error("Pay dues verify error:", err);
+    return res.status(500).json({ error: "Failed to verify payment" });
   }
 }
 
@@ -2135,7 +2159,7 @@ router.patch("/me/status", verifyTechnician, async (req, res) => {
     // Doing it here ensures backend state is consistent for other queries.
 
     // Explicitly notify that this technician's status changed
-    socketService.broadcast("technician:status_update", {
+    socketService.notifyAdmins("technician:status_update", {
       technicianId: req.technicianId,
       active
     });
@@ -2254,82 +2278,13 @@ router.get('/me/dues', verifyTechnician, async (req, res) => {
  * POST /api/technicians/me/pay-dues/order
  * Create order to clear all pending dues
  */
-router.post('/me/pay-dues/order', verifyTechnician, async (req, res) => {
-  try {
-    if (!ensureRazorpayConfigured(res)) return;
-    const technicianId = req.technicianId;
-    const pool = await db.getPool();
-    const pricingConfig = await getPlatformPricingConfig();
-    const snapshot = await fetchTechnicianFinancialSnapshot(pool, technicianId);
-    const total = snapshot.pending_dues;
-
-    if (total <= 0) return res.status(400).json({ error: "No pending dues" });
-
-    return await sendDuesOrder(res, { total, currency: pricingConfig.currency,
-      receipt: compactPaymentReceipt(`dues_${technicianId}_${Date.now()}`), label: "Pay dues order error" });
-  } catch (err) {
-    console.error("Pay dues order error:", err);
-    res.status(500).json({ error: "Failed to create order" });
-  }
-});
+router.post('/me/pay-dues/order', verifyTechnician, sendDuesOrder);
 
 /**
  * POST /api/technicians/me/pay-dues/verify
  * Verify payment and clear dues
  */
-router.post('/me/pay-dues/verify', verifyTechnician, async (req, res) => {
-  try {
-    if (!ensureRazorpayConfigured(res)) return;
-    const technicianId = req.technicianId;
-    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body;
-
-    const body = razorpay_order_id + "|" + razorpay_payment_id;
-    const expectedSignature = crypto
-      .createHmac("sha256", RAZORPAY_KEY_SECRET)
-      .update(body.toString())
-      .digest("hex");
-
-    if (expectedSignature !== razorpay_signature) {
-      return res.status(400).json({ error: "Invalid payment signature" });
-    }
-
-    const pool = await db.getPool();
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      // Mark all pending platform dues as settled in payments ledger.
-      await conn.execute(
-        `
-        UPDATE payments p
-        JOIN service_requests sr ON p.service_request_id = sr.id
-        SET p.is_settled = TRUE
-        WHERE sr.technician_id = ? AND p.status = 'completed' AND p.is_settled = FALSE
-        `,
-        [technicianId]
-      );
-
-      // Keep legacy dues table in sync when rows exist.
-      await conn.execute(
-        "UPDATE technician_dues SET status = 'paid' WHERE technician_id = ? AND status = 'pending'",
-        [technicianId]
-      );
-
-      await conn.commit();
-      const snapshot = await fetchTechnicianFinancialSnapshot(pool, technicianId);
-      socketService.notifyTechnician(technicianId, "technician:financials_update", snapshot);
-      res.json({ success: true, financials: snapshot });
-    } catch (txErr) {
-      await conn.rollback();
-      throw txErr;
-    } finally {
-      conn.release();
-    }
-  } catch (err) {
-    console.error("Pay dues verify error:", err);
-    res.status(500).json({ error: "Failed to verify payment" });
-  }
-});
+router.post('/me/pay-dues/verify', verifyTechnician, confirmDuesPayment);
 
 
 // Haversine Formula for distance in km
@@ -3078,14 +3033,14 @@ router.post("/me/withdrawals", verifyTechnician, async (req, res) => {
       idempotencyKey: String(req.body?.idempotencyKey || req.headers["x-idempotency-key"] || "").trim(),
     });
 
-    req.io?.emit?.("admin:payout_update", {
+    socketService.notifyAdmins("admin:payout_update", {
       withdrawalRequestId: result.request?.id || null,
       technicianId,
       amount: result.request?.amount || 0,
       status: result.request?.status || "pending",
       at: new Date().toISOString(),
     });
-    req.io?.emit?.("technician:financials_update", {
+    socketService.tellTechnician(technicianId, "technician:financials_update", {
       technicianId,
       at: new Date().toISOString(),
     });
@@ -3113,78 +3068,13 @@ router.post("/me/withdrawals", verifyTechnician, async (req, res) => {
  * POST /api/technicians/me/pay-dues
  * Pay pending platform fees
  */
-router.post("/me/pay-dues", verifyTechnician, async (req, res) => {
-  try {
-    if (!ensureRazorpayConfigured(res)) return;
-    const technicianId = req.technicianId;
-    const pool = await db.getPool();
-    const pricingConfig = await getPlatformPricingConfig();
-    const snapshot = await fetchTechnicianFinancialSnapshot(pool, technicianId);
-    const amount = snapshot.pending_dues;
-    if (amount <= 0) return res.status(400).json({ error: "No pending dues" });
-
-    return await sendDuesOrder(res, { total: amount, currency: pricingConfig.currency,
-      receipt: compactPaymentReceipt(`tech_dues_${technicianId}_${Date.now()}`), label: "Create dues order error" });
-  } catch (err) {
-    console.error("Create dues order error:", err);
-    res.status(500).json({ error: "Failed to create payment order" });
-  }
-});
+router.post("/me/pay-dues", verifyTechnician, sendDuesOrder);
 
 /**
  * POST /api/technicians/me/verify-dues
  * Verify and settle dues
  */
-router.post("/me/verify-dues", verifyTechnician, async (req, res) => {
-  try {
-    if (!ensureRazorpayConfigured(res)) return;
-    const technicianId = req.technicianId;
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
-
-    const body = razorpay_order_id + "|" + razorpay_payment_id;
-    const expectedSignature = crypto
-      .createHmac("sha256", RAZORPAY_KEY_SECRET)
-      .update(body.toString())
-      .digest("hex");
-
-    if (expectedSignature !== razorpay_signature) {
-      return res.status(400).json({ error: "Invalid signature" });
-    }
-
-    const pool = await db.getPool();
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      await conn.execute(`
-        UPDATE payments p
-        JOIN service_requests sr ON p.service_request_id = sr.id
-        SET p.is_settled = TRUE
-        WHERE sr.technician_id = ? AND p.status = 'completed' AND p.is_settled = FALSE
-        `, [technicianId]);
-
-      // Keep legacy dues rows consistent if present.
-      await conn.execute(
-        "UPDATE technician_dues SET status = 'paid' WHERE technician_id = ? AND status = 'pending'",
-        [technicianId]
-      );
-
-      await conn.commit();
-    } catch (txErr) {
-      await conn.rollback();
-      throw txErr;
-    } finally {
-      conn.release();
-    }
-
-    const snapshot = await fetchTechnicianFinancialSnapshot(pool, technicianId);
-    socketService.notifyTechnician(technicianId, "technician:financials_update", snapshot);
-    res.json({ success: true, financials: snapshot });
-  } catch (err) {
-    console.error("Verify dues error:", err);
-    res.status(500).json({ error: "Verification failed" });
-  }
-});
+router.post("/me/verify-dues", verifyTechnician, confirmDuesPayment);
 
 
 // --- Technician Service Pricing ---
@@ -3304,9 +3194,11 @@ router.patch("/:id/reject", verifyAdmin, async (req, res) => {
     }
     const previousStatus = String(existing[0].status || "pending");
     await pool.execute(
-      "UPDATE technicians SET status = 'rejected', is_active = FALSE, is_available = FALSE WHERE id = ?",
+      "UPDATE technicians SET status = 'rejected', is_active = FALSE, is_available = FALSE, auth_version = auth_version + 1 WHERE id = ?",
       [id]
     );
+    // Signed out at once: the new auth_version ends their logins, this ends their open live connections.
+    socketService.revokeSessions("technician", id);
     await recordApprovalAudit(pool, { technicianId: id, action: "rejected", previousStatus,
       reason: reason || "Rejected by admin", adminId: adminActorId(req) });
     socketService.notifyAdmins("admin:technician_audit_update", {
