@@ -1,5 +1,5 @@
 import { Server } from "socket.io";
-import jwt from "jsonwebtoken";
+import { verifyLoginToken } from "./loginToken.js";
 import { isOriginAllowed } from "../config/network.js";
 import { getPool } from "../db.js";
 import { notificationService } from "./notificationService.js";
@@ -8,12 +8,6 @@ import { validateCredentialSession } from './credentialSessions.js';
 import { signSocketPayloads } from './uploadLinks.js';
 
 export const ADMIN_ROOM = 'admins';
-
-function getJwtSecret() {
-  const secret = String(process.env.JWT_SECRET || '').trim();
-  if (!secret) throw new SocketAuthError('JWT_SECRET is not configured.');
-  return secret;
-}
 
 function resolveSocketToken(handshake = {}) {
   const authToken = handshake?.auth?.token;
@@ -35,10 +29,9 @@ export function authenticateSocketToken(token) {
   if (!token || typeof token !== 'string') throw new SocketAuthError();
 
   try {
-    const payload = jwt.verify(token, getJwtSecret());
-    const role = String(payload?.role || payload?.type || 'user').trim().toLowerCase();
+    const { payload, role } = verifyLoginToken(token);
     const id = payload?.id ?? payload?.userId ?? payload?.technicianId ?? payload?.email;
-    if (!id || !['user', 'technician', 'admin'].includes(role)) throw new SocketAuthError();
+    if (!id) throw new SocketAuthError();
     // A temporary-password login cannot receive jobs: it may only choose a new password.
     if (payload?.pwc) throw new SocketAuthError();
     return {

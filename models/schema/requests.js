@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS service_requests (
   vehicle_loaded_time DATETIME NULL,
   drop_arrival_time DATETIME NULL,
   amount DECIMAL(10, 2) DEFAULT 0.00,
+  price DECIMAL(10, 2) NULL,
   applied_coupon_code VARCHAR(64),
   applied_discount_percent DECIMAL(8,6) DEFAULT 0.000000,
   applied_discount_amount DECIMAL(10,2) DEFAULT 0.00,

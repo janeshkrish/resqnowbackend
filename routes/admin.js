@@ -11,7 +11,8 @@ import { adminEmail as configuredAdminEmail, checkAdminLogin } from "../services
 import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
 import { PHONE_TAKEN, isTechnicianPhoneTaken, loginPhone } from "../services/technicianLoginPhone.js";
 import { waitingJoinRequests } from "../services/technicianJoinRequests.js";
-import { getFrontendUrl } from "../config/network.js";
+import { sendConfirmEmail } from "../services/confirmEmail.js";
+import { passwordProblem } from "../services/passwordRules.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "../services/serviceNormalization.js";
 import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.js";
 import { replaceTechnicianPricingRows } from "../services/technicianPricingStore.js";
@@ -1308,13 +1309,13 @@ router.delete("/technicians/:id", async (req, res) => {
 router.get("/users", async (req, res) => {
   try {
     const rows = await db.query(
-      "SELECT id, full_name, email, email_confirmed, created_at FROM users ORDER BY created_at DESC"
+      "SELECT id, full_name, email, is_verified, created_at FROM users ORDER BY created_at DESC"
     );
     return res.json(rows.map((r) => ({
       id: r.id,
       full_name: r.full_name,
       email: r.email,
-      email_confirmed: Boolean(r.email_confirmed),
+      email_confirmed: Boolean(r.is_verified),
       created_at: r.created_at,
     })));
   } catch (err) {
@@ -1331,9 +1332,8 @@ router.post("/users", async (req, res) => {
     if (!trimmedName || !normalizedEmail || !password) {
       return res.status(400).json({ error: "Name, email and password are required." });
     }
-    if (password.length < 8) {
-      return res.status(400).json({ error: "Password must be at least 8 characters." });
-    }
+    const badPassword = passwordProblem(password);
+    if (badPassword) return res.status(400).json({ error: badPassword });
     const existing = await db.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
     if (existing.length > 0) {
       return res.status(409).json({ error: "A user with this email already exists." });
@@ -1345,18 +1345,11 @@ router.post("/users", async (req, res) => {
       [trimmedName, normalizedEmail, password_hash]
     );
     const insertId = insertResult.insertId;
+    let emailSent = false;
     if (insertId != null) {
-      if (!JWT_SECRET) {
-        return res.status(503).json({ error: "JWT is not configured." });
-      }
-      const confirmationToken = jwt.sign({ userId: insertId, email: normalizedEmail }, JWT_SECRET, { expiresIn: "1d" });
-      const confirmationUrl = `${getFrontendUrl()}/confirm-email?token=${encodeURIComponent(confirmationToken)}`;
       try {
-        await mail.sendMail({
-          to: normalizedEmail,
-          subject: "Confirm Your Email for ResQNow",
-          html: `Hello ${trimmedName},<br><br>An admin created an account for you. Please click the link below to confirm your email:<br><br><a href="${confirmationUrl}">Confirm Email</a><br><br>This link expires in 24 hours.<br><br>Regards,<br>ResQNow Team`,
-        });
+        await sendConfirmEmail({ userId: insertId, email: normalizedEmail, name: trimmedName }, { sendMail: mail.sendMail });
+        emailSent = true;
       } catch (mailErr) {
         console.error("[Admin add user confirmation email failed]", mailErr?.message || mailErr);
       }
@@ -1365,7 +1358,10 @@ router.post("/users", async (req, res) => {
       id: insertId,
       full_name: trimmedName,
       email: normalizedEmail,
-      message: "User created. A confirmation email has been sent.",
+      emailSent,
+      message: emailSent
+        ? "User created. A confirmation email has been sent."
+        : "User created, but the confirmation email could not be sent. They get a new link when they try to log in.",
     });
   } catch (err) {
     console.error("[Admin add user]", err);
@@ -1389,9 +1385,8 @@ router.put("/users/:id", async (req, res) => {
       return res.status(404).json({ error: "User not found." });
     }
 
-    if (password && password.length < 8) {
-      return res.status(400).json({ error: "Password must be at least 8 characters." });
-    }
+    const badPassword = password ? passwordProblem(password) : null;
+    if (badPassword) return res.status(400).json({ error: badPassword });
 
     if (password) {
       const password_hash = await bcrypt.hash(password, 10);
@@ -1433,6 +1428,20 @@ router.delete("/users/:id", async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
     const userEmail = String(userRows[0]?.email || "").trim().toLowerCase();
+
+    // The same rule as for technicians: a job that is still running is never deleted under someone.
+    const [liveBookings] = await conn.query(
+      `SELECT id FROM service_requests
+       WHERE user_id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('completed', 'cancelled', 'paid') FOR UPDATE`,
+      [userId]
+    );
+    if (liveBookings.length > 0) {
+      await conn.rollback();
+      return res.status(409).json({
+        message: "This customer has a booking that is still open. Finish or cancel it first, then delete the customer.",
+        openBookings: liveBookings.length,
+      });
+    }
 
     const requestIds = toPositiveIntegerList(
       await queryRowsIfTableExists(

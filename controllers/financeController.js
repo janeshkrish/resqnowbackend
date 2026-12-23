@@ -2,6 +2,7 @@ import { adminActorId } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { socketService } from "../services/socket.js";
+import { istDayStartSql } from "../services/istTime.js";
 import { buildPagination, likeFilter, toNumber, toPositiveInt } from "./utils.js";
 import {
   createTechnicianWalletPayout,
@@ -173,7 +174,7 @@ export async function getFinanceSummary(_req, res) {
            END,
            ''
          )) = 'completed'
-           AND DATE(p.created_at) = CURDATE()`
+           AND p.created_at >= ${istDayStartSql()}`
       ),
       pool.query(
         `SELECT COUNT(*) AS count
@@ -708,6 +709,9 @@ export async function refundTransaction(req, res) {
   } catch (error) {
     console.error("[admin.finance.refund] failed:", error?.message || error);
     const message = String(error?.message || "Failed to process refund.");
+    if (error?.code === "REFUND_IN_PROGRESS") return res.status(409).json({ code: error.code, error: message });
+    if (error?.code === "REFUND_REFUSED") return res.status(502).json({ code: error.code, error: `Razorpay did not make the refund: ${message}` });
+    if (error?.code === "REFUND_UNCONFIRMED") return res.status(502).json({ code: error.code, error: message });
     if (error?.gatewayRefundId) {
       return res.status(502).json({
         error: `${message} Gateway refund was created, but internal ledger sync needs a retry.`,

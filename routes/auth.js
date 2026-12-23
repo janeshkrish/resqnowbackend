@@ -3,6 +3,7 @@ import { OAuth2Client } from "google-auth-library";
 import jwt from "jsonwebtoken";
 import * as db from "../db.js";
 import { verifyUser } from "../middleware/auth.js";
+import { verifyLoginToken } from "../services/loginToken.js";
 import { getFrontendUrl, getGoogleCallbackUrl } from "../config/network.js";
 import { sendEventEmail } from "../utils/eventEmail.js";
 import {
@@ -238,7 +239,7 @@ sessionRoutes.get("/verify", async (req, res) => {
         if (!JWT_SECRET) {
             return res.status(503).json({ error: "JWT is not configured." });
         }
-        const decoded = jwt.verify(token, JWT_SECRET);
+        const { payload: decoded } = verifyLoginToken(token);
 
         const pool = await db.getPool();
         const [rows] = await pool.query("SELECT id, full_name, email, phone FROM users WHERE id = ?", [decoded.userId]);

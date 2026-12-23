@@ -1,4 +1,5 @@
 import { recordId } from "../models/identifiers.js";
+import { findAdmin } from "../models/userIdentity.js";
 import { getPool } from "../db.js";
 import { ensureAdminExtendedSchema } from "../services/adminExtendedSchema.js";
 import { buildPagination, parseJson, resolveAdminId, toPositiveInt } from "./utils.js";
@@ -135,14 +136,16 @@ export async function assignComplaint(req, res) {
     await ensureAdminExtendedSchema();
 
     const complaintId = recordId(req.body?.complaintId);
-    const assignedAdminId = String(req.body?.assignedAdminId || "").trim();
+    const wantedAdmin = String(req.body?.assignedAdminId || "").trim();
     const note = String(req.body?.note || "").trim();
 
-    if (!complaintId || !assignedAdminId) {
+    if (!complaintId || !wantedAdmin) {
       return res.status(400).json({ error: "complaintId and assignedAdminId are required." });
     }
 
     const pool = await getPool();
+    const assignedAdminId = (await findAdmin(pool, wantedAdmin))?.id;
+    if (!assignedAdminId) return res.status(400).json({ error: "There is no admin with that email address." });
     const [updateResult] = await pool.execute(
       `UPDATE admin_complaints
        SET assigned_admin_id = ?, status = 'assigned', updated_at = NOW()

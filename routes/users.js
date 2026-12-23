@@ -1,5 +1,6 @@
 import { enforceOtpRateLimit, OTP_COOLDOWN_SECONDS } from "../models/otp.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
+import crypto from "node:crypto";
 import { Router } from "express";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
@@ -14,6 +15,9 @@ import { sendEventEmail } from "../utils/eventEmail.js";
 import { handlePhoneLogin } from "../services/phoneLogin.js";
 import { parseSettingsValue } from "../utils/notificationSettings.js";
 import { safeRequestId } from "../middleware/requestLog.js";
+import { confirmEmail, sendConfirmEmail } from "../services/confirmEmail.js";
+import { passwordProblem } from "../services/passwordRules.js";
+import { escapeHtml } from "../utils/escapeHtml.js";
 
 const router = Router();
 
@@ -159,9 +163,8 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
     if (!trimmedName || !normalizedEmail || !password) {
       return res.status(400).json({ error: "Name, email and password are required." });
     }
-    if (password.length < 6) {
-      return res.status(400).json({ error: "Password must be at least 6 characters." });
-    }
+    const badPassword = passwordProblem(password);
+    if (badPassword) return res.status(400).json({ error: badPassword });
     if (!EMAIL_REGEX.test(normalizedEmail)) {
       return res.status(400).json({ error: "Invalid email format." });
     }
@@ -218,8 +221,8 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
       });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    console.log("OTP:", otp);
+    // Never logged: whoever reads the server logs could finish someone else's sign-up.
+    const otp = String(crypto.randomInt(100000, 1000000));
     const otpHash = await bcrypt.hash(otp, 10);
     const expiresAt = new Date(Date.now() + OTP_TTL_MINUTES * 60 * 1000);
 
@@ -233,7 +236,7 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
       await mail.sendMail({
         to: normalizedEmail,
         subject: "Your OTP for ResQNow",
-        html: `Hello ${trimmedName},<br><br>Your OTP for verification is: <b>${otp}</b><br><br>It expires in ${OTP_TTL_MINUTES} minutes.<br><br>Regards,<br>ResQNow Team`,
+        html: `Hello ${escapeHtml(trimmedName)},<br><br>Your OTP for verification is: <b>${otp}</b><br><br>It expires in ${OTP_TTL_MINUTES} minutes.<br><br>Regards,<br>ResQNow Team`,
         text: `Hello ${trimmedName},\n\nYour OTP for verification is: ${otp}\n\nIt expires in ${OTP_TTL_MINUTES} minutes.\n\nRegards,\nResQNow Team`,
       });
     } catch (sendError) {
@@ -323,8 +326,10 @@ router.post("/send-otp-debug", async (req, res) => {
 // 2. Verify OTP and Create User (Step 2 of Registration)
 router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: emailFromBody }), async (req, res) => {
   try {
-    const { email, otp, name, password } = req.body;
-    const normalizedEmail = (email || "").trim().toLowerCase();
+    const { email, password } = req.body;
+    const otp = String(req.body.otp ?? "").trim();
+    const name = String(req.body.name ?? "").trim();
+    const normalizedEmail = String(email || "").trim().toLowerCase();
     const clientIp = req.ip || req.connection.remoteAddress;
 
     console.log(`[AUTH OTP-VERIFY] Attempt from ${clientIp} for ${maskEmail(normalizedEmail)}`);
@@ -333,6 +338,8 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
       console.warn(`[AUTH OTP-VERIFY] Missing fields from ${clientIp}`);
       return res.status(400).json({ error: "Missing required fields." });
     }
+    const badPassword = passwordProblem(password);
+    if (badPassword) return res.status(400).json({ error: badPassword });
 
     const pool = await db.getPool();
 
@@ -396,6 +403,35 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
   }
 });
 
+// Accounts made by an admin: the link in their email opens /confirm-email, which calls this.
+router.get("/confirm-email", async (req, res) => {
+  try {
+    if (!(await confirmEmail(await db.getPool(), req.query.token))) {
+      return res.status(400).json({ error: "This link is not valid or has expired. Sign in and we will send you a new one." });
+    }
+    return res.json({ message: "Email confirmed. You can now log in." });
+  } catch (err) {
+    console.error("[Confirm email]", err);
+    return res.status(500).json({ error: "We could not confirm your email. Please try again." });
+  }
+});
+
+/** A new confirmation link for someone who knows the password; at most one a minute for each account. */
+async function sendNewConfirmEmail(user) {
+  const last = otpRequestMap.get(user.email);
+  if (last && Date.now() - last < OTP_COOLDOWN_SECONDS * 1000) return true;
+  otpRequestMap.set(user.email, Date.now());
+  setTimeout(() => otpRequestMap.delete(user.email), OTP_COOLDOWN_SECONDS * 1000).unref();
+  try {
+    await sendConfirmEmail({ userId: user.id, email: user.email, name: user.full_name });
+    return true;
+  } catch (error) {
+    otpRequestMap.delete(user.email);
+    console.error("[AUTH LOGIN] Confirmation email failed:", error?.message || error);
+    return false;
+  }
+}
+
 // 3. Login
 const SIGN_IN_FAILED = "Invalid email or password. If you signed up with Google, use Continue with Google.";
 
@@ -450,7 +486,13 @@ router.post('/login', loginThrottle({ scope: "user", account: emailFromBody }), 
 
     if (!user.is_verified) {
       console.warn(`[AUTH LOGIN] User not verified: ${maskEmail(normalizedEmail)} from ${clientIp}`);
-      return res.status(403).json({ error: "Account not verified." });
+      const sent = await sendNewConfirmEmail(user);
+      return res.status(403).json({
+        code: "EMAIL_NOT_CONFIRMED",
+        error: sent
+          ? "Confirm your email first. We sent a link to your inbox: open it, then log in here."
+          : "Confirm your email first. We could not send the link right now. Please try again in a few minutes.",
+      });
     }
 
     const token = signUserToken(user.id, user.email, user.auth_version || 0);

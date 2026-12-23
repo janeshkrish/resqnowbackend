@@ -28,17 +28,12 @@ import {
 import { canonicalUploadPath } from "../services/uploadLinks.js";
 import {
   canonicalizeServiceDomain,
-  canonicalizeVehicleFamily,
   normalizeSpecialties,
   normalizeVehicleTypes,
   normalizeServiceCosts,
   resolveTechnicianSignupCredentials,
 } from "../services/serviceNormalization.js";
 import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.js";
-import {
-  indexTechnicianPricingRows,
-  resolveTechnicianDisplayPrice,
-} from "../services/technicianPriceDisplay.js";
 import { getPlatformPricingConfig } from "../services/platformPricing.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing, readDispatchPricingSnapshot } from "../services/dispatchPricingService.js";
 import { ADMIN_NOTIFICATION_TYPES } from "../services/adminNotificationTypes.js";
@@ -60,7 +55,8 @@ import { isLiveTrackingStatus } from "../services/liveTrackingIngestion.js";
 import { resolveLiveTrackingDestination } from "../services/liveTrackingRouteMetrics.js";
 import { buildEtaLocationFields, isEtaTrackedStatus } from "../services/trafficEtaService.js";
 import { normalizeRouteVehicleMode } from "../services/routeService.js";
-import { toPublicNearbyTechnician } from "../services/publicTechnician.js";
+import { findNearbyTechnicians } from "../services/nearbyTechnicians.js";
+import { istDayKey, istDaySql, istDayStartSql } from "../services/istTime.js";
 import {
   markTechnicianHeartbeat,
   markTechnicianLogin,
@@ -71,7 +67,6 @@ import { technicianJoinRequests } from "../services/joinRequestsDefault.js";
 import { ensureCoverageSchema } from "../models/coverageSchema.js";
 import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
-import { getVehicleServicePolicy, evaluateVehicleServiceSupport } from '../services/vehicleServiceCompatibility.js';
 import { parseServicePoint } from "../utils/coordinates.js";
 import { joinRunningRounds } from "../services/dispatchQueueService.js";
 
@@ -2287,185 +2282,19 @@ router.post('/me/pay-dues/order', verifyTechnician, sendDuesOrder);
 router.post('/me/pay-dues/verify', verifyTechnician, confirmDuesPayment);
 
 
-// Haversine Formula for distance in km
-function getDistanceFromLatLonInKm(lat1, lon1, lat2, lon2) {
-  const R = 6371; // Radius of the earth in km
-  const dLat = deg2rad(lat2 - lat1);
-  const dLon = deg2rad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(deg2rad(lat1)) * Math.cos(deg2rad(lat2)) *
-    Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  const d = R * c; // Distance in km
-  return d;
-}
-
-function deg2rad(deg) {
-  return deg * (Math.PI / 180);
-}
-
 /**
  * GET /api/technicians/nearby
- * Returns approved technicians within service range, sorted by score.
+ * Approved technicians whose range reaches the customer, best match first.
  */
 router.get("/nearby", async (req, res) => {
   try {
-    const { lat, lng, service_type } = req.query;
-    const vehicle_type = (req.query.vehicle_type || req.query.vehicleType || "").toLowerCase();
-    const clientIp = req.ip || req.connection.remoteAddress;
-
-    const userLat = lat ? parseFloat(lat) : null;
-    const userLng = lng ? parseFloat(lng) : null;
-    const serviceType = canonicalizeServiceDomain((service_type || "").toLowerCase().replace(/^(car|bike|ev|commercial)-/i, ""));
-    const requestedVehicleType = canonicalizeVehicleFamily(vehicle_type);
-    const nearbyRequest = { service_type: serviceType, vehicle_type,
-      vehicle_subtype: req.query.vehicle_subtype ?? req.query.vehicleSubtype,
-      vehicle_brand: req.query.vehicle_brand ?? req.query.vehicleBrand,
-      request_details_json: req.query.details ?? req.query.request_details_json };
-    const vehiclePolicy = getVehicleServicePolicy(nearbyRequest);
-    nearbyRequest.vehicle_subtype = vehiclePolicy.subtype ?? nearbyRequest.vehicle_subtype;
-    const pricingConfig = await getPlatformPricingConfig();
-    const currency = pricingConfig.currency || "INR";
-
-    console.log(`[API NEARBY] Request from ${clientIp} - lat=${userLat}, lng=${userLng}, service=${serviceType}, vehicle=${vehicle_type}`);
-
-    // Fetch all approved and active technicians
-    const rows = (await db.query("SELECT * FROM technicians WHERE status = 'approved' AND is_active = TRUE"))
-      .filter((row) => !(row.admin_hidden != null && Boolean(Number(row.admin_hidden))));
-    const technicianIds = rows
-      .map((row) => recordId(row.id))
-      .filter((id) => isRecordId(id));
-    const normalizedPricingRows = technicianIds.length > 0
-      ? await db.query(
-          `SELECT
-             technician_id,
-             service_domain,
-             vehicle_type,
-             visit_charge,
-             service_charge,
-             extra_km_charge,
-             labour_min,
-             labour_max,
-             delivery_charge,
-             price_2w_min,
-             price_2w_max,
-             price_4w_min,
-             price_4w_max,
-             base_price,
-             free_km,
-             per_km_price,
-             night_charge,
-             night_type,
-             metadata
-           FROM technician_services
-           WHERE technician_id IN (${technicianIds.map(() => "?").join(", ")})`,
-          technicianIds
-        )
-      : [];
-    const pricingRowsByTechnician = indexTechnicianPricingRows(normalizedPricingRows);
-
-    const technicians = rows
-      .map(row => {
-        const tech = rowToTechnician(row);
-
-        const tLat = row.latitude ? parseFloat(row.latitude) : null;
-        const tLng = row.longitude ? parseFloat(row.longitude) : null;
-
-        let distance = 0;
-        let isWithinRange = true; // Default to true if location unknown (user or tech)
-
-        if (userLat && userLng && tLat && tLng) {
-          distance = getDistanceFromLatLonInKm(userLat, userLng, tLat, tLng);
-          // Filter by service range
-          if (distance > (row.service_area_range || 20)) {
-            isWithinRange = false;
-          }
-        }
-
-        // If technician has no location, we put them at valid distance 0 to show them (fallback)
-
-        return {
-          ...tech,
-          distance: parseFloat(distance.toFixed(2)),
-          isWithinRange,
-        };
-      })
-      .filter(t => t.isWithinRange)
-      .map(t => {
-        const storedRows = pricingRowsByTechnician.get(recordId(t.id)) || [];
-        const candidateRows = storedRows.length > 0
-          ? storedRows
-          : normalizeTechnicianPricingEntries(t.service_costs, { preserveInvalid: true });
-        const resolvedPrice = resolveTechnicianDisplayPrice(candidateRows, {
-          serviceType,
-          vehicleType: requestedVehicleType,
-          vehicleSubtype: nearbyRequest.vehicle_subtype,
-          requestDetails: nearbyRequest.request_details_json,
-          vehicleBrand: nearbyRequest.vehicle_brand,
-        });
-
-        return {
-          ...t,
-          service_pricing_rows: candidateRows,
-          price: resolvedPrice?.price ?? null,
-          base_price: resolvedPrice?.price ?? null,
-          price_breakdown: resolvedPrice?.breakdown ?? null,
-          currency,
-        };
-      });
-
-    // Apply Service Type Filter
-    const filtered = technicians.filter(t => {
-      if ((vehiclePolicy.family === 'ev' || vehiclePolicy.invalidCode) &&
-          (!evaluateVehicleServiceSupport(nearbyRequest, t).eligible || t.price == null)) return false;
-      // If no service type requested, show all
-      if (requestedVehicleType && t.vehicle_types && typeof t.vehicle_types === "object") {
-        const supported = Object.entries(t.vehicle_types)
-          .filter(([, enabled]) => !!enabled)
-          .map(([k]) => canonicalizeVehicleFamily(k));
-        if (supported.length > 0 && !supported.some(family => vehiclePolicy.allowedFamilies.includes(family))) {
-          return false;
-        }
-      }
-
-      if (!serviceType || serviceType === "all") return true;
-
-      const type = canonicalizeServiceDomain(t.service_type || "");
-      // Check specialty list
-      const specs = (t.specialties || []).map(s => canonicalizeServiceDomain(String(s)));
-
-      // Fuzzy match: if any specialty includes the requested type OR requested type includes specialty
-      // Also match against main service_type
-      return specs.some(s => s.includes(serviceType) || serviceType.includes(s)) || type.includes(serviceType);
-    });
-
-    // AI Recommendation Logic (Ranking)
-    const ranked = filtered.map(t => {
-      // Prioritize rating, closer distance, and completed jobs
-      // If distance is 0 (unknown), give slight penalty compared to very close known?
-      // Actually, 0 distance is good score.
-      const score = (t.rating * 20)
-        - (t.distance * 2)
-        + (t.jobs_completed * 0.5);
-
-      return { ...t, score };
-    });
-
-    // Sort by Score DESC
-    ranked.sort((a, b) => b.score - a.score);
-
-    // AI Recommended tag for top 2
-    // Customers only get the public profile; the rest of the record stays server-side.
-    const results = ranked.map((t, index) => toPublicNearbyTechnician({
-      ...t,
-      aiRecommended: index < 2
-    }));
-
-    res.json(results);
+    // Without a real place there is nobody "nearby".
+    const point = parseServicePoint(req.query.lat, req.query.lng);
+    if (!point) return res.json([]);
+    return res.json(await findNearbyTechnicians(await db.getPool(), point, req.query));
   } catch (err) {
     console.error("Nearby error:", err);
-    res.status(500).json({ error: "Failed to fetch nearby technicians." });
+    return res.status(500).json({ error: "Failed to fetch nearby technicians." });
   }
 });
 
@@ -2659,7 +2488,7 @@ router.get("/dashboard-stats", verifyTechnician, async (req, res) => {
       FROM wallet_transactions wt
       WHERE wt.technician_id = ?
         AND wt.entry_type = 'payment_credit'
-        AND DATE(wt.created_at) = CURDATE()
+        AND wt.created_at >= ${istDayStartSql()}
       `,
       [technicianId]
     );
@@ -2713,31 +2542,25 @@ router.get("/earnings-history", verifyTechnician, async (req, res) => {
     const pool = await db.getPool();
 
     const [rows] = await pool.execute(
-      `SELECT DATE(wt.created_at) as date, SUM(wt.amount) as amount
+      `SELECT ${istDaySql("wt.created_at")} as day, SUM(wt.amount) as amount
        FROM wallet_transactions wt
        WHERE wt.technician_id = ?
          AND wt.entry_type = 'payment_credit'
-         AND wt.created_at >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)
-       GROUP BY DATE(wt.created_at)
-       ORDER BY DATE(wt.created_at) ASC`,
+         AND wt.created_at >= ${istDayStartSql(6)}
+       GROUP BY day
+       ORDER BY day ASC`,
       [technicianId]
     );
 
-    // Fill in missing dates with 0
+    // One entry for each of the last 7 days in India, 0 when nothing was earned.
+    const amounts = new Map(rows.map((row) => [String(row.day), row.amount]));
     const history = [];
     for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
-      const match = rows.find((r) => {
-        if (r.date instanceof Date) {
-          return r.date.toISOString().split('T')[0] === dateStr;
-        }
-        return String(r.date || "").split('T')[0] === dateStr;
-      });
+      const day = istDayKey(Date.now(), i);
       history.push({
-        date: d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric' }),
-        amount: match ? roundMoney(match.amount || 0) : 0
+        day,
+        date: new Date(`${day}T00:00:00Z`).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", timeZone: "UTC" }),
+        amount: roundMoney(amounts.get(day) || 0),
       });
     }
 

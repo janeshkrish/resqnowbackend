@@ -1,5 +1,6 @@
 import { getPool } from "../db.js";
 import { toNumber, toPositiveInt } from "./utils.js";
+import { istDayStartSql } from "../services/istTime.js";
 
 export async function getDashboard(req, res) {
   try {
@@ -39,7 +40,7 @@ export async function getDashboard(req, res) {
         `SELECT COUNT(*) AS count
          FROM service_requests
          WHERE LOWER(COALESCE(status, '')) = 'completed'
-           AND DATE(COALESCE(updated_at, completed_at, created_at)) = CURDATE()`
+           AND COALESCE(updated_at, completed_at, created_at) >= ${istDayStartSql()}`
       ),
       pool.query(
         `SELECT AVG(TIMESTAMPDIFF(MINUTE, created_at, COALESCE(started_at, updated_at))) AS avg_response_minutes
@@ -54,7 +55,7 @@ export async function getDashboard(req, res) {
          FROM payments p
          LEFT JOIN service_requests sr ON sr.id = p.service_request_id
          WHERE LOWER(COALESCE(p.status, '')) = 'completed'
-           AND DATE(p.created_at) = CURDATE()
+           AND p.created_at >= ${istDayStartSql()}
            AND (sr.id IS NULL OR LOWER(COALESCE(sr.status, '')) <> 'cancelled')`
       ),
       pool.query(

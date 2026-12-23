@@ -1,5 +1,6 @@
 import { TABLES } from "../models/schema/index.js";
 import { getPool } from "../db.js";
+import { istDayKey } from "./istTime.js";
 import { reverseGeocode } from "./locationProviderService.js";
 import { PROVIDER_FUELS, fetchLiveCityPrices, getProviderConfig } from "./fuelPriceProvider.js";
 
@@ -197,8 +198,8 @@ export function createFuelPriceStore(getPoolFn = getPool) {
 
     async list({ stateKey, areaKey, days }) {
       const p = await pool();
-      const params = [days];
-      let where = "effective_date >= DATE_SUB(CURDATE(), INTERVAL ? DAY)";
+      const params = [istDayKey(Date.now(), Number(days) || 0)];
+      let where = "effective_date >= ?";
       if (stateKey) { where += " AND state_key IN (?, '')"; params.push(stateKey); }
       if (areaKey != null) { where += " AND area_key = ?"; params.push(areaKey); }
       const [rows] = await p.query(

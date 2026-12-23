@@ -44,7 +44,7 @@ function booking() {
     address: "Anna Salai", location_lat: AT.lat, location_lng: AT.lng, amount: 0, payment_method: "cash" };
   const offered = [];
   const run = async (sql, args = []) => {
-    if (/^SELECT \* FROM technicians$/.test(sql.trim())) return [everyone.map((t) => ({ ...t }))];
+    if (/^SELECT \* FROM technicians WHERE status/.test(sql.trim())) return [everyone.map((t) => ({ ...t }))];
     if (/FROM technician_services/.test(sql)) return [[]]; // prices come from the profile
     if (/FROM service_requests/.test(sql)) return [[{ ...row }]];
     if (/INSERT INTO dispatch_offers/.test(sql)) { offered.push(args[1]); return [{ insertId: offered.length }]; }

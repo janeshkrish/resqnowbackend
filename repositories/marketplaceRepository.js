@@ -419,19 +419,6 @@ export async function updatePayoutRecord(conn, payoutId, payload = {}) {
   );
 }
 
-export async function findPaymentRefundByIdempotencyKey(conn, idempotencyKey) {
-  if (!idempotencyKey) return null;
-  const [rows] = await conn.query(
-    `SELECT *
-     FROM payment_refunds
-     WHERE idempotency_key = ?
-     LIMIT 1
-     FOR UPDATE`,
-    [idempotencyKey]
-  );
-  return rows[0] || null;
-}
-
 export async function createPayoutAllocation(conn, payload) {
   const [result] = await conn.execute(
     `INSERT INTO payout_allocations (

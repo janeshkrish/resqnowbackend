@@ -18,7 +18,7 @@ test('keeps only what a customer should see, with the profile photo', () => {
   const view = toPublicNearbyTechnician(record);
   assert.deepEqual(Object.keys(view).sort(), [
     'aiRecommended', 'base_price', 'currency', 'distance', 'experience', 'id', 'is_available', 'jobs_completed',
-    'latitude', 'longitude', 'name', 'price', 'profile_photo', 'rating', 'score', 'service_type', 'specialties',
+    'latitude', 'longitude', 'name', 'price', 'profile_photo', 'rating', 'reviews_count', 'score', 'service_type', 'specialties',
     'vehicle_types', 'verification_status',
   ]);
   assert.equal(view.profile_photo, '/uploads/technicians/42/photo.jpg');
@@ -26,6 +26,13 @@ test('keeps only what a customer should see, with the profile photo', () => {
   for (const secret of ['owner@example.com', '9876543210', '1234 5678 9012', 'ABCDE1234F', 'owner@upi', '90000', '12 Main Road', 'g.jpg', 'cv.pdf']) {
     assert.equal(serialized.includes(secret), false, secret);
   }
+});
+
+test('a rating is shown only when customers gave it', () => {
+  const shown = (extra) => toPublicNearbyTechnician({ ...record, ...extra }).rating;
+  assert.equal(shown({ rating: '4.90', reviews_count: 12 }), 4.9);
+  assert.equal(shown({ rating: '5.00', reviews_count: 0 }), 0);
+  assert.equal(shown({ rating: 5, reviews_count: undefined }), 0);
 });
 
 test('a technician without a photo gets null, not an empty path', () => {

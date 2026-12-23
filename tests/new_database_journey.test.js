@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+import { PASSWORD, redisUrl, startLiveServer, until } from "./helpers/liveServer.mjs";
+
+// The whole booking journey on a database the server has just made itself. Accepting a job failed
+// there: service_requests.price existed only in the live database, not in the schema.
+
+const PLACE = { lat: 11.0168, lng: 76.9558 };
+
+test("a new, empty database can take a booking from request to payment and review",
+  { skip: !redisUrl && "needs DISPATCH_TEST_REDIS_URL", timeout: 120_000 }, async (t) => {
+    const server = await startLiveServer({ redisDb: 14 });
+    try {
+      const customer = await server.addCustomer();
+      const technician = await server.addTechnician();
+      const customerToken = await server.login("/api/users/login", { email: customer.email });
+      const technicianToken = await server.login("/api/technicians/login", { email: technician.email });
+      const adminToken = await server.login("/api/admin/login", { email: "admin@example.invalid" });
+      const asCustomer = (method, route, body, headers) => server.call(method, route, { token: customerToken, body, headers });
+      const asTechnician = (method, route, body) => server.call(method, route, { token: technicianToken, body });
+      const asAdmin = (method, route, body) => server.call(method, route, { token: adminToken, body });
+      const ok = (answer) => { assert.ok(answer.status < 300, `${answer.status} ${JSON.stringify(answer.body)}`); return answer.body; };
+      let bookingId;
+
+      await t.test("the technician is found nearby, as a new one without a rating", async () => {
+        const [found, ...others] = ok(await server.call("GET", `/api/technicians/nearby?lat=${PLACE.lat}&lng=${PLACE.lng}&service_type=car-flat-tire&vehicle_type=car`));
+        assert.equal(others.length, 0);
+        assert.equal(found.id, technician.id);
+        assert.equal(found.price, 300);
+        assert.deepEqual([found.rating, found.reviews_count], [0, 0]);
+      });
+
+      await t.test("technicians far away, or without a saved location, are not shown", async () => {
+        await server.addTechnician({ name: "No location", latitude: null, longitude: null });
+        await server.addTechnician({ name: "In Chennai", latitude: 13.0827, longitude: 80.2707, service_area_range: 200 });
+        await server.addTechnician({ name: "Just out of range", latitude: 11.2, longitude: 76.9558, service_area_range: 15 });
+        await server.addTechnician({ name: "Hidden by admin", admin_hidden: 1 });
+        const names = async (place) => ok(await server.call("GET", `/api/technicians/nearby?${place}&service_type=car-flat-tire&vehicle_type=car`)).map((item) => item.name);
+        assert.deepEqual(await names("lat=11.02&lng=76.96"), ["Test Technician"]);
+        assert.deepEqual(await names("lat=26.9124&lng=75.7873"), [], "nobody is near Jaipur");
+        assert.deepEqual(await names("lat=&lng="), []);
+      });
+
+      await t.test("the database goes straight to the technicians in the area", async () => {
+        const { nearbyTechnicianSql } = await import("../services/technicianSearch.js");
+        const near = nearbyTechnicianSql(PLACE);
+        const [plan] = await server.pool.query(`EXPLAIN SELECT id FROM technicians WHERE ${near.where}`, near.values);
+        assert.match(String(plan[0].possible_keys), /idx_technicians_nearby/);
+      });
+
+      await t.test("booking, offer and acceptance", async () => {
+        bookingId = ok(await asCustomer("POST", "/api/service-requests", { service_type: "car-flat-tire", vehicle_type: "car", vehicle_model: "Swift",
+          address: "Gandhipuram, Coimbatore", location_lat: PLACE.lat, location_lng: PLACE.lng, contact_name: "Test Customer", contact_phone: "9000000001" },
+          { "Idempotency-Key": randomUUID() })).id;
+        const offer = await until(async () => (await server.pool.query("SELECT id FROM dispatch_offers WHERE service_request_id = ? AND technician_id = ? AND status = 'pending'", [bookingId, technician.id]))[0][0], "the technician has an offer");
+        ok(await asTechnician("POST", `/api/service-requests/${bookingId}/accept`, { offerId: offer.id }));
+        const [[row]] = await server.pool.query("SELECT status, technician_id, price FROM service_requests WHERE id = ?", [bookingId]);
+        assert.equal(row.status, "accepted");
+        assert.equal(row.technician_id, technician.id);
+        assert.ok(Number(row.price) > 0, "the agreed price is kept");
+      });
+
+      await t.test("a customer with an open booking cannot be deleted", async () => {
+        const answer = await asAdmin("DELETE", `/api/admin/users/${customer.id}`);
+        assert.equal(answer.status, 409, JSON.stringify(answer.body));
+        assert.match(answer.body.message, /still open/);
+        const [[{ n }]] = await server.pool.query("SELECT COUNT(*) AS n FROM service_requests WHERE id = ?", [bookingId]);
+        assert.equal(n, 1);
+      });
+
+      await t.test("the work, the cash payment and the review", async () => {
+        for (const status of ["en-route", "arrived", "in-progress", "completed"]) ok(await asTechnician("PATCH", `/api/service-requests/${bookingId}/technician-status`, { status }));
+        const chosen = ok(await asCustomer("POST", "/api/payments/cash", { requestId: bookingId }));
+        const { intentId, amountPaise, currency } = chosen.cash_intent;
+        ok(await asTechnician("POST", "/api/payments/cash/confirm", { requestId: bookingId, received: true, intentId, amountPaise, currency }));
+        const [[row]] = await server.pool.query("SELECT status, payment_status FROM service_requests WHERE id = ?", [bookingId]);
+        assert.match(`${row.status} ${row.payment_status}`, /paid|completed/);
+        assert.ok(ok(await asTechnician("GET", "/api/technicians/me/dues")).total > 0, "the cash job leaves a platform fee to pay");
+        ok(await asCustomer("POST", "/api/users/reviews", { technician_id: technician.id, request_id: bookingId, rating: 4, comment: "Good work" }));
+        const [[{ rating }]] = await server.pool.query("SELECT rating FROM technicians WHERE id = ?", [technician.id]);
+        assert.equal(Number(rating), 4);
+      });
+
+      await t.test("the admin lists work", async () => {
+        const users = ok(await asAdmin("GET", "/api/admin/users"));
+        assert.equal(users.find((user) => user.id === customer.id).email_confirmed, true);
+        for (const route of ["/api/admin/dashboard", "/api/admin/analytics", "/api/admin-extended/analytics/pilot", "/api/admin-extended/complaints", "/api/technicians/list?status=approved"]) {
+          const answer = await asAdmin("GET", route);
+          assert.equal(answer.status, 200, `${route}: ${JSON.stringify(answer.body).slice(0, 300)}`);
+        }
+      });
+
+      await t.test("a complaint can be taken by email address or id; an unknown admin is refused clearly", async () => {
+        const { complaintId } = ok(await asAdmin("POST", "/api/admin-extended/complaints", { title: "Late", severity: "low" }));
+        const taken = ok(await asAdmin("POST", `/api/admin-extended/complaints/${complaintId}/assign`, { assignedAdminId: "Admin@example.invalid" }));
+        const [[admin]] = await server.pool.query("SELECT id FROM users WHERE role = 'admin'");
+        assert.equal(taken.assignedAdminId, admin.id);
+        ok(await asAdmin("POST", `/api/admin-extended/complaints/${complaintId}/assign`, { assignedAdminId: admin.id }));
+        assert.equal(ok(await asAdmin("GET", `/api/admin-extended/complaints/${complaintId}`)).complaint.assigned_admin_email, "admin@example.invalid");
+        const unknown = await asAdmin("POST", `/api/admin-extended/complaints/${complaintId}/assign`, { assignedAdminId: "nobody@example.invalid" });
+        assert.equal(unknown.status, 400);
+        assert.match(unknown.body.error, /no admin/i);
+      });
+
+      await t.test("a customer the admin adds can confirm the address and log in; the link is not a login", async () => {
+        const email = `${randomUUID()}@example.invalid`;
+        const { id } = ok(await asAdmin("POST", "/api/admin/users", { name: "Added", email, password: PASSWORD }));
+        const refused = await server.call("POST", "/api/users/login", { body: { email, password: PASSWORD } });
+        assert.equal(refused.status, 403);
+        process.env.JWT_SECRET = "live-test-secret-live-test-secret";
+        const { signConfirmEmailToken } = await import("../services/loginToken.js");
+        const link = signConfirmEmailToken({ userId: id, email });
+        assert.equal((await server.call("GET", "/api/users/me/settings", { token: link })).status, 401);
+        assert.equal((await server.call("GET", "/api/auth/verify", { token: link })).status, 401);
+        assert.equal((await server.call("GET", `/api/users/confirm-email?token=${customerToken}`)).status, 400);
+        ok(await server.call("GET", `/api/users/confirm-email?token=${link}`));
+        await server.login("/api/users/login", { email });
+      });
+
+      await t.test("when nothing is open any more, the customer can be deleted", async () => {
+        ok(await asAdmin("DELETE", `/api/admin/users/${customer.id}`));
+      });
+    } catch (error) {
+      t.diagnostic(server.log().split("\n").filter((line) => /error|failed/i.test(line)).slice(-15).join("\n"));
+      throw error;
+    } finally {
+      await server.stop();
+    }
+  });

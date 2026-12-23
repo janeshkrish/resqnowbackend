@@ -514,6 +514,7 @@ export async function updateTechniciansTableSchema() {
   await addIndexIfNotExists(p, "technicians", "idx_technicians_is_logged_in", "is_logged_in");
   await addIndexIfNotExists(p, "technicians", "idx_technicians_last_seen_at", "last_seen_at");
   await addIndexIfNotExists(p, "technicians", "idx_technicians_login_reminder", "login_reminder_sent_at");
+  await addIndexIfNotExists(p, "technicians", "idx_technicians_nearby", "status, is_active, latitude, longitude");
 
   // New column for user phone
   await addColumnIfNotExists(p, 'users', 'phone VARCHAR(50)');
@@ -897,6 +898,7 @@ export async function updateServiceRequestsTableSchema() {
   await addColumnIfNotExists(p, 'service_requests', 'vehicle_type VARCHAR(100)');
   await addColumnIfNotExists(p, 'service_requests', 'description TEXT');
   await addColumnIfNotExists(p, 'service_requests', 'service_charge DECIMAL(10,2) DEFAULT 0.00');
+  await addColumnIfNotExists(p, 'service_requests', 'price DECIMAL(10,2) NULL');
   await addColumnIfNotExists(p, 'service_requests', 'applied_coupon_code VARCHAR(64)');
   await addColumnIfNotExists(p, 'service_requests', 'applied_discount_percent DECIMAL(8,6) DEFAULT 0.000000');
   await addColumnIfNotExists(p, 'service_requests', 'applied_discount_amount DECIMAL(10,2) DEFAULT 0.00');

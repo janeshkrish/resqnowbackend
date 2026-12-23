@@ -129,11 +129,12 @@ test("the real queue asks every free technician at once, says when nobody is fre
         searches = 0;
         await book();
         await until(told, "the customer is told nobody is free");
-        assert.equal(searches, 7, "the first search and DISPATCH_MAX_RETRIES more");
+        // Tries 0 1 2 3 4 6: from the fifth on, a longer wait counts as two.
+        assert.equal(searches, 6, "the search is repeated until DISPATCH_MAX_RETRIES tries are used up");
         await pause(1100); // the restart time keeps whole seconds
         await tryAgain();
         await until(told, "the customer is told again");
-        assert.equal(searches, 14);
+        assert.equal(searches, 12);
       });
 
       await t.test("start-up recovery leaves a request alone while the queue still works on it", async () => {

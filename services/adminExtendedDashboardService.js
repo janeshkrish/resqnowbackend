@@ -1,4 +1,5 @@
 import { getPool } from "../db.js";
+import { istDayStartSql } from "./istTime.js";
 
 function adminExtendedToNumber(value, fallback = 0) {
   const parsed = Number(value);
@@ -37,7 +38,7 @@ export async function adminExtendedGetDashboardMetrics() {
       `SELECT COUNT(*) AS count
        FROM service_requests
        WHERE LOWER(COALESCE(status, '')) = 'completed'
-         AND DATE(COALESCE(updated_at, completed_at, created_at)) = CURDATE()`
+         AND COALESCE(updated_at, completed_at, created_at) >= ${istDayStartSql()}`
     ),
     pool.query(
       `SELECT AVG(TIMESTAMPDIFF(MINUTE, created_at, COALESCE(started_at, updated_at))) AS avg_response_minutes
@@ -52,7 +53,7 @@ export async function adminExtendedGetDashboardMetrics() {
        FROM payments p
        LEFT JOIN service_requests sr ON sr.id = p.service_request_id
        WHERE LOWER(COALESCE(p.status, '')) = 'completed'
-         AND DATE(p.created_at) = CURDATE()
+         AND p.created_at >= ${istDayStartSql()}
          AND (sr.id IS NULL OR LOWER(COALESCE(sr.status, '')) <> 'cancelled')`
     ),
     pool.query(

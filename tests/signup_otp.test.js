@@ -60,3 +60,33 @@ test("asking again within a minute is refused with the time left", async () => {
   assert.ok(Number(again.headers["Retry-After"]) > 0 && Number(again.headers["Retry-After"]) <= 60);
   assert.equal(sent.length, 1);
 });
+
+test("the code is never written to the server log", async () => {
+  await post("/send-otp", { name: "Devi", email: "devi@example.test", password: "Passw0rd!" });
+  assert.equal(logged.some((line) => line.includes(codeIn(sent[0]))), false);
+});
+
+test("sign-up and the code check use the same password rule", async () => {
+  const short = await post("/send-otp", { name: "Mani", email: "mani@example.test", password: "seven77" });
+  assert.equal(short.status, 400);
+  assert.match(short.body.error, /at least 8 characters/);
+  await post("/send-otp", { name: "Mani", email: "mani@example.test", password: "Passw0rd!" });
+  const otp = codeIn(sent[0]);
+  for (const password of ["x", 12345678, "é".repeat(40)]) {
+    const answer = await post("/verify-otp", { name: "Mani", email: "mani@example.test", password, otp });
+    assert.equal(answer.status, 400, JSON.stringify(answer.body));
+    assert.match(answer.body.error, /Password/);
+  }
+  assert.equal(accounts.size, 0);
+});
+
+test("a code sent as a number works too", async () => {
+  await post("/send-otp", { name: "Kavi", email: "kavi@example.test", password: "Passw0rd!" });
+  const answer = await post("/verify-otp", { name: "Kavi", email: "kavi@example.test", password: "Passw0rd!", otp: Number(codeIn(sent[0])) });
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+});
+
+test("a name cannot put its own HTML into the email", async () => {
+  await post("/send-otp", { name: '<a href="https://evil.test">win</a>', email: "html@example.test", password: "Passw0rd!" });
+  assert.equal(sent[0].html.includes("<a href"), false);
+});

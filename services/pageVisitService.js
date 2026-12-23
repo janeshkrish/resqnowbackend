@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getPool } from '../db.js';
+import { istDayStartSql } from './istTime.js';
 
 export async function recordPageVisit({
   id: providedId,
@@ -70,7 +71,7 @@ export async function recordPageVisit({
 function resolveDateFilter(range = 'today') {
   switch (range) {
     case 'today':
-      return 'created_at >= CURDATE()';
+      return `created_at >= ${istDayStartSql()}`;
     case '7d':
       return 'created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)';
     case '30d':
@@ -80,7 +81,7 @@ function resolveDateFilter(range = 'today') {
     case 'all':
       return '1=1';
     default:
-      return 'created_at >= CURDATE()';
+      return `created_at >= ${istDayStartSql()}`;
   }
 }
 

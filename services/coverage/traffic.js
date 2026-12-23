@@ -1,6 +1,6 @@
 import axios from "axios";
 import { getRoute } from "../routeService.js";
-import { istDayStart, istHour } from "../istTime.js";
+import { istDayKey, istDayStart, istHour } from "../istTime.js";
 import { distanceKm } from "./geo.js";
 import { rows, toMs } from "./store.js";
 
@@ -24,7 +24,7 @@ const WANTED_PER_DISTRICT = 24;
 const REMEMBER_MS = 3 * DAY_MS;
 const weightAt = (hour) => ((hour >= 8 && hour < 11) || (hour >= 17 && hour < 21) ? 3 : hour >= 6 && hour < 23 ? 2 : 0.5);
 const weightOfDay = Array.from({ length: 24 }, (_, hour) => weightAt(hour)).reduce((sum, weight) => sum + weight, 0) * (3_600_000 / ROUND_MS);
-export const istDate = (ms) => new Date(istDayStart(ms) + 330 * 60_000).toISOString().slice(0, 10);
+export const istDate = (ms) => istDayKey(ms);
 
 /** How many questions the round that starts now may ask, so that what is left lasts until midnight. */
 export function roundAllowance({ left, limit, now }) {

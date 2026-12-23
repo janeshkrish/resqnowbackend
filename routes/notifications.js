@@ -1,16 +1,8 @@
 import express from "express";
-import jwt from "jsonwebtoken";
+import { verifyLoginToken } from "../services/loginToken.js";
 import { notificationService } from "../services/notificationService.js";
 
 const router = express.Router();
-
-function getJwtSecret() {
-  const secret = String(process.env.JWT_SECRET || "").trim();
-  if (!secret) {
-    throw new Error("JWT_SECRET is not configured.");
-  }
-  return secret;
-}
 
 function authenticateAny(req, res, next) {
   const authHeader = String(req.headers.authorization || "");
@@ -20,8 +12,7 @@ function authenticateAny(req, res, next) {
 
   try {
     const token = authHeader.slice(7);
-    const payload = jwt.verify(token, getJwtSecret());
-    const role = String(payload?.role || payload?.type || "user").trim().toLowerCase();
+    const { payload, role } = verifyLoginToken(token);
 
     if (role === "technician") {
       const userId = payload?.id || payload?.technicianId;
@@ -30,7 +21,7 @@ function authenticateAny(req, res, next) {
       return next();
     }
 
-    if (role === "user" || role === "admin" || role === "") {
+    if (role === "user" || role === "admin") {
       const userId = payload?.userId || payload?.id;
       if (!userId) return res.status(401).json({ error: "Invalid user token payload." });
       req.deviceUser = { userType: "user", userId: String(userId) };

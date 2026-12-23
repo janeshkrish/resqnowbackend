@@ -18,7 +18,9 @@ export function toPublicNearbyTechnician(technician = {}) {
     specialties: Array.isArray(technician.specialties) ? technician.specialties.map(String) : [],
     vehicle_types: technician.vehicle_types && typeof technician.vehicle_types === "object" ? technician.vehicle_types : {},
     experience: number(technician.experience) ?? 0,
-    rating: number(technician.rating) ?? 0,
+    // A new technician has a starting value of 5.0 stored; nobody has given it, so it is not shown.
+    rating: number(technician.reviews_count) > 0 ? number(technician.rating) ?? 0 : 0,
+    reviews_count: number(technician.reviews_count) ?? 0,
     jobs_completed: number(technician.jobs_completed) ?? 0,
     verification_status: text(technician.verification_status),
     profile_photo: photo || null,

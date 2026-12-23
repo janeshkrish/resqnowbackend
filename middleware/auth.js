@@ -1,4 +1,5 @@
 import jwt from "jsonwebtoken";
+import { verifyLoginToken } from "../services/loginToken.js";
 import { ensureAdminIdentity } from "../models/userIdentity.js";
 import { isUuid } from "../models/identifiers.js";
 import { ADMIN_TOKEN_TTL, currentAdminSessionVersion, isCurrentAdminSession } from "../services/adminCredentials.js";
@@ -11,10 +12,6 @@ function getJwtSecret() {
     throw new Error("JWT_SECRET is not configured.");
   }
   return secret;
-}
-
-function resolveTokenRole(payload) {
-  return String(payload?.role || payload?.type || "").trim().toLowerCase();
 }
 
 // Fix #14: the global guard (middleware/credentialSessions.js) refuses signed-out sessions on
@@ -50,11 +47,11 @@ async function checkTechnician(req, res, next, choosingPassword) {
   }
   let payload;
   try {
-    payload = jwt.verify(auth.slice(7), getJwtSecret());
+    let role;
+    ({ payload, role } = verifyLoginToken(auth.slice(7)));
     if (!isUuid(payload.id || payload.technicianId)) return res.status(401).json({ error: "Please sign in again." });
-    const role = resolveTokenRole(payload);
     if (role !== "technician") {
-      console.log(`[Auth] Forbidden: Expected technician, got ${role || "unknown"}`);
+      console.log(`[Auth] Forbidden: Expected technician, got ${role}`);
       return res.status(403).json({ error: "Forbidden" });
     }
     if (payload.pwc && !choosingPassword) {
@@ -83,10 +80,9 @@ export async function verifyUser(req, res, next) {
   let payload;
   let role;
   try {
-    payload = jwt.verify(auth.slice(7), getJwtSecret());
+    ({ payload, role } = verifyLoginToken(auth.slice(7)));
     if (!isUuid(payload.userId || payload.id)) return res.status(401).json({ error: "Please sign in again." });
-    role = resolveTokenRole(payload);
-    if (role && role !== "user" && role !== "admin") {
+    if (role !== "user" && role !== "admin") {
       return res.status(403).json({ error: "Forbidden" });
     }
   } catch (err) {
@@ -110,9 +106,8 @@ export function verifyAdmin(req, res, next) {
     return res.status(401).json({ error: "Unauthorized" });
   }
   try {
-    const payload = jwt.verify(auth.slice(7), getJwtSecret());
+    const { payload, role } = verifyLoginToken(auth.slice(7));
     if (!isUuid(payload.userId || payload.id)) return res.status(401).json({ error: "Please sign in again." });
-    const role = resolveTokenRole(payload);
     if (role !== "admin") {
       return res.status(403).json({ error: "Forbidden" });
     }

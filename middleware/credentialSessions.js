@@ -1,5 +1,5 @@
-import jwt from 'jsonwebtoken';
 import { validateCredentialSession } from '../services/credentialSessions.js';
+import { verifyLoginToken } from '../services/loginToken.js';
 
 // Fix #14: the role checks in middleware/auth.js skip their own session-version lookup
 // only when this guard has already checked the very same Authorization header.
@@ -19,9 +19,9 @@ export function credentialSessions({ validateSession = validateCredentialSession
     const authorization = req.headers.authorization;
     if (!authorization?.startsWith('Bearer ')) return next();
     let payload;
-    try { payload = jwt.verify(authorization.slice(7), String(process.env.JWT_SECRET || '').trim()); }
-    catch { return next(); } // Existing role middleware handles malformed/expired tokens.
-    const role = String(payload.role || payload.type || 'user').toLowerCase();
+    let role;
+    try { ({ payload, role } = verifyLoginToken(authorization.slice(7))); }
+    catch { return next(); } // The role checks refuse malformed, expired and non-login tokens.
     // Admins are validated too (by ADMIN_SESSION_VERSION); their tokens must carry sv.
     const sessionVersion = role === 'admin' ? payload.sv : (payload.sv ?? 0);
     // A temporary-password login may only choose the new password (or log out). Covers every route,
