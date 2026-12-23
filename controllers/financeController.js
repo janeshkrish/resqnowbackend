@@ -11,6 +11,7 @@ import {
   settlePaymentToTechnician,
 } from "../services/marketplacePayoutService.js";
 import { refundMarketplacePayment } from "../services/marketplaceRefundService.js";
+import { REFUND_STATUS } from "../models/marketplaceConstants.js";
 import {
   getAdminWithdrawalRequests as getMarketplaceWithdrawalRequests,
   markWithdrawalRequestPaid,
@@ -690,25 +691,11 @@ export async function refundTransaction(req, res) {
       at: new Date().toISOString(),
     });
 
-    return res.json(result);
+    // 202: saved, but Razorpay has not confirmed it yet. The server finishes it by itself.
+    return res.status(result.status === REFUND_STATUS.started ? 202 : 200).json(result);
   } catch (error) {
     console.error("[admin.finance.refund] failed:", error?.message || error);
-    const message = String(error?.message || "Failed to process refund.");
-    if (error?.gatewayRefundId) {
-      return res.status(502).json({
-        error: `${message} Gateway refund was created, but internal ledger sync needs a retry.`,
-        gatewayRefundId: error.gatewayRefundId,
-      });
-    }
-    if (
-      message.includes("not found") ||
-      message.includes("Only completed payments") ||
-      message.includes("Refund amount") ||
-      message.includes("Cannot auto-refund") ||
-      message.includes("insufficient")
-    ) {
-      return res.status(409).json({ error: message });
-    }
+    if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message, code: error.code });
     return res.status(500).json({ error: "Failed to process refund." });
   }
 }
