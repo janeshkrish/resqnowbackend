@@ -111,22 +111,22 @@ test("input checks, limits and private data on the real server", { skip: !redisU
       assert.equal(row.is_active, 0);
     });
 
-    await t.test("changing only a technician's name keeps the prices", async () => {
+    await t.test("changing only a technician's name keeps the prices, and the two old edit addresses are gone", async () => {
       const adminToken = await server.login("/api/admin/login", { email: "admin@example.invalid" });
+      const edit = (path, body) => server.call("PUT", path, { token: adminToken, body });
+      for (const path of [`/api/admin/update-technician/${technician.id}`, `/api/admin/technicians/${technician.id}`]) {
+        assert.equal((await edit(path, { name: "New name" })).status, 404, path);
+      }
       await server.pool.query("UPDATE technicians SET service_costs = ? WHERE id = ?", [JSON.stringify([{ service_domain: "flat-tire", price_4w: 450 }]), technician.id]);
-      const answer = await server.call("PUT", `/api/admin/update-technician/${technician.id}`, { token: adminToken, body: { name: "New name" } });
-      assert.equal(answer.status, 200, JSON.stringify(answer.body));
-      const [[row]] = await server.pool.query("SELECT name, service_costs FROM technicians WHERE id = ?", [technician.id]);
-      assert.equal(row.name, "New name");
-      assert.match(JSON.stringify(row.service_costs), /450/);
-
-      const edit = (body) => server.call("PUT", `/api/admin/technicians/${technician.id}`, { token: adminToken, body });
-      assert.equal((await edit({ name: "Second name", email: technician.email })).status, 200, "without phone or status");
-      const wrong = await edit({ name: "Second name", email: technician.email, status: "banana" });
-      assert.deepEqual([wrong.status, wrong.body.field], [400, "status"]);
-      assert.equal((await edit({ name: { first: "x" } })).status, 400);
-      const [[kept]] = await server.pool.query("SELECT name, phone, status, service_type FROM technicians WHERE id = ?", [technician.id]);
-      assert.deepEqual({ ...kept }, { name: "Second name", phone: technician.phone, status: "approved", service_type: technician.service_type });
+      for (const body of [{}, { name: "New name" }, { name: "New name", phone: "12" }]) {
+        assert.equal((await edit(`/api/technicians/${technician.id}/profile`, body)).status, 400, JSON.stringify(body));
+      }
+      const read = async () => (await server.pool.query("SELECT name, email, phone, status, service_type, address, latitude, longitude, service_costs, specialties, vehicle_types, documents, working_hours FROM technicians WHERE id = ?", [technician.id]))[0][0];
+      const before = await read();
+      const saved = await edit(`/api/technicians/${technician.id}/profile`, { name: "New name", phone: before.phone });
+      assert.equal(saved.status, 200, JSON.stringify(saved.body));
+      assert.match(JSON.stringify(before.service_costs), /450/);
+      assert.deepEqual(await read(), { ...before, name: "New name" });
     });
 
     await t.test("wrong technician profiles and vehicles get a clear answer", async () => {

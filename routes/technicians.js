@@ -1235,6 +1235,21 @@ function technicianSignupColumns(body, credentials, passwordHash) {
   };
 }
 
+// Where a column's value comes from, when that is not a field of the same name.
+const COLUMN_SOURCES = {
+  email: null, password_hash: null,
+  upi_id: ["payment_details", "upi_id"], upi_name: ["payment_details", "upi_name"],
+  service_type: ["specialties"], location: ["locality", "address"], service_area_range: ["serviceAreaRange"],
+};
+
+/** An edit changes only what was sent: a missing price list must never empty the saved one. */
+function onlySentColumns(record, body) {
+  return Object.fromEntries(Object.entries(record).filter(([column]) => {
+    const sources = column in COLUMN_SOURCES ? COLUMN_SOURCES[column] : [column];
+    return !sources || sources.some((field) => body[field] !== undefined);
+  }));
+}
+
 async function syncTechnicianSignupPricing(connection, technicianId, body) {
   if (body.pricing_config || body.service_costs) {
     const payloadToSync = body.pricing_config || body.service_costs;
@@ -2715,7 +2730,7 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     }
     const credentials = { storageEmail: email || current.email };
     const passwordHash = password ? await bcrypt.hash(password, 10) : null;
-    const record = technicianSignupColumns(body, credentials, passwordHash);
+    const record = onlySentColumns(technicianSignupColumns(body, credentials, passwordHash), body);
     if (!passwordHash) delete record.password_hash;
     const columns = Object.keys(record);
 

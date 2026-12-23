@@ -133,13 +133,13 @@ for (const path of ["/register", "/create"]) {
   });
 }
 
-test("an admin phone or pricing edit preserves actual fleet records and unavailable status", async () => {
+test("an admin pricing edit preserves actual fleet records and unavailable status", async () => {
   state.technicians = [{ id: 7, name: "Towing operator", specialties: '["towing"]', service_type: "towing", service_costs: JSON.stringify(pricing) }];
   const fleet = [{ id: 11, technician_id: 7, vehicle_type: "flatbed", vehicle_number: "TN01AB1234", capacity: "3 tonnes", status: "offline" }];
   state.fleet = clone(fleet);
   const res = response();
-  await handler(adminRouter, "/update-technician/:id", "put")({ params: { id: "7" }, body: { phone: "9876543211", service_costs: clone(pricing) } }, res);
-  assert.equal(res.statusCode, 200);
+  await handler(adminRouter, "/technician/:id/pricing", "put")({ params: { id: "7" }, body: { service_costs: clone(pricing) } }, res);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
   assert.deepEqual(state.fleet, fleet);
 });
 

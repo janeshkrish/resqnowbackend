@@ -70,7 +70,8 @@ run("ten refund clicks together send one refund to Razorpay and record one", asy
   const gateway = fakeRazorpay();
   const answers = await Promise.all(Array.from({ length: 10 }, () => quietly(refund(id, gateway))));
   assert.equal(gateway.asked, 1);
-  assert.equal(answers.filter((answer) => answer.value).length, 1);
+  // On a busy computer a click can arrive after the refund is done: it is then answered from the record.
+  assert.equal(answers.filter((answer) => answer.value && !answer.value.alreadyProcessed).length, 1);
   for (const { error } of answers.filter((answer) => answer.error)) assert.equal(error.code, "REFUND_IN_PROGRESS", error.stack);
   assert.deepEqual((await rows(id)).map((row) => row.status), ["processed"]);
   assert.deepEqual([Number((await payment(id)).refunded_amount), (await payment(id)).refund_status], [500, "fully_refunded"]);

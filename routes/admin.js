@@ -9,7 +9,6 @@ import { addClient } from "../sse.js";
 import { signAdminToken, verifyAdmin } from "../middleware/auth.js";
 import { adminEmail as configuredAdminEmail, checkAdminLogin } from "../services/adminCredentials.js";
 import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
-import { PHONE_TAKEN, isTechnicianPhoneTaken, loginPhone } from "../services/technicianLoginPhone.js";
 import { waitingJoinRequests } from "../services/technicianJoinRequests.js";
 import { sendConfirmEmail } from "../services/confirmEmail.js";
 import { passwordProblem } from "../services/passwordRules.js";
@@ -63,7 +62,6 @@ import {
   triggerWalletPayout,
 } from "../controllers/financeController.js";
 import { getAnalytics } from "../controllers/analyticsController.js";
-import { textProblem } from "../utils/textInput.js";
 import {
   createComplaint,
   getComplaints,
@@ -876,106 +874,6 @@ router.put("/technician/:id/pricing", async (req, res) => {
   }
 });
 
-router.put("/update-technician/:id", async (req, res) => {
-  const technicianId = recordId(req.params.id);
-  if (!isRecordId(technicianId)) {
-    return res.status(400).json({ error: "Invalid technician id." });
-  }
-
-  const pool = await db.getPool();
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    const [existingRows] = await conn.query("SELECT * FROM technicians WHERE id = ? LIMIT 1", [technicianId]);
-    if (!Array.isArray(existingRows) || existingRows.length === 0) {
-      await conn.rollback();
-      return res.status(404).json({ error: "Technician not found." });
-    }
-    const existing = existingRows[0];
-
-    const shopName = String(req.body?.shop_name ?? req.body?.name ?? existing.name ?? "").trim();
-    if (!shopName) {
-      await conn.rollback();
-      return res.status(400).json({ error: "Shop name is required." });
-    }
-
-    const proprietorName = String(req.body?.proprietor_name ?? existing.proprietor_name ?? "").trim();
-    const contactNumber = String(req.body?.contact ?? req.body?.phone ?? existing.phone ?? "").trim();
-    const address = String(req.body?.address ?? existing.address ?? "").trim();
-    if (loginPhone(contactNumber) !== loginPhone(existing.phone) && await isTechnicianPhoneTaken(conn, contactNumber, technicianId)) {
-      await conn.rollback();
-      return res.status(409).json({ error: PHONE_TAKEN });
-    }
-
-    const incomingServices = normalizeStringArray(req.body?.services ?? req.body?.specialties);
-    const currentServices = normalizeStringArray(safeJsonParse(existing.specialties, []));
-    const specialties = incomingServices.length > 0 ? incomingServices : currentServices;
-    const primaryService =
-      canonicalizeServiceDomain(req.body?.service_type || specialties[0] || existing.service_type || "other") ||
-      canonicalizeServiceDomain(existing.service_type) ||
-      "other";
-
-    const serviceCostsInput = req.body?.service_costs ?? req.body?.services_pricing ?? req.body?.pricing_config;
-    const serviceCostsNormalized =
-      serviceCostsInput != null
-        ? normalizeServiceCostEntries(serviceCostsInput)
-        : safeJsonParse(existing.service_costs, []);
-
-    const pricingInput = req.body?.pricing;
-    const pricing = pricingInput != null ? safeJsonParse(pricingInput, {}) : safeJsonParse(existing.pricing, {});
-
-    const documentsInput = req.body?.verification_images ?? req.body?.documents;
-    const documents =
-      documentsInput != null
-        ? safeJsonParse(documentsInput, {})
-        : safeJsonParse(existing.documents, {});
-
-    await conn.execute(
-      `UPDATE technicians
-       SET name = ?,
-           proprietor_name = ?,
-           phone = ?,
-           address = ?,
-           service_type = ?,
-           specialties = ?,
-           pricing = ?,
-           service_costs = ?,
-           documents = ?
-       WHERE id = ?`,
-      [
-        shopName,
-        proprietorName || null,
-        contactNumber || null,
-        address || null,
-        primaryService,
-        JSON.stringify(specialties),
-        JSON.stringify(pricing && typeof pricing === "object" ? pricing : {}),
-        JSON.stringify(Array.isArray(serviceCostsInput) ? serviceCostsInput : serviceCostsNormalized ?? []),
-        JSON.stringify(documents && typeof documents === "object" ? documents : {}),
-        technicianId
-      ]
-    );
-
-    if (serviceCostsInput != null) {
-      await replaceTechnicianServicePricingRows(conn, technicianId, serviceCostsNormalized);
-      // Inventory is managed through /technicians/vehicles. Profile/pricing edits preserve it.
-    }
-
-    await conn.commit();
-    const [updatedRows] = await pool.query("SELECT * FROM technicians WHERE id = ? LIMIT 1", [technicianId]);
-    return res.json({
-      message: "Technician updated successfully.",
-      technician: Array.isArray(updatedRows) && updatedRows.length > 0 ? updatedRows[0] : null
-    });
-  } catch (err) {
-    await conn.rollback();
-    console.error("[Admin update-technician]", err);
-    return res.status(500).json({ error: "Failed to update technician." });
-  } finally {
-    conn.release();
-  }
-});
-
 router.get("/technicians", async (req, res) => {
   try {
     const status = (req.query.status || "").toLowerCase();
@@ -993,57 +891,6 @@ router.get("/technicians", async (req, res) => {
   } catch (err) {
     console.error("[Admin technicians list]", err);
     return res.status(500).json({ error: "Failed to fetch technicians." });
-  }
-});
-
-router.put("/technicians/:id", async (req, res) => {
-  try {
-    const id = req.params.id;
-    const problem = textProblem(req.body, {
-      name: { label: "The name", max: 255 }, email: { label: "The email address", max: 255 }, phone: { label: "The phone number", max: 32 },
-      service_type: { label: "The service", max: 100 }, status: { label: "The status", max: 32 },
-    });
-    if (problem) return res.status(400).json(problem);
-
-    const pool = await db.getPool();
-
-    // Check if technician exists
-    const [existing] = await pool.query("SELECT id, name, email, phone, service_type, status FROM technicians WHERE id = ?", [id]);
-    if (existing.length === 0) {
-      return res.status(404).json({ error: "Technician not found." });
-    }
-    // Only what was sent changes; everything else keeps its value.
-    const sent = (field) => (typeof req.body?.[field] === "string" && req.body[field].trim() ? req.body[field].trim() : existing[0][field]);
-    const trimmedName = sent("name");
-    const normalizedEmail = sent("email")?.toLowerCase() ?? null;
-    const phone = sent("phone");
-    const service_type = sent("service_type");
-    const status = sent("status");
-    if (!["pending", "approved", "rejected"].includes(status)) {
-      return res.status(400).json({ field: "status", error: "The status must be pending, approved or rejected." });
-    }
-    if (phone !== existing[0].phone && !loginPhone(phone)) {
-      return res.status(400).json({ field: "phone", error: "A valid mobile number is required." });
-    }
-    if (loginPhone(phone) !== loginPhone(existing[0].phone) && await isTechnicianPhoneTaken(pool, phone, id)) {
-      return res.status(409).json({ error: PHONE_TAKEN });
-    }
-
-    // Check unique email if changed
-    const [emailCheck] = await pool.query("SELECT id FROM technicians WHERE email = ? AND id != ?", [normalizedEmail, id]);
-    if (emailCheck.length > 0) {
-      return res.status(409).json({ error: "Email already in use by another technician." });
-    }
-
-    await pool.execute(
-      "UPDATE technicians SET name = ?, email = ?, phone = ?, service_type = ?, status = ? WHERE id = ?",
-      [trimmedName, normalizedEmail, phone, service_type, status, id]
-    );
-
-    return res.json({ message: "Technician updated successfully.", id });
-  } catch (err) {
-    console.error("[Admin update technician]", err);
-    return res.status(500).json({ error: "Failed to update technician." });
   }
 });
 
