@@ -3,7 +3,7 @@ import { compactPaymentReceipt } from "../utils/paymentReference.js";
 import { describeGatewayError, gatewayErrorResponse, isGatewayError } from "../services/razorpayGateway.js";
 import { createAccountPaymentService } from "../services/accountPaymentService.js";
 import { assertCashPayable, readCashIntent, createCashIntent, assertCashReceipt, publicCashIntent } from "../services/cashReceiptPolicy.js";
-import { serviceSettlementKey, findCompletedServiceSettlement, assertRequestNotCancelled, settlementConflict } from "../services/servicePaymentSettlement.js";
+import { serviceSettlementKey, findCompletedServiceSettlement, assertRequestNotCancelled, paidStatusMatches, settlementConflict } from "../services/servicePaymentSettlement.js";
 
 import express from "express";
 import Razorpay from "razorpay";
@@ -1866,10 +1866,7 @@ router.get('/diagnostics/overview', verifyAdmin, async (req, res) => {
 
         const records = rows.map((row) => {
             const checks = {
-                request_paid_consistent: !(
-                    ["paid", "completed"].includes(String(row.request_status || "").toLowerCase()) &&
-                    !["paid", "completed"].includes(String(row.request_payment_status || "").toLowerCase())
-                ),
+                request_paid_consistent: paidStatusMatches(row.request_status, row.request_payment_status),
                 payment_method_consistent: !row.request_payment_method || String(row.request_payment_method) === String(row.payment_method)
             };
             return {
@@ -1936,10 +1933,7 @@ router.get('/diagnostics/request/:requestId', verifyAdmin, async (req, res) => {
 
         const checks = {
             request_exists: true,
-            paid_status_consistent: !(
-                ['paid', 'completed'].includes(String(request.status || '').toLowerCase()) &&
-                !['paid', 'completed'].includes(String(request.payment_status || '').toLowerCase())
-            ),
+            paid_status_consistent: paidStatusMatches(request.status, request.payment_status),
             payment_row_exists_if_paid: !(['paid', 'completed'].includes(String(request.status || '').toLowerCase()) && paymentRows.length === 0),
             invoice_exists_if_paid: !(['paid', 'completed'].includes(String(request.status || '').toLowerCase()) && invoiceRows.length === 0),
             invoice_pdf_present: !latestInvoice || !!latestInvoice.has_invoice_pdf,
