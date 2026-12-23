@@ -6,6 +6,7 @@ import jwt from "jsonwebtoken";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
 import { addClient } from "../sse.js";
+import { socketService } from "../services/socket.js";
 import { signAdminToken, verifyAdmin } from "../middleware/auth.js";
 import { adminEmail as configuredAdminEmail, checkAdminLogin } from "../services/adminCredentials.js";
 import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
@@ -1134,6 +1135,7 @@ router.delete("/technicians/:id", async (req, res) => {
     await (await import('../services/appAnalyticsStore.js')).deleteInstallationAccountLinks({connection:conn,kind:'technician',accountId:technicianId});
     const [result] = await conn.execute("DELETE FROM technicians WHERE id = ?", [technicianId]);
     await conn.commit();
+    socketService.revokeSessions("technician", technicianId);
 
     if (result.affectedRows === 0) {
       return res.status(404).json({ message: "Technician not found" });
@@ -1253,6 +1255,7 @@ router.put("/users/:id", async (req, res) => {
         "UPDATE users SET full_name = ?, password_hash = ?, auth_version = auth_version + 1 WHERE id = ?",
         [trimmedName, password_hash, id]
       );
+      socketService.revokeSessions("user", id);
     } else {
       await pool.execute(
         "UPDATE users SET full_name = ? WHERE id = ?",
@@ -1548,6 +1551,7 @@ router.delete("/users/:id", async (req, res) => {
     await (await import('../services/appAnalyticsStore.js')).deleteInstallationAccountLinks({connection:conn,kind:'user',accountId:userId});
     const [result] = await conn.execute("DELETE FROM users WHERE id = ?", [userId]);
     await conn.commit();
+    socketService.revokeSessions("user", userId);
 
     if (Number(result?.affectedRows || 0) === 0) {
       return res.status(404).json({ message: "User not found" });

@@ -299,6 +299,8 @@ export async function ensureTechnicianLocationHistoryTable() {
   await addColumnIfNotExists(p, 'technician_location_history', 'accuracy_m DECIMAL(8, 2) NULL');
   await addColumnIfNotExists(p, 'technician_location_history', 'speed_mps DECIMAL(8, 3) NULL');
   await addColumnIfNotExists(p, 'technician_location_history', 'heading_degrees DECIMAL(7, 3) NULL');
+  // For the clean-up of old points (services/locationHistoryMaintenance.js).
+  await addIndexIfNotExists(p, 'technician_location_history', 'idx_tech_location_history_captured', 'captured_at');
   await addIndexIfNotExists(
     p,
     'technician_location_history',

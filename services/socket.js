@@ -88,7 +88,9 @@ export class SocketService {
     onTrackingAccepted = null,
     isReady = () => true,
     validateSession = validateCredentialSession,
-    sessionCheckIntervalMs = 5000,
+    // Access that is taken away closes the connection at once (revokeSessions); this check is the safety net,
+    // so an app that is only open costs one small query a minute (LOAD-009).
+    sessionCheckIntervalMs = 60_000,
   } = {}) {
     this.accessControl = accessControl;
     this.trackingIngestion = trackingIngestion;
@@ -126,7 +128,11 @@ export class SocketService {
       socket.join(`session_${identity.role}_${identity.id}`);
       const checkSession = async () => {
         try { await validateSession(identity); return true; }
-        catch { socket.disconnect(true); return false; }
+        catch (error) {
+          // A database that is busy for a moment must not disconnect everybody.
+          if (error?.statusCode !== 503) socket.disconnect(true);
+          return false;
+        }
       };
       socket.use(async (_packet, next) => {
         if (await checkSession()) next();

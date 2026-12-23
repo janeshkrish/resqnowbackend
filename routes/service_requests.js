@@ -9,7 +9,8 @@ import { socketService } from "../services/socket.js";
 import { getLiveTrackingRuntime } from "../services/liveTrackingRuntime.js";
 import * as mail from "../services/mailer.js";
 import Razorpay from "razorpay";
-import { generateInvoicePDF } from "../services/invoiceService.js";
+import { invoicePdf } from "../services/invoicePdf.js";
+import { bookingAnswer, bookingPage } from "../services/bookingList.js";
 import {
     canonicalizeServiceDomain,
     canonicalizeVehicleFamily,
@@ -208,6 +209,8 @@ router.get("/", verifyUser, async (req, res) => {
     try {
         const userId = req.user.userId;
         const pool = await getPool();
+        const page = await bookingPage(pool, { column: "user_id", owner: userId, query: req.query });
+        if (!page.ids.length) return res.json(bookingAnswer(page, []));
 
         const [rows] = await pool.query(`
       SELECT
@@ -226,9 +229,9 @@ router.get("/", verifyUser, async (req, res) => {
         ) as has_review
       FROM service_requests sr
       LEFT JOIN technicians t ON sr.technician_id = t.id
-      WHERE sr.user_id = ?
-      ORDER BY sr.created_at DESC
-    `, [userId, userId]);
+      WHERE sr.user_id = ? AND sr.id IN (${page.ids.map(() => "?").join(", ")})
+      ORDER BY sr.created_at DESC, sr.id DESC
+    `, [userId, userId, ...page.ids]);
 
         const requests = rows.map(row => customerPricingView({
             _id: String(row.id),
@@ -268,7 +271,7 @@ router.get("/", verifyUser, async (req, res) => {
             has_review: !!row.has_review
         }));
 
-        res.json(requests);
+        res.json(bookingAnswer(page, requests));
     } catch (err) {
         console.error("[Service Requests] Error fetching requests:", err);
         res.status(500).json({ error: "Failed to fetch service requests." });
@@ -1725,7 +1728,6 @@ router.get("/:id/invoice", verifyUser, async (req, res) => {
             `SELECT
                 id, service_request_id, user_id, order_id, razorpay_payment_id,
                 amount, platform_fee, technician_amount, gst, total_amount, status,
-                (invoice_pdf IS NOT NULL) AS has_invoice_pdf,
                 created_at
              FROM invoices
              WHERE service_request_id = ? AND user_id = ?
@@ -1747,8 +1749,9 @@ router.get("/:id/invoice", verifyUser, async (req, res) => {
             gst: parseFloat(inv.gst || 0),
             total_amount: parseFloat(inv.total_amount || 0),
             status: inv.status || "GENERATED",
-            pdf_available: !!inv.has_invoice_pdf,
-            pdf_url: inv.has_invoice_pdf ? `/api/service-requests/${requestId}/invoice/pdf` : null,
+            // A PDF that is not made yet is made when it is opened.
+            pdf_available: true,
+            pdf_url: `/api/service-requests/${requestId}/invoice/pdf`,
             created_at: inv.created_at
         });
     } catch (err) {
@@ -1764,7 +1767,7 @@ router.get("/:id/invoice/pdf", verifyUser, async (req, res) => {
         const pool = await getPool();
 
         const [rows] = await pool.query(
-            `SELECT id, order_id, invoice_pdf
+            `SELECT id
              FROM invoices
              WHERE service_request_id = ? AND user_id = ?
              ORDER BY created_at DESC
@@ -1775,15 +1778,13 @@ router.get("/:id/invoice/pdf", verifyUser, async (req, res) => {
             return res.status(404).json({ error: "Invoice not found" });
         }
 
-        const invoice = rows[0];
-        if (!invoice.invoice_pdf) {
-            return res.status(404).json({ error: "Invoice PDF not available" });
-        }
+        const pdf = await invoicePdf(pool, rows[0].id);
+        if (!pdf) return res.status(404).json({ error: "Invoice PDF not available" });
 
         const fileName = `invoice_${shortId(requestId)}.pdf`;
         res.setHeader("Content-Type", "application/pdf");
         res.setHeader("Content-Disposition", `inline; filename=\"${fileName}\"`);
-        return res.send(invoice.invoice_pdf);
+        return res.send(pdf);
     } catch (err) {
         console.error("[Invoices] Error fetching invoice PDF:", err);
         return res.status(500).json({ error: "Failed to fetch invoice PDF" });

@@ -21,6 +21,7 @@ import { readProfileChanges } from "../services/profileInput.js";
 import { escapeHtml } from "../utils/escapeHtml.js";
 import { textProblem } from "../utils/textInput.js";
 import { getFrontendUrl } from "../config/network.js";
+import { SharedLimitStore } from "../middleware/limiter.js";
 
 const router = Router();
 
@@ -130,7 +131,9 @@ function maskEmail(email) {
 const OTP_TTL_MINUTES = toPositiveInt(process.env.OTP_TTL_MINUTES, 5);
 const OTP_DEBUG_ROUTE_ENABLED = String(process.env.OTP_DEBUG_ROUTE_ENABLED || "").toLowerCase() === "true";
 const OTP_DEBUG_TOKEN = String(process.env.OTP_DEBUG_TOKEN || "").trim();
-const otpRequestMap = new Map();
+// One new confirmation link a minute for each account, counted for all servers together.
+const confirmEmails = new SharedLimitStore("confirm-email");
+confirmEmails.init({ windowMs: OTP_COOLDOWN_SECONDS * 1000 });
 
 async function handleSendOtp(req, res, { debug = false } = {}) {
   const requestId = buildRequestId(req);
@@ -173,24 +176,6 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
     if (!EMAIL_REGEX.test(normalizedEmail)) {
       return res.status(400).json({ error: "Invalid email format." });
     }
-
-    const nowMs = Date.now();
-    const lastMailRequestMs = otpRequestMap.get(normalizedEmail);
-    if (lastMailRequestMs && nowMs - lastMailRequestMs < OTP_COOLDOWN_SECONDS * 1000) {
-      const retryAfterSeconds = Math.ceil((OTP_COOLDOWN_SECONDS * 1000 - (nowMs - lastMailRequestMs)) / 1000);
-      res.setHeader("Retry-After", String(retryAfterSeconds));
-      return res.status(429).json({
-        success: false,
-        error: `Please wait ${retryAfterSeconds} seconds before requesting another OTP.`,
-      });
-    }
-
-    otpRequestMap.set(normalizedEmail, nowMs);
-    setTimeout(() => {
-      if (otpRequestMap.get(normalizedEmail) === nowMs) {
-        otpRequestMap.delete(normalizedEmail);
-      }
-    }, OTP_COOLDOWN_SECONDS * 1000).unref();
 
     // The answer is the same for every address, so this can't be used to find out who has an account.
     // The owner of an existing account gets an email that says so, and no code.
@@ -433,15 +418,13 @@ router.get("/confirm-email", async (req, res) => {
 
 /** A new confirmation link for someone who knows the password; at most one a minute for each account. */
 async function sendNewConfirmEmail(user) {
-  const last = otpRequestMap.get(user.email);
-  if (last && Date.now() - last < OTP_COOLDOWN_SECONDS * 1000) return true;
-  otpRequestMap.set(user.email, Date.now());
-  setTimeout(() => otpRequestMap.delete(user.email), OTP_COOLDOWN_SECONDS * 1000).unref();
+  const { totalHits } = await confirmEmails.increment(user.email);
+  if (totalHits > 1) return true;
   try {
     await sendConfirmEmail({ userId: user.id, email: user.email, name: user.full_name });
     return true;
   } catch (error) {
-    otpRequestMap.delete(user.email);
+    await confirmEmails.resetKey(user.email);
     console.error("[AUTH LOGIN] Confirmation email failed:", error?.message || error);
     return false;
   }

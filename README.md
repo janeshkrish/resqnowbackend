@@ -156,7 +156,7 @@ Update `.env` with local, staging, or production values before starting the serv
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DISPATCH_WORKER_EMBEDDED` | `true` | Run dispatch worker inside web process. Set `false` when using a separate worker service. |
-| `DISPATCH_WORKER_CONCURRENCY` | `8` | Dispatch queue worker concurrency. |
+| `DISPATCH_WORKER_CONCURRENCY` | `16` | Dispatch queue worker concurrency. |
 | `DISPATCH_OFFER_TIMEOUT_MS` | `25000` | How long technicians have to accept an offer. All eligible technicians get it at once; when nobody accepts, the search goes on. |
 | `DISPATCH_BROADCAST_LIMIT` | `25` | How many eligible technicians, nearest first, get one round of offers at once. |
 | `TECHNICIAN_CANCEL_REDISPATCH_SECONDS` | `60` | A technician who cancels within this many seconds of accepting gives the job back and the other technicians are asked again; later, the request is cancelled. |
@@ -177,6 +177,15 @@ Update `.env` with local, staging, or production values before starting the serv
 | `ROUTE_PROVIDER_TIMEOUT_MS` | `6500` | Route provider timeout. |
 | `ROUTE_CACHE_TTL_MS` | `600000` | Route cache TTL. |
 | `PAGE_VISIT_RETENTION_DAYS` | `90` | Retention window in days for public visitor tracking data. Records older than this are periodically purged. |
+| `MAP_TILE_RATE_LIMIT_PER_MINUTE` | `3000` | Map pictures one address may load each minute. |
+| `CONTACT_FORM_LIMIT_PER_HOUR` | `5` | Contact form messages one address may send each hour. |
+| `TECHNICIAN_SIGNUP_LIMIT_PER_HOUR` | `5` | Technician sign-ups one address may send each hour. |
+| `CHATBOT_LIMIT_PER_MINUTE` | `20` | Chat questions one person may ask each minute. |
+| `OTP_LIMIT_PER_ADDRESS` | `100` | Email codes one address may ask for in five minutes. Each email has its own limit of 5. |
+| `DB_POOL_SIZE` | `100` | Database connections each server process may open. Keep the total of all processes under the database's own limit. |
+| `DB_QUEUE_LIMIT` | `1000` | Requests that may wait for a database connection. Beyond this the API answers 503 with `Retry-After`. |
+| `DB_WAIT_MS` | `10000` | How long one request waits for a database connection before it is answered with 503. |
+| `LOCATION_HISTORY_DAYS` | `90` | Technician position points older than this are deleted (at least 30 days). `0` keeps them all. |
 | `PRICING_CONFIG_CACHE_TTL_MS` | `30000` | Pricing config cache TTL. |
 | `OTP_TTL_MINUTES` | `5` | OTP expiry. |
 | `OTP_DEBUG_ROUTE_ENABLED` | `false` | Enables debug OTP route. Keep disabled in production. |

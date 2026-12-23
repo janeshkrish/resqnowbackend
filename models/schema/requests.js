@@ -111,7 +111,8 @@ CREATE TABLE IF NOT EXISTS technician_location_history (
   captured_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_tech_location_history_tech_time (technician_id, captured_at),
   INDEX idx_tech_location_history_request_time (service_request_id, captured_at),
-  INDEX idx_tech_location_history_request_recorded (service_request_id, recorded_at)
+  INDEX idx_tech_location_history_request_recorded (service_request_id, recorded_at),
+  INDEX idx_tech_location_history_captured (captured_at)
 )
 `.trim();
 

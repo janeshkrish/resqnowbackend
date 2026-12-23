@@ -68,7 +68,9 @@ import { ensureCoverageSchema } from "../models/coverageSchema.js";
 import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
 import { parseServicePoint } from "../utils/coordinates.js";
-import rateLimit from "express-rate-limit";
+import { limiter } from "../middleware/limiter.js";
+import { bookingAnswer, bookingPage } from "../services/bookingList.js";
+import { technicianListPage } from "../services/technicianListPage.js";
 import { textProblem } from "../utils/textInput.js";
 import { toPublicNearbyTechnician } from "../services/publicTechnician.js";
 import { isActiveJobStatus } from "../services/technicianStateService.js";
@@ -1137,15 +1139,16 @@ router.get("/requests", verifyTechnician, async (req, res) => {
     const technicianId = req.technicianId;
     const pool = await db.getPool();
 
-    // Fetch requests assigned to this technician, include user contact details for dashboard
-    const [rows] = await pool.query(
+    // Every open job and the newest others, with the customer's contact details for the dashboard.
+    const { ids } = await bookingPage(pool, { column: "technician_id", owner: technicianId, query: { limit: req.query?.limit } });
+    const [rows] = ids.length ? await pool.query(
       `SELECT sr.*, u.full_name as user_full_name, u.phone as user_phone
        FROM service_requests sr
        LEFT JOIN users u ON sr.user_id = u.id
-       WHERE sr.technician_id = ?
-       ORDER BY sr.created_at DESC`,
-      [technicianId]
-    );
+       WHERE sr.technician_id = ? AND sr.id IN (${ids.map(() => "?").join(", ")})
+       ORDER BY sr.created_at DESC, sr.id DESC`,
+      [technicianId, ...ids]
+    ) : [[]];
 
     // Map to cleaner shape for frontend
     const mapped = await Promise.all(rows.map(async (r) => {
@@ -1323,11 +1326,10 @@ async function approveTechnicianRecord(pool, id, { reason, adminEmail, adminId }
 
 // Counts only applications that were accepted, so a typing mistake never uses one up. Mobile networks
 // share addresses between customers, so the limit is higher than one person needs.
-const signupLimiter = rateLimit({
+const signupLimiter = limiter({
+  name: "technician-signup",
   windowMs: 60 * 60 * 1000,
   max: Number(process.env.TECHNICIAN_SIGNUP_LIMIT_PER_HOUR || 5),
-  standardHeaders: true,
-  legacyHeaders: false,
   skipFailedRequests: true,
   message: { error: "Too many applications were sent from this network. Please try again in an hour, or call us." },
 });
@@ -2279,10 +2281,11 @@ router.get('/jobs/history', verifyTechnician, async (req, res) => {
   try {
     const technicianId = req.technicianId;
     const pool = await db.getPool();
-    const [rows] = await pool.query(
-      "SELECT * FROM service_requests WHERE technician_id = ? ORDER BY created_at DESC",
-      [technicianId]
-    );
+    const page = await bookingPage(pool, { column: "technician_id", owner: technicianId, query: req.query });
+    const [rows] = page.ids.length ? await pool.query(
+      `SELECT * FROM service_requests WHERE technician_id = ? AND id IN (${page.ids.map(() => "?").join(", ")}) ORDER BY created_at DESC, id DESC`,
+      [technicianId, ...page.ids]
+    ) : [[]];
 
     const enrichedRows = await Promise.all(
       rows.map(async (row) => {
@@ -2295,7 +2298,7 @@ router.get('/jobs/history', verifyTechnician, async (req, res) => {
       })
     );
 
-    res.json(enrichedRows);
+    res.json(bookingAnswer(page, enrichedRows));
   } catch (err) {
     console.error("Fetch job history error:", err);
     res.status(500).json({ error: "Failed to fetch job history" });
@@ -2346,11 +2349,10 @@ router.get("/nearby", async (req, res) => {
   }
 });
 
-const publicListLimiter = rateLimit({
+const publicListLimiter = limiter({
+  name: "technician-list",
   windowMs: 60 * 1000,
   max: Number(process.env.TECHNICIAN_LIST_LIMIT_PER_MINUTE || 20),
-  standardHeaders: true,
-  legacyHeaders: false,
   message: { error: "Too many requests. Please try again in a minute." },
 });
 
@@ -2381,14 +2383,9 @@ router.get("/pending", verifyAdmin, async (req, res) => {
 
 router.get("/list", verifyAdmin, async (req, res) => {
   try {
-    const status = (req.query.status || "").toLowerCase();
-    let rows;
-    if (status === "pending" || status === "approved" || status === "rejected") {
-      rows = await db.query("SELECT * FROM technicians WHERE status = ? ORDER BY created_at DESC", [status]);
-    } else {
-      rows = await db.query("SELECT * FROM technicians ORDER BY created_at DESC");
-    }
-    return res.json(rows.map(rowToTechnician));
+    const page = await technicianListPage(await db.getPool(), req.query);
+    const items = page.rows.map(rowToTechnician);
+    return res.json(page.paged ? { items, total: page.total, page: page.page, counts: page.counts } : items);
   } catch (err) {
     return serverError(res, err, "Failed to fetch technicians.");
   }
@@ -2748,6 +2745,7 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     );
     await connection.commit();
     committed = true;
+    if (passwordHash) socketService.revokeSessions("technician", id);
     // The shop on the map was set in this form. Coverage is planning data: it never holds up the save.
     if (body.latitude != null && body.longitude != null) {
       void ensureCoverageSchema().then(() => setBase(pool, id, body.latitude, body.longitude, { by: req.adminEmail || null }))

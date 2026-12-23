@@ -128,9 +128,11 @@ test("search looks for a request number, a phone number and a name, and keeps ph
   assert.equal((await search({ pool, q: "a" })).requests.length, 0);
 });
 
+// Which bookings each filter and tab finds is checked on a real database in large_use_live.test.js.
 test("All requests: tab counts, arrival against the promise, work time, margin and priority", async () => {
   const promised = new Date(today(10, 15)).toISOString();
   const pool = fakePool([
+    [/SUM\(1 = 1\) AS n_all/, [{ n_all: "4", n_live: "1", n_completed: "2", n_cancelled: "1", n_payment_due: "0", n_refunded: "1" }]],
     [/FROM service_requests sr/, [
       { id: 5466, status: "completed", service_type: "winching", created_at: today(10, 5), user_id: 7, customer_name: "Ganesh P", technician_id: 1, technician_name: "Selvam R", technician_rating: 4.9,
         fare: 1100, payment_method: "cash", payment_state: "completed", paid_amount: 1100, technician_amount: 935, refunded_amount: 0 },
@@ -154,10 +156,12 @@ test("All requests: tab counts, arrival against the promise, work time, margin a
   assert.equal(winching.margin, 165);
   assert.equal(winching.priority, "high");
   assert.equal(winching.payment.method, "cash");
-  const cash = await listRequests({ pool, query: { payment: "cash" }, now: NOW });
-  assert.deepEqual(cash.rows.map((row) => row.id), [5466]);
-  const high = await listRequests({ pool, query: { priority: "high", tab: "completed" }, now: NOW });
-  assert.equal(high.total, 1);
+  await listRequests({ pool, query: { payment: "cash", tab: "constructor" }, now: NOW });
+  assert.match(pool.seen.at(-2).sql, /'cash'/);
+  const high = await listRequests({ pool, query: { priority: "high", tab: "completed", page: 3, limit: 10 }, now: NOW });
+  assert.equal(high.total, 2);
+  const page = pool.seen.findLast(({ sql }) => /LIMIT/.test(sql));
+  assert.match(page.sql, /sr\.id IN \(\?\)[\s\S]*LIMIT 10 OFFSET 20/);
 });
 
 const DAY = 86_400_000;

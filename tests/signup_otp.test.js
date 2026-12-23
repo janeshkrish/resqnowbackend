@@ -19,7 +19,9 @@ let otpRow = null;
 const query = async (sql, params = []) => {
   if (/SELECT id FROM users WHERE email/.test(sql)) return [accounts.has(params[0]) ? [{ id: "u1" }] : []];
   if (/FROM otp_requests\s+WHERE email/.test(sql)) return [otpRow ? [{ ...otpRow }] : [{ id: "o1" }]];
-  if (/UPDATE otp_requests SET otp_hash = \?/.test(sql)) otpRow = { id: "o1", otp_hash: params[0], expires_at: params[1] };
+  // The waiting time is kept in the database, so every server knows it.
+  if (/UPDATE otp_requests\s+SET otp_request_count = \?/.test(sql)) otpRow = { ...otpRow, id: "o1", otp_request_count: params[0], otp_last_request_time: params[1], otp_window_start_time: params[2] };
+  if (/UPDATE otp_requests SET otp_hash = \?/.test(sql)) otpRow = { ...otpRow, id: "o1", otp_hash: params[0], expires_at: params[1] };
   if (/INSERT INTO users/.test(sql)) { accounts.add(params[1]); return [{ insertId: "u-new", affectedRows: 1 }]; }
   return [[]];
 };

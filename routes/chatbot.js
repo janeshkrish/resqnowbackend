@@ -1,15 +1,15 @@
 import express from "express";
-import rateLimit from "express-rate-limit";
+import { limiter, personOrAddress } from "../middleware/limiter.js";
 import { textProblem } from "../utils/textInput.js";
 import { chatbotService } from "../services/ChatbotService.js";
 
 const router = express.Router();
 
-const messageLimiter = rateLimit({
+const messageLimiter = limiter({
+    name: "chatbot",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
     max: Number(process.env.CHATBOT_LIMIT_PER_MINUTE || 20),
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: "You are sending messages very quickly. Please wait a minute and try again." },
 });
 
