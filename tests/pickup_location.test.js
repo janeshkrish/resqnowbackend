@@ -47,11 +47,11 @@ test("bad points are refused: empty, text, 0,0, impossible or outside the servic
   }
 });
 
-test("good points inside India are accepted, as numbers or numeric text, including the edges", () => {
+test("good points inside India are accepted, as numbers or numeric text", () => {
   assert.deepEqual(parseServicePoint(CHENNAI.lat, CHENNAI.lng), CHENNAI);
   assert.deepEqual(parseServicePoint(" 13.0827 ", "80.2707"), CHENNAI);
-  assert.deepEqual(parseServicePoint(SERVICE_AREA.minLat, SERVICE_AREA.minLng), { lat: 6, lng: 68 });
   assert.deepEqual(parseServicePoint(SERVICE_AREA.maxLat, SERVICE_AREA.maxLng), { lat: 37.5, lng: 97.5 });
+  assert.equal(parseServicePoint(SERVICE_AREA.minLat, SERVICE_AREA.minLng), null, "that corner is in the sea");
   assert.equal(parseServicePoint(5.99, 80), null);
   assert.equal(parseServicePoint(13, 97.51), null);
 });

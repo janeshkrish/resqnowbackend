@@ -3,6 +3,7 @@ import { recordId, isRecordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { socketService } from "../services/socket.js";
 import { istDayStartSql } from "../services/istTime.js";
+import { csvCell as csvEscape } from "../utils/csv.js";
 import { buildPagination, likeFilter, toNumber, toPositiveInt } from "./utils.js";
 import {
   createTechnicianWalletPayout,
@@ -61,15 +62,6 @@ function safeJsonParse(value, fallback = null) {
   } catch {
     return fallback;
   }
-}
-
-function csvEscape(value) {
-  if (value == null) return "";
-  const str = String(value);
-  if (str.includes('"') || str.includes(",") || str.includes("\n")) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
 }
 
 function buildCsv(rows) {

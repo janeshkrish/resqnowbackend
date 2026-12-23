@@ -3,14 +3,20 @@ import test from "node:test";
 
 import { computeServicePrices, createServicePriceLoader, normalizePriceVehicle } from "../services/servicePrices.js";
 
-// 10% platform fee + 2% payment fee, as in the default platform pricing config.
-const FEES = { currency: "INR", platform_fee_percent: 0.1, payment_fee_percent: 0.02 };
+const FEES = { currency: "INR" };
 
 test("vehicle names normalize to the four pricing families", () => {
   assert.equal(normalizePriceVehicle(undefined), "car");
   assert.equal(normalizePriceVehicle("Bike"), "bike");
   assert.equal(normalizePriceVehicle("commercial"), "commercial");
   assert.equal(normalizePriceVehicle("spaceship"), null);
+});
+
+test("the advertised price is the bill for the same technician, paid online", async () => {
+  const { computeServiceRequestPaymentAmounts } = await import("../services/serviceRequestPaymentService.js");
+  const [shown] = computeServicePrices({ technicians: [{ id: 1 }], serviceRows: [{ technician_id: 1, service_domain: "battery", vehicle_type: "car", service_charge: 600 }], vehicle: "car", services: ["battery"] });
+  assert.equal(shown.startingPrice, computeServiceRequestPaymentAmounts(600, { paymentMode: "upi" }).totalAmount);
+  assert.equal(shown.startingPrice, 662);
 });
 
 test("starting price is the cheapest technician's rate plus checkout fees", () => {
@@ -24,14 +30,14 @@ test("starting price is the cheapest technician's rate plus checkout fees", () =
     { technician_id: 4, service_domain: "battery", vehicle_type: "car", service_charge: 1 },
   ];
 
-  const car = computeServicePrices({ technicians, serviceRows, vehicle: "car", pricingConfig: FEES, services: ["towing", "battery", "fuel"] });
-  assert.deepEqual(car[0], { service: "towing", startingPrice: 1120, technicianMinimum: 1000, average: 1233, technicians: 3 });
-  assert.deepEqual(car[1], { service: "battery", startingPrice: 448, technicianMinimum: 400, average: 400, technicians: 1 });
+  const car = computeServicePrices({ technicians, serviceRows, vehicle: "car", services: ["towing", "battery", "fuel"] });
+  assert.deepEqual(car[0], { service: "towing", startingPrice: 1102, technicianMinimum: 1000, average: 1233, technicians: 3 });
+  assert.deepEqual(car[1], { service: "battery", startingPrice: 442, technicianMinimum: 400, average: 400, technicians: 1 });
   assert.deepEqual(car[2], { service: "fuel", startingPrice: null, technicianMinimum: null, average: null, technicians: 0 });
 
-  const bike = computeServicePrices({ technicians, serviceRows, vehicle: "bike", pricingConfig: FEES, services: ["towing"] });
+  const bike = computeServicePrices({ technicians, serviceRows, vehicle: "bike", services: ["towing"] });
   assert.equal(bike[0].technicianMinimum, 400, "bike row: 100 visit + 300 two-wheeler price");
-  assert.equal(bike[0].startingPrice, 448);
+  assert.equal(bike[0].startingPrice, 442);
 });
 
 test("loader reads approved technicians once and caches per vehicle", async () => {
@@ -48,7 +54,7 @@ test("loader reads approved technicians once and caches per vehicle", async () =
   assert.equal(first.includesFees, true);
   const flatTyre = first.services.find((s) => s.service === "flat-tire");
   assert.equal(flatTyre.technicianMinimum, 350);
-  assert.equal(flatTyre.startingPrice, 392);
+  assert.equal(flatTyre.startingPrice, 387);
   await load({ vehicle: "car" });
   assert.equal(queries.length, 2, "second call served from cache");
   await assert.rejects(load({ vehicle: "boat" }), /vehicle must be/);

@@ -949,7 +949,7 @@ router.put("/update-technician/:id", async (req, res) => {
         primaryService,
         JSON.stringify(specialties),
         JSON.stringify(pricing && typeof pricing === "object" ? pricing : {}),
-        JSON.stringify(Array.isArray(serviceCostsInput) ? serviceCostsInput : []),
+        JSON.stringify(Array.isArray(serviceCostsInput) ? serviceCostsInput : serviceCostsNormalized ?? []),
         JSON.stringify(documents && typeof documents === "object" ? documents : {}),
         technicianId
       ]

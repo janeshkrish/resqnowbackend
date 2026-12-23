@@ -1,13 +1,14 @@
 import { recordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { calculateTechnicianServiceRowPayout, fromTechnicianPricing } from "./pricingEstimator.js";
-import { computePaymentAmounts, getPlatformPricingConfig } from "./platformPricing.js";
+import { getPlatformPricingConfig } from "./platformPricing.js";
+import { computeServiceRequestPaymentAmounts } from "./serviceRequestPaymentService.js";
 import { canonicalizeVehicleFamily } from "./serviceNormalization.js";
 
 // "Starts from" price per service for the customer home screen, taken from the rates
 // approved technicians entered in the technician app. Each technician's price is computed
 // the same way a real request is estimated (pricingEstimator); the cheapest one is then
-// run through the checkout fee calculation so the figure matches what a customer pays.
+// run through the same calculation as the bill, paid online, so the two always match.
 
 export const HOME_SERVICES = ["towing", "flat-tire", "battery", "mechanical", "fuel", "lockout", "winching", "ev-charging"];
 export const PRICE_VEHICLES = ["car", "bike", "commercial", "ev"];
@@ -34,10 +35,9 @@ function pickServiceRow(rows, domain, vehicle) {
 /**
  * technicians: [{ id, service_costs, pricing }]
  * serviceRows: technician_services rows for those technicians.
- * pricingConfig: platform pricing config used at checkout (fees).
  * Returns one entry per service; startingPrice is null when no technician prices it.
  */
-export function computeServicePrices({ technicians, serviceRows, vehicle, pricingConfig, services = HOME_SERVICES }) {
+export function computeServicePrices({ technicians, serviceRows, vehicle, services = HOME_SERVICES }) {
   const rowsByTechnician = new Map();
   for (const row of serviceRows || []) {
     const list = rowsByTechnician.get(recordId(row.technician_id)) || [];
@@ -59,7 +59,7 @@ export function computeServicePrices({ technicians, serviceRows, vehicle, pricin
     const total = prices.reduce((sum, value) => sum + value, 0);
     return {
       service,
-      startingPrice: Math.ceil(computePaymentAmounts(minimum, pricingConfig).totalAmount),
+      startingPrice: Math.ceil(computeServiceRequestPaymentAmounts(minimum, { paymentMode: "upi" }).totalAmount),
       technicianMinimum: Math.round(minimum),
       average: Math.round(total / prices.length),
       technicians: prices.length,
@@ -103,7 +103,7 @@ export function createServicePriceLoader({
       vehicle,
       currency: String(pricingConfig?.currency || "INR").toUpperCase(),
       includesFees: true,
-      services: computeServicePrices({ technicians, serviceRows, vehicle, pricingConfig }),
+      services: computeServicePrices({ technicians, serviceRows, vehicle }),
       generatedAt: new Date(now()).toISOString(),
     };
     cache.set(vehicle, { value, expiresAt: now() + CACHE_TTL_MS });

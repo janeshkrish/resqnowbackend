@@ -4,6 +4,10 @@
 
 const text = (value) => (typeof value === "string" ? value : "");
 
+// Anyone can open these lists without logging in, so a position is given to about 1 km.
+// The exact position goes only to a customer whose booking the technician has accepted.
+const roughly = (value) => (value === null ? null : Math.round(value * 100) / 100);
+
 const number = (value) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
@@ -24,8 +28,8 @@ export function toPublicNearbyTechnician(technician = {}) {
     jobs_completed: number(technician.jobs_completed) ?? 0,
     verification_status: text(technician.verification_status),
     profile_photo: photo || null,
-    latitude: number(technician.latitude),
-    longitude: number(technician.longitude),
+    latitude: roughly(number(technician.latitude)),
+    longitude: roughly(number(technician.longitude)),
     distance: number(technician.distance) ?? 0,
     is_available: Boolean(technician.is_available),
     price: number(technician.price),

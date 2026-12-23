@@ -179,7 +179,7 @@ test("request creation returns no customer-specific price before a technician ac
   try {
     const result = await call(serviceRoutes.default, "/", "post", { body: {
       service_type: "car-battery", vehicle_type: "car", address: "Simulated pickup",
-      location_lat: 11, location_lng: 76, amount: 777, contact_name: "Simulated customer",
+      location_lat: 11, location_lng: 76, amount: 777, contact_name: "Simulated customer", contact_phone: "9843122760",
     } });
     assert.equal(result.status, "pending");
     assert.equal(result.pricing_status, "pending");
@@ -197,7 +197,7 @@ test("concurrent posts and a lost response recover one booking and dispatch per 
   const previousRedisUrl = process.env.REDIS_URL;
   delete process.env.REDIS_URL;
   const matcher = mock.method(jobDispatchService, "findTopTechnicians", async () => []);
-  const body = { service_type: "car-battery", vehicle_type: "car", address: "Pickup", location_lat: 13.0827, location_lng: 80.2707, amount: 777, idempotencyKey: "retry-for-a-booking" };
+  const body = { service_type: "car-battery", vehicle_type: "car", address: "Pickup", location_lat: 13.0827, location_lng: 80.2707, contact_phone: "9843122760", amount: 777, idempotencyKey: "retry-for-a-booking" };
   const handler = serviceRoutes.default.stack.find(entry => entry.route?.path === '/' && entry.route.methods.post).route.stack.at(-1).handle;
   async function post(payload, userId = 3) {
     const res = response();
@@ -226,7 +226,7 @@ test("a retry repairs a booking committed before its dispatch handoff", async ()
   const previousRedisUrl = process.env.REDIS_URL;
   delete process.env.REDIS_URL;
   const matcher = mock.method(jobDispatchService, "findTopTechnicians", async () => []);
-  const body = { service_type: "car-battery", vehicle_type: "car", address: "Pickup", location_lat: 13.0827, location_lng: 80.2707, amount: 777, idempotencyKey: "postcommit" };
+  const body = { service_type: "car-battery", vehicle_type: "car", address: "Pickup", location_lat: 13.0827, location_lng: 80.2707, contact_phone: "9843122760", amount: 777, idempotencyKey: "postcommit" };
   const handler = serviceRoutes.default.stack.find(entry => entry.route?.path === '/' && entry.route.methods.post).route.stack.at(-1).handle;
   const post = async () => {
     const res = response();
@@ -270,7 +270,7 @@ test('booking preserves EV identity and known body while keeping the waiting pri
   try {
     const result = await call(serviceRoutes.default, '/', 'post', { body: {
       service_type: 'car-flat-tire', vehicle_type: 'car', vehicle_subtype: 'electric-car',
-      vehicle_brand: 'Tata', vehicle_model: 'Tiago EV', address: 'Simulated pickup', location_lat: 11, location_lng: 76,
+      vehicle_brand: 'Tata', vehicle_model: 'Tiago EV', address: 'Simulated pickup', location_lat: 11, location_lng: 76, contact_phone: '+91 98431 22760',
       details: { vehicle_base_subtype: 'hatchback', answers: [{ id: 'tyretype', question: 'Tyre', value: 'tubeless', label: 'Tubeless' }] },
     } });
     assert.equal(state.request.service_type, 'ev-flat-tire');
@@ -357,7 +357,7 @@ test("a towing booking with a drop point in the ocean is refused before database
   const handler = serviceRoutes.default.stack.find(entry => entry.route?.path === '/' && entry.route.methods.post).route.stack.at(-1).handle;
   const res = response();
   await handler({ user: { userId: 3 }, body: { service_type: "car-towing", vehicle_type: "car", address: "Pickup road, Chennai",
-    location_lat: 13.0827, location_lng: 80.2707, dropAddress: "Workshop road", dropLat: 0, dropLng: 0 } }, res);
+    location_lat: 13.0827, location_lng: 80.2707, contact_phone: "9843122760", dropAddress: "Workshop road", dropLat: 0, dropLng: 0 } }, res);
   assert.equal(res.statusCode, 400);
   assert.equal(res.body.code, "invalid_drop_location");
   assert.equal(state.executions.length, 0);

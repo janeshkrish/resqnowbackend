@@ -124,6 +124,18 @@ async function ensureVarcharColumnDefinition(poolLike, tableName, columnName, le
   );
 }
 
+/** FLOAT to DOUBLE keeps every stored value and, unlike DECIMAL, still arrives in the code as a number. */
+async function widenFloatColumn(poolLike, tableName, columnName) {
+  const metadata = await getColumnMetadata(poolLike, tableName, columnName);
+  if (String(metadata?.data_type ?? metadata?.DATA_TYPE ?? "").toLowerCase() !== "float") return;
+  try {
+    await runDdlWithRetry(poolLike, `modify ${tableName}.${columnName}`, () =>
+      poolLike.query(`ALTER TABLE ${normalizeIdentifier(tableName)} MODIFY COLUMN ${normalizeIdentifier(columnName)} DOUBLE NULL`));
+  } catch (error) {
+    console.warn(`[DB DDL] could not widen ${tableName}.${columnName}:`, error?.message || error);
+  }
+}
+
 async function ensureLargeReasonColumn(poolLike, tableName, columnName, minimumLength) {
   const metadata = await getColumnMetadata(poolLike, tableName, columnName);
   if (!metadata) return;
@@ -907,8 +919,11 @@ export async function updateServiceRequestsTableSchema() {
   await addColumnIfNotExists(p, 'service_requests', 'contact_email VARCHAR(255)');
   await addColumnIfNotExists(p, 'service_requests', 'contact_phone VARCHAR(50)');
   await addColumnIfNotExists(p, 'service_requests', 'address VARCHAR(512)');
-  await addColumnIfNotExists(p, 'service_requests', 'location_lat FLOAT');
-  await addColumnIfNotExists(p, 'service_requests', 'location_lng FLOAT');
+  await addColumnIfNotExists(p, 'service_requests', 'location_lat DOUBLE');
+  await addColumnIfNotExists(p, 'service_requests', 'location_lng DOUBLE');
+  // They were FLOAT, which keeps about 6 digits: up to 7 metres off, enough for the wrong side of a highway.
+  await widenFloatColumn(p, 'service_requests', 'location_lat');
+  await widenFloatColumn(p, 'service_requests', 'location_lng');
   await addColumnIfNotExists(p, 'service_requests', 'drop_address VARCHAR(512)');
   await addColumnIfNotExists(p, 'service_requests', 'drop_latitude DECIMAL(10, 8)');
   await addColumnIfNotExists(p, 'service_requests', 'drop_longitude DECIMAL(11, 8)');

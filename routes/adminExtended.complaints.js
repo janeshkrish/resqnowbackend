@@ -134,7 +134,8 @@ router.get("/complaints/:complaintId", async (req, res) => {
 
     const pool = await getPool();
     const [complaintRows] = await pool.query(
-      `SELECT c.*, (SELECT a.email FROM users a WHERE a.id = c.assigned_admin_id) AS assigned_admin_email
+      `SELECT c.*, (SELECT a.email FROM users a WHERE a.id = c.assigned_admin_id) AS assigned_admin_email,
+         (SELECT a.email FROM users a WHERE a.id = c.created_by) AS created_by_email
        FROM admin_complaints c WHERE c.id = ? LIMIT 1`,
       [complaintId]
     );
@@ -250,7 +251,7 @@ router.post("/complaints/:complaintId/assign", async (req, res) => {
       complaintId,
       updateType: "assign",
       noteText: note || "Complaint assigned",
-      metadata: { assignedAdminId },
+      metadata: { assignedAdminId, assignedAdminEmail: assignedAdmin.email },
       createdBy: adminId,
     });
 

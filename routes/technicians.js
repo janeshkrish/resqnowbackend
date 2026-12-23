@@ -68,6 +68,9 @@ import { ensureCoverageSchema } from "../models/coverageSchema.js";
 import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
 import { parseServicePoint } from "../utils/coordinates.js";
+import rateLimit from "express-rate-limit";
+import { toPublicNearbyTechnician } from "../services/publicTechnician.js";
+import { isActiveJobStatus } from "../services/technicianStateService.js";
 import { joinRunningRounds } from "../services/dispatchQueueService.js";
 
 function joinNowOnDuty(technicianId) {
@@ -75,6 +78,35 @@ function joinNowOnDuty(technicianId) {
     console.error(`[Dispatch] Running rounds not joined technicianId=${technicianId}:`, error?.message || error));
 }
 import { DEFAULT_TECHNICIAN_RANGE_KM, MAX_TECHNICIAN_RANGE_KM, MIN_TECHNICIAN_RANGE_KM, parseTechnicianRangeKm } from "../services/technicianRange.js";
+
+/** Puts a technician on or off duty. Only an approved technician can go on duty; anyone can go off. */
+async function changeDuty(req, active) {
+  const pool = await db.getPool();
+  const [result] = await pool.execute(
+    `UPDATE technicians
+     SET is_active = ?,
+         is_available = CASE
+           WHEN ? = TRUE AND current_job_id IS NULL THEN TRUE
+           ELSE FALSE
+         END
+     WHERE id = ?${active ? " AND LOWER(COALESCE(status, '')) = 'approved'" : ""}`,
+    [active ? 1 : 0, active ? 1 : 0, req.technicianId]
+  );
+  // mysql2 counts matched rows, so 0 means that the account is not approved.
+  if (active && !result.affectedRows) return false;
+  // On duty: join any booking being offered right now (#45), instead of waiting for the next round.
+  if (active) joinNowOnDuty(req.technicianId);
+  void markTechnicianHeartbeat({
+    technicianId: req.technicianId,
+    source: req.get("x-client-platform") || "web",
+    metadata: { active },
+    createSessionIfMissing: false,
+  }).catch((trackingError) => {
+    console.error("[Technician status heartbeat] failed:", trackingError?.message || trackingError);
+  });
+  return true;
+}
+const NOT_APPROVED = { code: "not_approved", error: "You can go online after ResQNow approves your application." };
 
 /** Logs the real error on the server; the client gets only the plain message (#33). */
 function serverError(res, err, message) {
@@ -1136,7 +1168,7 @@ router.get("/requests", verifyTechnician, async (req, res) => {
         cancelled_at: r.cancelled_at,
         user_id: r.user_id,
         contact_name: r.contact_name || r.user_full_name || 'Not Available',
-        contact_phone: r.contact_phone || r.user_phone || null,
+        contact_phone: isActiveJobStatus(r.status) ? r.contact_phone || r.user_phone || null : null,
         description: r.description,
         location_lat: r.location_lat,
         location_lng: r.location_lng,
@@ -1273,7 +1305,18 @@ async function approveTechnicianRecord(pool, id, { reason, adminEmail, adminId }
   return { approved: true };
 }
 
-router.post("/register", async (req, res) => {
+// Counts only applications that were accepted, so a typing mistake never uses one up. Mobile networks
+// share addresses between customers, so the limit is higher than one person needs.
+const signupLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: Number(process.env.TECHNICIAN_SIGNUP_LIMIT_PER_HOUR || 5),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipFailedRequests: true,
+  message: { error: "Too many applications were sent from this network. Please try again in an hour, or call us." },
+});
+
+router.post("/register", signupLimiter, async (req, res) => {
   let registrationConnection;
   let registrationCommitted = false;
   try {
@@ -2134,20 +2177,7 @@ router.patch("/me/status", verifyTechnician, async (req, res) => {
       return res.status(400).json({ error: "Active status must be a boolean." });
     }
 
-    const pool = await db.getPool();
-    await pool.execute(
-      `UPDATE technicians
-       SET is_active = ?,
-           is_available = CASE
-             WHEN ? = TRUE AND current_job_id IS NULL THEN TRUE
-             ELSE FALSE
-           END
-       WHERE id = ?`,
-      [active, active, req.technicianId]
-    );
-
-    // On duty: join any booking being offered right now (#45), instead of waiting for the next round.
-    if (active) joinNowOnDuty(req.technicianId);
+    if (!(await changeDuty(req, active))) return res.status(403).json(NOT_APPROVED);
     // We could use socketService to handle this event if we were receiving it from client socket,
     // but here we are doing it via REST, so we can emit it to the system.
     // However, clients (technician UI) might emit 'technician:online' directly to socket too.
@@ -2157,15 +2187,6 @@ router.patch("/me/status", verifyTechnician, async (req, res) => {
     socketService.notifyAdmins("technician:status_update", {
       technicianId: req.technicianId,
       active
-    });
-
-    void markTechnicianHeartbeat({
-      technicianId: req.technicianId,
-      source: req.get("x-client-platform") || "web",
-      metadata: { active },
-      createSessionIfMissing: false,
-    }).catch((trackingError) => {
-      console.error("[Technician status heartbeat] failed:", trackingError?.message || trackingError);
     });
 
     return res.json({ success: true, active });
@@ -2227,6 +2248,10 @@ router.get('/current-job', verifyTechnician, async (req, res) => {
  * GET /api/technicians/jobs/history
  * Fetch job history
  */
+// The customer's number is for the job. Once the job is over, the technician no longer gets it.
+const withoutCustomerContact = ({ idempotency_key: _key, booking_payload_hash: _hash, booking_dispatch_pending: _pending, ...row }) =>
+  (isActiveJobStatus(row.status) ? row : { ...row, contact_phone: null, contact_email: null });
+
 router.get('/jobs/history', verifyTechnician, async (req, res) => {
   try {
     const technicianId = req.technicianId;
@@ -2240,7 +2265,7 @@ router.get('/jobs/history', verifyTechnician, async (req, res) => {
       rows.map(async (row) => {
         const pricing = await resolveTechnicianJobPricing(row, { technicianId, connection: pool });
         return {
-          ...row,
+          ...withoutCustomerContact(row),
           ...buildTechnicianRouteFields(row),
           ...technicianJobPricingFields(row, pricing)
         };
@@ -2298,13 +2323,24 @@ router.get("/nearby", async (req, res) => {
   }
 });
 
-router.get("/public-list", async (req, res) => {
+const publicListLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: Number(process.env.TECHNICIAN_LIST_LIMIT_PER_MINUTE || 20),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests. Please try again in a minute." },
+});
+
+router.get("/public-list", publicListLimiter, async (req, res) => {
   try {
-    // Public endpoint for map: only approved and active technicians
+    // Anyone can open this, so it has the public fields only and positions to about 1 km.
     const rows = await db.query(
-      "SELECT id, name, service_type, location, latitude, longitude, service_area_range, experience, specialties, pricing, rating FROM technicians WHERE status = 'approved' AND is_active = TRUE"
+      `SELECT id, name, status, service_type, latitude, longitude, experience, specialties, vehicle_types, jobs_completed, is_available, documents,
+              rating, (SELECT COUNT(*) FROM reviews r WHERE r.technician_id = technicians.id) AS reviews_count
+       FROM technicians WHERE status = 'approved' AND is_active = TRUE AND COALESCE(admin_hidden, 0) = 0
+       ORDER BY rating DESC, id LIMIT 500`
     );
-    return res.json(rows.map(rowToTechnician));
+    return res.json(rows.map((row) => toPublicNearbyTechnician({ ...rowToTechnician(row), reviews_count: row.reviews_count })));
   } catch (err) {
     console.error("Public list error:", err);
     return serverError(res, err, "Failed to fetch technicians.");
@@ -2348,27 +2384,7 @@ router.patch("/status", verifyTechnician, async (req, res) => {
     if (typeof active !== "boolean") {
       return res.status(400).json({ error: "Active status must be a boolean." });
     }
-    const pool = await db.getPool();
-    await pool.execute(
-      `UPDATE technicians
-       SET is_active = ?,
-           is_available = CASE
-             WHEN ? = TRUE AND current_job_id IS NULL THEN TRUE
-             ELSE FALSE
-           END
-       WHERE id = ?`,
-      [active ? 1 : 0, active ? 1 : 0, req.technicianId]
-    );
-    // On duty: join any booking being offered right now (#45), instead of waiting for the next round.
-    if (active) joinNowOnDuty(req.technicianId);
-    void markTechnicianHeartbeat({
-      technicianId: req.technicianId,
-      source: req.get("x-client-platform") || "web",
-      metadata: { active },
-      createSessionIfMissing: false,
-    }).catch((trackingError) => {
-      console.error("[Technician status heartbeat] failed:", trackingError?.message || trackingError);
-    });
+    if (!(await changeDuty(req, active))) return res.status(403).json(NOT_APPROVED);
     res.json({ success: true, is_active: active, is_available: active });
   } catch (err) {
     console.error("Update status error:", err);

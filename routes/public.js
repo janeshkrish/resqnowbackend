@@ -24,6 +24,9 @@ import { getMapTileService, MapTileError } from "../services/mapTiles.js";
 import { EvTripError, getEvTripService } from "../services/evTripService.js";
 import { EvModelError, getEvModelService } from "../services/evModels.js";
 
+import { escapeHtml } from "../utils/escapeHtml.js";
+import { readContactMessage } from "../services/contactMessage.js";
+
 const router = Router();
 router.use(createAndroidUpdatesRouter());
 
@@ -38,6 +41,14 @@ const locationSearchLimiter = rateLimit({
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: "Too many location searches. Please try again shortly." },
+});
+
+const contactLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: Number(process.env.CONTACT_FORM_LIMIT_PER_HOUR || 5),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "You have sent several messages already. Please try again in an hour, or call us." },
 });
 
 const reverseGeocodeLimiter = rateLimit({
@@ -260,12 +271,9 @@ router.get("/stats", async (req, res) => {
  * POST /api/public/contact
  * Handles contact form submissions.
  */
-router.post("/contact", async (req, res) => {
-    const { name, email, subject, message } = req.body;
-
-    if (!name || !email || !subject || !message) {
-        return res.status(400).json({ error: "All fields are required" });
-    }
+router.post("/contact", contactLimiter, async (req, res) => {
+    const { problem, name, email, subject, message } = readContactMessage(req.body);
+    if (problem) return res.status(400).json(problem);
 
     try {
         const contactReceiver = getContactReceiverEmail();
@@ -279,12 +287,12 @@ router.post("/contact", async (req, res) => {
             text: `Name: ${name}\nEmail: ${email}\n\nMessage:\n${message}`,
             html: `
         <h3>New Contact Message</h3>
-        <p><strong>Name:</strong> ${name}</p>
-        <p><strong>Email:</strong> ${email}</p>
-        <p><strong>Subject:</strong> ${subject}</p>
+        <p><strong>Name:</strong> ${escapeHtml(name)}</p>
+        <p><strong>Email:</strong> ${escapeHtml(email)}</p>
+        <p><strong>Subject:</strong> ${escapeHtml(subject)}</p>
         <br/>
         <p><strong>Message:</strong></p>
-        <p>${message.replace(/\n/g, "<br>")}</p>
+        <p>${escapeHtml(message).replace(/\n/g, "<br>")}</p>
       `,
             replyTo: email
         });

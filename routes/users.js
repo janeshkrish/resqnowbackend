@@ -17,6 +17,7 @@ import { parseSettingsValue } from "../utils/notificationSettings.js";
 import { safeRequestId } from "../middleware/requestLog.js";
 import { confirmEmail, sendConfirmEmail } from "../services/confirmEmail.js";
 import { passwordProblem } from "../services/passwordRules.js";
+import { readProfileChanges } from "../services/profileInput.js";
 import { escapeHtml } from "../utils/escapeHtml.js";
 
 const router = Router();
@@ -526,32 +527,15 @@ router.post('/phone-login', (req, res) => {
 router.put('/:id', verifyUser, async (req, res) => {
   try {
     const userId = req.params.id;
-    const { name, phone, birthday, gender } = req.body;
-
     // Security check: Ensure token user matches param user (or is admin - omitted for now)
     if (String(req.user.userId || req.user.id) !== String(userId)) {
       return res.status(403).json({ error: "Forbidden: Cannot update other users." });
     }
 
-    const updates = [];
-    const values = [];
-
-    if (name) {
-      updates.push("full_name = ?");
-      values.push(name);
-    }
-    if (phone !== undefined) {
-      updates.push("phone = ?");
-      values.push(phone);
-    }
-    if (birthday !== undefined) {
-      updates.push("birthday = ?");
-      values.push(birthday);
-    }
-    if (gender !== undefined) {
-      updates.push("gender = ?");
-      values.push(gender);
-    }
+    const { changes, problem } = readProfileChanges(req.body);
+    if (problem) return res.status(400).json(problem);
+    const updates = Object.keys(changes).map((column) => `${column} = ?`);
+    const values = Object.values(changes);
 
     if (updates.length === 0) {
       return res.status(400).json({ error: "No fields to update." });

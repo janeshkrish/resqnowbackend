@@ -17,7 +17,9 @@ import {
     serviceDomainsFromCosts
 } from "../services/serviceNormalization.js";
 import { estimateRequestAmount, estimateRequestAmountAsync, estimateTechnicianPayoutAsync } from "../services/pricingEstimator.js";
-import { computePaymentAmounts, getPlatformPricingConfig } from "../services/platformPricing.js";
+import { getPlatformPricingConfig } from "../services/platformPricing.js";
+import { CONTACT_PHONE_ERROR, bookingContactPhone, bookingTextProblem } from "../services/bookingInput.js";
+import { customerBookingFields } from "../services/customerBookingFields.js";
 import { buildMarketplacePricingSnapshot } from "../services/marketplacePaymentService.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { buildTowingQuote, normalizeTowingQuoteError } from "../services/towingQuoteService.js";
@@ -170,6 +172,10 @@ const razorpay = hasRazorpayConfig
 
 const router = express.Router();
 
+// A new technician has a starting value of 5.0 stored that nobody gave, so without reviews the rating is 0 ("New").
+const TECHNICIAN_REVIEW_COUNT = "(SELECT COUNT(*) FROM reviews rated WHERE rated.technician_id = sr.technician_id) as technician_reviews_count";
+const shownRating = (row) => (Number(row.technician_reviews_count) > 0 && Number.isFinite(Number(row.technician_rating)) ? Number(row.technician_rating) : 0);
+
 const ensureRazorpayConfigured = (res) => {
     if (hasRazorpayConfig) return true;
     res.status(503).json({
@@ -212,7 +218,7 @@ router.get("/", verifyUser, async (req, res) => {
         t.latitude as technician_lat,
         t.longitude as technician_lng,
         t.documents as technician_documents,
-        t.pricing as technician_pricing,
+        ${TECHNICIAN_REVIEW_COUNT},
         EXISTS(
           SELECT 1 FROM reviews r
           WHERE r.service_request_id = sr.id AND r.user_id = ?
@@ -250,7 +256,7 @@ router.get("/", verifyUser, async (req, res) => {
                 id: row.technician_id,
                 name: row.technician_name,
                 phone: row.technician_phone,
-                rating: Number.isFinite(Number(row.technician_rating)) ? Number(row.technician_rating) : 0,
+                rating: shownRating(row),
                 avatar_url: resolveTechnicianAvatar(row.technician_documents) || null,
                 completedJobs: Number.isFinite(Number(row.technician_jobs_completed)) ? Number(row.technician_jobs_completed) : 0,
                 location: {
@@ -329,6 +335,8 @@ router.post("/", verifyUser, async (req, res) => {
         if (!service_type || !address) {
             return res.status(400).json({ error: "Service type and address are required." });
         }
+        const textProblem = bookingTextProblem(req.body);
+        if (textProblem) return res.status(400).json(textProblem);
         // Checklist #17: a booking needs a real pickup point inside the service area. A missing
         // one used to become 0,0 and search for technicians in the ocean.
         const pickupPoint = parseServicePoint(location_lat, location_lng);
@@ -362,6 +370,10 @@ router.post("/", verifyUser, async (req, res) => {
         const storedDescription = String(description || "").trim() || describeRequestDetails(requestDetails) || null;
 
         const pool = await getPool();
+
+        const contactPhone = await bookingContactPhone(contact_phone, async () =>
+            (await pool.query("SELECT phone, phone_e164 FROM users WHERE id = ? LIMIT 1", [userId]))[0]?.[0]);
+        if (!contactPhone) return res.status(400).json({ code: "invalid_contact_phone", field: "contact_phone", error: CONTACT_PHONE_ERROR });
 
         // 1. Prevent Duplicate Bookings
         const [recentRequests] = await pool.query(
@@ -546,7 +558,7 @@ router.post("/", verifyUser, async (req, res) => {
                 pickupAddressForDb,
                 req.body.contact_name || null,
                 req.body.contact_email || null,
-                contact_phone || null,
+                contactPhone,
                 storedDescription,
                 pickupPoint.lat,
                 pickupPoint.lng,
@@ -1560,16 +1572,12 @@ router.get("/:id", verifyUser, async (req, res) => {
         t.rating as technician_rating,
         t.jobs_completed as technician_jobs_completed,
         t.documents as technician_documents,
-        t.pricing as technician_pricing,
-        t.service_costs as technician_service_costs,
+        ${TECHNICIAN_REVIEW_COUNT},
         t.latitude as technician_lat,
         t.longitude as technician_lng,
-        t.fleet_dispatch as technician_fleet_dispatch,
-        u.full_name as customer_name,
-        u.phone as customer_phone
+        t.fleet_dispatch as technician_fleet_dispatch
       FROM service_requests sr
       LEFT JOIN technicians t ON sr.technician_id = t.id
-      LEFT JOIN users u ON sr.user_id = u.id
       WHERE sr.id = ? AND sr.user_id = ?
     `, [requestId, userId]);
 
@@ -1595,7 +1603,7 @@ router.get("/:id", verifyUser, async (req, res) => {
             currency: pricingConfig?.currency || "INR",
         });
         const request = {
-            ...row,
+            ...customerBookingFields(row),
             _id: String(row.id),
             serviceStatus: row.status,
             paymentStatus: ["completed", "paid"].includes(String(row.payment_status || "").toLowerCase()) ? "paid" : (row.payment_status || null),
@@ -1603,7 +1611,7 @@ router.get("/:id", verifyUser, async (req, res) => {
                 id: row.technician_id,
                 name: row.technician_name,
                 phone: row.technician_phone,
-                rating: Number.isFinite(Number(row.technician_rating)) ? Number(row.technician_rating) : 0,
+                rating: shownRating(row),
                 avatar_url: resolveTechnicianAvatar(row.technician_documents) || null,
                 completedJobs: Number.isFinite(Number(row.technician_jobs_completed)) ? Number(row.technician_jobs_completed) : 0,
                 location: {
