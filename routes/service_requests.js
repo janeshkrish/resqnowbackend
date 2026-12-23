@@ -1,4 +1,4 @@
-import { recordId, isRecordId, shortId } from "../models/identifiers.js";
+import { recordId, shortId } from "../models/identifiers.js";
 import { findCompletedServiceSettlement, settlementConflict } from "../services/servicePaymentSettlement.js";
 
 import express from "express";
@@ -14,13 +14,12 @@ import { bookingAnswer, bookingPage } from "../services/bookingList.js";
 import {
     canonicalizeServiceDomain,
     canonicalizeVehicleFamily,
-    parseVehicleTypes,
-    serviceDomainsFromCosts
+    isEmergencyService
 } from "../services/serviceNormalization.js";
 import { estimateRequestAmount, estimateRequestAmountAsync, estimateTechnicianPayoutAsync } from "../services/pricingEstimator.js";
 import { getPlatformPricingConfig } from "../services/platformPricing.js";
 import { CONTACT_PHONE_ERROR, bookingContactPhone, bookingTextProblem } from "../services/bookingInput.js";
-import { customerBookingFields } from "../services/customerBookingFields.js";
+import { customerBookingFields, customerStatus } from "../services/customerBookingFields.js";
 import { LiveBookingExists, refuseSecondLiveBooking } from "../services/liveBooking.js";
 import { buildMarketplacePricingSnapshot } from "../services/marketplacePaymentService.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
@@ -29,12 +28,11 @@ import { isTowingServiceType } from "../services/towingServiceType.js";
 import { buildTowingRouteResponseFields } from "../services/towingRouteResponse.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing, customerPricingView, readDispatchPricingSnapshot, buildDispatchPricingSnapshot } from "../services/dispatchPricingService.js";
 import { createPricedDispatchOffer, dispatchOfferPricingFields, closePendingOffers, tellOffersClosed } from "../services/dispatchOfferService.js";
-import { estimateTechnicianEarningForRequest } from "../services/technicianEarningsService.js";
 import { answerValue, describeRequestDetails, sanitizeRequestDetails } from "../services/requestDetails.js";
 import { defaultTowTruckType, normalizeTowTruckType, normalizeVehicleSubtype } from "../services/vehicleClasses.js";
 import { buildTechnicianJobDetails } from "../services/technicianJobDetails.js";
 import { canonicalUploadPath } from "../services/uploadLinks.js";
-import { technicianRangeKm } from "../services/technicianRange.js";
+import { raiseAdminAlert } from "../services/adminAlerts.js";
 import {
     canCustomerCancelRequest,
     getTowingRealtimeEvent,
@@ -72,10 +70,6 @@ const hasRazorpayConfig = Boolean(
     !RAZORPAY_KEY_ID.includes("placeholder") &&
     !RAZORPAY_KEY_SECRET.includes("placeholder")
 );
-
-const safeParse = (value) => {
-    try { return typeof value === "string" ? JSON.parse(value) : value; } catch { return []; }
-};
 
 const normalizeUploadResourcePath = (rawValue) => {
     const raw = String(rawValue || "").trim();
@@ -244,8 +238,8 @@ router.get("/", verifyUser, async (req, res) => {
             vehicle_type: row.vehicle_type,
             vehicle_model: row.vehicle_model,
             address: row.address,
-            status: row.status,
-            serviceStatus: row.status,
+            status: customerStatus(row.status),
+            serviceStatus: customerStatus(row.status),
             payment_status: row.payment_status,
             paymentStatus: ["completed", "paid"].includes(String(row.payment_status || "").toLowerCase()) ? "paid" : (row.payment_status || null),
             created_at: row.created_at,
@@ -327,7 +321,6 @@ router.post("/", verifyUser, async (req, res) => {
             dropLng,
             dropLongitude,
             drop_longitude,
-            technician_id,
             vehicle_brand,
             vehicle_subtype,
             tow_truck_type,
@@ -382,61 +375,7 @@ router.post("/", verifyUser, async (req, res) => {
         // Validate selection + resolve server-side amount. A second live booking for the same
         // service is refused inside the transaction that saves this one (services/liveBooking.js).
         const incomingAmount = Number(req.body.amount ?? req.body.price);
-        const hasDirectTechnician = technician_id !== undefined && technician_id !== null && String(technician_id).trim() !== "";
-        let directTechnicianId = hasDirectTechnician ? recordId(technician_id) : null;
-        let selectedTechnician = null;
-        let directDistanceKm = null;
         let towingQuote = null;
-
-        if (hasDirectTechnician) {
-            if (!isRecordId(directTechnicianId)) {
-                return res.status(400).json({ error: "Invalid technician_id." });
-            }
-
-            const [techRows] = await pool.query(
-                "SELECT id, name, email, status, is_active, is_available, current_job_id, latitude, longitude, service_area_range, service_type, specialties, pricing, service_costs, vehicle_types FROM technicians WHERE id = ? LIMIT 1",
-                [directTechnicianId]
-            );
-            const tech = techRows?.[0];
-            if (!tech) {
-                return res.status(404).json({ error: "Selected technician not found." });
-            }
-            selectedTechnician = tech;
-            if (String(tech.status || "").toLowerCase() !== "approved") {
-                return res.status(400).json({ error: "Selected technician is not approved." });
-            }
-            if (!tech.is_active || !tech.is_available) {
-                if (await respondToReplay(pool)) return;
-                return res.status(400).json({ error: "Selected technician is not currently available." });
-            }
-            if (tech.current_job_id != null) {
-                if (await respondToReplay(pool)) return;
-                return res.status(400).json({ error: "Selected technician is currently on another active job." });
-            }
-            const serviceDomains = [
-                canonicalizeServiceDomain(tech.service_type),
-                ...(Array.isArray(safeParse(tech.specialties)) ? safeParse(tech.specialties).map((s) => canonicalizeServiceDomain(s)) : []),
-                ...serviceDomainsFromCosts(tech.service_costs)
-            ].filter(Boolean);
-            if (!serviceDomains.includes(inferredDomain)) {
-                return res.status(400).json({ error: "Selected technician does not support this service domain." });
-            }
-            const techVehicles = parseVehicleTypes(tech.vehicle_types);
-            if (!techVehicles.includes(inferredVehicle)) {
-                return res.status(400).json({ error: "Selected technician does not support this vehicle type." });
-            }
-            const tLat = Number(tech.latitude);
-            const tLng = Number(tech.longitude);
-            const uLat = pickupPoint.lat;
-            const uLng = pickupPoint.lng;
-            if (Number.isFinite(tLat) && Number.isFinite(tLng) && Number.isFinite(uLat) && Number.isFinite(uLng)) {
-                const dist = getDistanceFromLatLonInKm(uLat, uLng, tLat, tLng);
-                directDistanceKm = dist;
-                if (dist > technicianRangeKm(tech)) {
-                    return res.status(400).json({ error: "Selected technician is out of service range for this location." });
-                }
-            }
-        }
 
         let initialAmount = null;
         if (inferredDomain === "towing") {
@@ -462,7 +401,7 @@ router.post("/", verifyUser, async (req, res) => {
                     dropLat: incomingDropLat,
                     dropLng: incomingDropLng,
                     clientDistanceKm: req.body.distanceKm ?? req.body.distance_km ?? req.body.route_distance_km,
-                    technicianId: directTechnicianId,
+                    technicianId: null,
                     paymentMode: req.body.paymentMode || req.body.payment_mode || "upi",
                     emergency: req.body.emergency || req.body.isEmergency,
                     timeOfDay: req.body.timeOfDay ?? req.body.time_of_day ?? req.body.scheduledTime ?? req.body.scheduled_time,
@@ -474,20 +413,13 @@ router.post("/", verifyUser, async (req, res) => {
             }
         }
 
-        if (initialAmount == null && hasDirectTechnician && selectedTechnician) {
-            initialAmount = await estimateRequestAmountAsync(
-                { service_type: canonicalServiceType, vehicle_type: inferredVehicle },
-                selectedTechnician
-            );
-        }
-
         if (initialAmount == null) {
             initialAmount = Number.isFinite(incomingAmount) && incomingAmount > 0
                 ? incomingAmount
                 : await estimateRequestAmountAsync({ service_type: canonicalServiceType, vehicle_type: inferredVehicle });
         }
 
-        const initialStatus = hasDirectTechnician ? "assigned" : "pending";
+        const initialStatus = "pending";
         const pickupAddressForDb = towingQuote?.pickup?.address || address;
         const routeDistanceKm = towingQuote?.distance_km ?? null;
         const estimatedDuration = towingQuote?.estimated_duration ?? null;
@@ -511,38 +443,18 @@ router.post("/", verifyUser, async (req, res) => {
         const pricingBreakdownJson = towingQuote ? JSON.stringify(towingQuote.pricing_breakdown || {}) : null;
         const estimatedPrice = towingQuote?.final_estimated_price ?? null;
         const finalPrice = towingQuote?.final_estimated_price ?? null;
-        let technicianEstimatedEarning = null;
-        if (inferredDomain === "towing" && directTechnicianId && selectedTechnician) {
-            const earningEstimate = await estimateTechnicianEarningForRequest({
-                request: {
-                    service_type: canonicalServiceType,
-                    vehicle_type: inferredVehicle,
-                    route_distance_km: routeDistanceKm,
-                    amount: initialAmount,
-                    vehicle_subtype: vehicleSubtype,
-                    tow_truck_type: towTruckType,
-                    request_details_json: requestDetails,
-                    technician_id: directTechnicianId,
-                    scheduled_time: req.body.scheduled_time ?? req.body.scheduledTime ?? new Date(),
-                },
-                technician: selectedTechnician,
-                technicianId: directTechnicianId,
-                connection: pool,
-            });
-            technicianEstimatedEarning = toPositiveMoney(earningEstimate?.amount);
-        }
 
         let result;
         try {
             result = await createRequestWithReservation(pool,
             `INSERT INTO service_requests
-      (user_id, idempotency_key, booking_payload_hash, booking_dispatch_pending, service_type, vehicle_type, vehicle_model, address, contact_name, contact_email, contact_phone, description, location_lat, location_lng, customer_location_lat, customer_location_lng, drop_address, drop_latitude, drop_longitude, route_distance_km, estimated_duration, route_metadata_json, pricing_breakdown_json, estimated_price, final_price, technician_estimated_earning, technician_id, status, amount, vehicle_brand, vehicle_subtype, tow_truck_type, request_details_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (user_id, idempotency_key, booking_payload_hash, booking_dispatch_pending, service_type, vehicle_type, vehicle_model, address, contact_name, contact_email, contact_phone, description, location_lat, location_lng, customer_location_lat, customer_location_lng, drop_address, drop_latitude, drop_longitude, route_distance_km, estimated_duration, route_metadata_json, pricing_breakdown_json, estimated_price, final_price, status, amount, vehicle_brand, vehicle_subtype, tow_truck_type, request_details_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
                 userId,
                 idempotencyKey,
                 payloadHash,
-                Boolean(idempotencyKey && !directTechnicianId),
+                Boolean(idempotencyKey),
                 canonicalServiceType,
                 inferredVehicle || null,
                 vehicle_model || null,
@@ -564,8 +476,6 @@ router.post("/", verifyUser, async (req, res) => {
                 pricingBreakdownJson,
                 estimatedPrice,
                 finalPrice,
-                technicianEstimatedEarning,
-                directTechnicianId,
                 initialStatus,
                 initialAmount,
                 vehicleBrand,
@@ -573,13 +483,9 @@ router.post("/", verifyUser, async (req, res) => {
                 towTruckType,
                 requestDetails ? JSON.stringify(requestDetails) : null
             ],
-            directTechnicianId,
-            { beforeInsert: (conn) => refuseSecondLiveBooking(conn, userId, canonicalServiceType),
-              afterReserve: async (conn, inserted) => {
-                if (!directTechnicianId) return;
-                inserted.dispatchOffer = await createPricedDispatchOffer(conn, { id: inserted.insertId }, selectedTechnician,
-                    { connection: conn, expiresAt: null });
-            } }
+            // The customer cannot choose who comes: every booking is offered to the technicians nearby.
+            null,
+            { beforeInsert: (conn) => refuseSecondLiveBooking(conn, userId, canonicalServiceType) }
             );
         } catch (error) {
             // The unique key serializes competing INSERTs across server instances. The winning
@@ -590,8 +496,7 @@ router.post("/", verifyUser, async (req, res) => {
             throw error;
         }
         const newRequestId = result.insertId;
-        void recordRequestEvent({ requestId: newRequestId, eventType: "created", status: initialStatus, actorType: "user", actorId: userId, metadata: { serviceType: canonicalServiceType, directTechnicianId: directTechnicianId || null } });
-        const directOffer = result.dispatchOffer;
+        void recordRequestEvent({ requestId: newRequestId, eventType: "created", status: initialStatus, actorType: "user", actorId: userId, metadata: { serviceType: canonicalServiceType } });
         console.log(`[Create Job] Created Request #${newRequestId}`);
 
         const [userRows] = await pool.query(
@@ -618,11 +523,8 @@ router.post("/", verifyUser, async (req, res) => {
                 routeMetadata,
                 pricingBreakdown: towingQuote.pricing_breakdown,
                 finalEstimatedPrice: towingQuote.final_estimated_price,
-                technicianEstimatedEarning,
-                estimatedEarnings: technicianEstimatedEarning,
             }
             : {};
-        const technicianOfferAmount = directOffer?.pricing_snapshot?.technician_earning ?? 0;
 
         if (adminNotificationEmail) {
             void sendEventEmail("ADMIN_NEW_USER_REQUEST", {
@@ -634,16 +536,13 @@ router.post("/", verifyUser, async (req, res) => {
             });
         }
 
-        if (hasDirectTechnician && directTechnicianId) {
-            console.log(`[Create Job] Reserved technician ${directTechnicianId} for direct request #${newRequestId}.`);
-            if (adminNotificationEmail) {
-                void sendEventEmail("ADMIN_TECHNICIAN_ASSIGNED", {
-                    email: adminNotificationEmail,
-                    requestId: shortId(newRequestId),
-                    name: requestUserName,
-                    technicianName: selectedTechnician?.name || `Technician #${shortId(directTechnicianId)}`,
-                });
-            }
+        if (isEmergencyService(canonicalServiceType)) {
+            void raiseAdminAlert({
+                pool,
+                title: "SOS request",
+                message: `SOS #${shortId(newRequestId)} (${inferredVehicle}) at ${pickupAddressForDb}. Call the customer and make sure help is on the way.`,
+                requestId: newRequestId,
+            });
         }
 
         // 3. Persist the dispatch handoff before confirming request creation.
@@ -663,7 +562,6 @@ router.post("/", verifyUser, async (req, res) => {
                     vehicle_type: inferredVehicle,
                     address: pickupAddressForDb,
                     amount: initialAmount,
-                    technician_estimated_earning: technicianEstimatedEarning,
                     contact_name: req.body.contact_name || null,
                     drop_address: towingQuote?.drop?.address || null,
                     drop_latitude: towingQuote?.drop?.lat ?? null,
@@ -696,53 +594,11 @@ router.post("/", verifyUser, async (req, res) => {
                 console.warn(`[Dispatch Trace] requestId=${newRequestId} no_matching_technicians`);
             };
 
-            if (idempotencyKey && !directTechnicianId) {
+            if (idempotencyKey) {
                 await deliverBookingDispatch(pool, newRequestId);
                 return;
             }
             try {
-                if (hasDirectTechnician && directTechnicianId) {
-                    const directAssignedPayload = {
-                        id: String(newRequestId),
-                        jobId: String(newRequestId),
-                        requestId: String(newRequestId),
-                        isTowing: isTowingServiceType(canonicalServiceType),
-                        customerName: req.body.contact_name || "Customer",
-                        serviceType: canonicalServiceType,
-                        locationDistance: Number.isFinite(directDistanceKm) ? `${directDistanceKm.toFixed(1)} km` : "Nearby",
-                        vehicleType: inferredVehicle,
-                        location: {
-                            lat: pickupPoint.lat,
-                            lng: pickupPoint.lng,
-                            address: pickupAddressForDb
-                        },
-                        address: pickupAddressForDb,
-                        ...dispatchTowingFields,
-                        ...buildTechnicianJobDetails({
-                            vehicle_brand: vehicleBrand,
-                            vehicle_model,
-                            vehicle_subtype: vehicleSubtype,
-                            tow_truck_type: towTruckType,
-                            request_details_json: requestDetails,
-                        }),
-                        description: storedDescription,
-                        amount: technicianOfferAmount,
-                        priceAmount: technicianOfferAmount,
-                        technicianEstimatedEarning,
-                        estimatedEarnings: technicianEstimatedEarning,
-                        ...dispatchOfferPricingFields(directOffer),
-                    };
-                    if (socketService.io) {
-                        socketService.io.to(`technician_${directTechnicianId}`).emit("JOB_ALERT", directAssignedPayload);
-                    }
-                    socketService.notifyTechnician(directTechnicianId, "job:assigned", directAssignedPayload);
-                    socketService.notifyTechnician(directTechnicianId, "job:list_update", {
-                        requestId: String(newRequestId),
-                        action: "created"
-                    });
-                    return;
-                }
-
                 console.log(`[Dispatch Trace] requestId=${newRequestId} action=enqueue_attempt`);
                 const queued = await enqueueDispatchJob({
                     jobId: newRequestId,
@@ -780,15 +636,11 @@ router.post("/", verifyUser, async (req, res) => {
             service_type: canonicalServiceType,
             canonical_service_type: canonicalServiceType,
             status: initialStatus,
-            technician_id: directTechnicianId,
+            technician_id: null,
             amount: initialAmount,
-            technicianEstimatedEarning,
-            estimatedEarnings: technicianEstimatedEarning,
             ...dispatchTowingFields,
             towingQuote,
-            message: hasDirectTechnician
-                ? "Request created and assigned. Technician has been notified."
-                : "Request created. Dispatch queued for nearby technicians...",
+            message: "Request created. Dispatch queued for nearby technicians...",
             created_at: new Date()
         }));
 
@@ -1045,6 +897,33 @@ router.get("/:id/technician-offer", verifyTechnician, async (req, res) => {
 });
 
 
+/** Throws unless the towing job's payment and its invoice are on record: only then may the job close. */
+async function assertTowingPaymentRecorded(conn, request) {
+    const requestId = request.id;
+    // The request lock precedes this current payment read, using the
+    // same lock order as cash and gateway settlement transactions.
+    const settlement = await findCompletedServiceSettlement(conn, requestId);
+    if (!settlement || recordId(settlement.user_id) !== recordId(request.user_id)) {
+        throw settlementConflict("PAYMENT_RECONCILIATION_REQUIRED", "A matching confirmed payment is required before closing this job. Please reconcile the payment record.");
+    }
+    // Payments belong to requests/customers. Technician ownership is
+    // recorded on the invoice, not as a column on payments.
+    const cashSettlement = String(settlement.payment_method).toLowerCase() === "cash";
+    const [invoices] = await conn.query(`SELECT user_id, technician_id, order_id, razorpay_payment_id FROM invoices
+        WHERE service_request_id = ? AND ${cashSettlement
+            ? "razorpay_payment_id IS NULL AND LEFT(order_id, 5) = 'cash_'"
+            : "(order_id = ? OR razorpay_payment_id = ?)"}
+        ORDER BY created_at DESC, id DESC LIMIT 2 FOR UPDATE`, cashSettlement
+        ? [requestId] : [requestId, settlement.razorpay_order_id, settlement.razorpay_payment_id]);
+    const invoice = invoices[0];
+    if (invoices.length !== 1 || recordId(invoice.user_id) !== recordId(request.user_id) ||
+        recordId(invoice.technician_id) !== recordId(request.technician_id) || (!cashSettlement && (
+            !settlement.razorpay_order_id || !settlement.razorpay_payment_id ||
+            invoice.order_id !== settlement.razorpay_order_id || invoice.razorpay_payment_id !== settlement.razorpay_payment_id))) {
+        throw settlementConflict("PAYMENT_RECONCILIATION_REQUIRED", "A matching payment invoice is required before closing this job. Please reconcile the payment record.");
+    }
+}
+
 /**
  * PATCH /api/service-requests/:id/technician-status
  * Update request status (For Technician)
@@ -1124,6 +1003,13 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
         if (!requestedStatus) {
             return res.status(400).json({ error: "Invalid status value." });
         }
+        const finishesTowing = isTowingServiceType(request.service_type) && ["service_completed", "payment_pending"].includes(requestedStatus);
+        // The customer paid while the technician was finishing: the job closed by itself (T-48).
+        if (finishesTowing && currentRequestStatus === "closed") {
+            await conn.commit();
+            committed = true;
+            return res.json({ success: true, status: "closed", idempotent: true });
+        }
         if (normalized !== "rejected") {
             const transition = validateTechnicianStatusTransition({
                 currentStatus: request.status,
@@ -1135,28 +1021,7 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
                 return res.status(409).json({ error: transition.reason || "Invalid status transition." });
             }
             if (isTowingServiceType(request.service_type) && requestedStatus === "closed") {
-                // The request lock precedes this current payment read, using the
-                // same lock order as cash and gateway settlement transactions.
-                const settlement = await findCompletedServiceSettlement(conn, requestId);
-                if (!settlement || recordId(settlement.user_id) !== recordId(request.user_id)) {
-                    throw settlementConflict("PAYMENT_RECONCILIATION_REQUIRED", "A matching confirmed payment is required before closing this job. Please reconcile the payment record.");
-                }
-                // Payments belong to requests/customers. Technician ownership is
-                // recorded on the invoice, not as a column on payments.
-                const cashSettlement = String(settlement.payment_method).toLowerCase() === "cash";
-                const [invoices] = await conn.query(`SELECT user_id, technician_id, order_id, razorpay_payment_id FROM invoices
-                    WHERE service_request_id = ? AND ${cashSettlement
-                        ? "razorpay_payment_id IS NULL AND LEFT(order_id, 5) = 'cash_'"
-                        : "(order_id = ? OR razorpay_payment_id = ?)"}
-                    ORDER BY created_at DESC, id DESC LIMIT 2 FOR UPDATE`, cashSettlement
-                    ? [requestId] : [requestId, settlement.razorpay_order_id, settlement.razorpay_payment_id]);
-                const invoice = invoices[0];
-                if (invoices.length !== 1 || recordId(invoice.user_id) !== recordId(request.user_id) ||
-                    recordId(invoice.technician_id) !== recordId(request.technician_id) || (!cashSettlement && (
-                        !settlement.razorpay_order_id || !settlement.razorpay_payment_id ||
-                        invoice.order_id !== settlement.razorpay_order_id || invoice.razorpay_payment_id !== settlement.razorpay_payment_id))) {
-                    throw settlementConflict("PAYMENT_RECONCILIATION_REQUIRED", "A matching payment invoice is required before closing this job. Please reconcile the payment record.");
-                }
+                await assertTowingPaymentRecorded(conn, request);
                 if (transition.idempotent) {
                     await conn.commit();
                     committed = true;
@@ -1206,6 +1071,16 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
         const techName = techs[0]?.name || "Your Technician";
 
         let newStatus = requestedStatus;
+        if (finishesTowing && ["paid", "completed"].includes(String(request.payment_status || "").toLowerCase())) {
+            // Paid before the work was done: finishing it closes the job. Without a matching payment record it stays open.
+            try {
+                await assertTowingPaymentRecorded(conn, request);
+                newStatus = "closed";
+            } catch (error) {
+                if (error.statusCode !== 409) throw error;
+                console.warn(`[Tech Status Update] Paid towing job ${requestId} stays open: ${error.code}`);
+            }
+        }
         let newTechId = technicianId;
         let reassignedAmount = null;
 
@@ -1355,11 +1230,12 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
                 ) ? new Date().toISOString() : undefined,
                 completed_at: (normalized === 'completed' || newStatus === 'service_completed' || newStatus === 'awaiting_payment' || newStatus === 'payment_pending' || newStatus === 'closed') ? new Date().toISOString() : undefined
             };
-            socketService.notifyUser(request.user_id, 'job:status_update', statusPayload);
+            const customerPayload = { ...statusPayload, status: customerStatus(newStatus) };
+            socketService.notifyUser(request.user_id, 'job:status_update', customerPayload);
             socketService.notifyTechnician(newTechId, 'job:status_update', statusPayload);
             const towingEvent = getTowingRealtimeEvent(newStatus);
             if (towingEvent) {
-                socketService.notifyUser(request.user_id, towingEvent, statusPayload);
+                socketService.notifyUser(request.user_id, towingEvent, customerPayload);
                 socketService.notifyTechnician(newTechId, towingEvent, statusPayload);
                 socketService.notifyAdmins(`admin:${towingEvent}`, statusPayload);
             }
@@ -1585,7 +1461,7 @@ router.get("/:id", verifyUser, async (req, res) => {
             `SELECT payment_method, amount, base_amount, platform_fee, payment_fee, is_settled, status, currency
              FROM payments
              WHERE service_request_id = ?
-             ORDER BY created_at DESC, id DESC
+             ORDER BY settlement_key IS NULL, created_at DESC, id DESC
              LIMIT 1`,
             [requestId]
         );
@@ -1598,7 +1474,7 @@ router.get("/:id", verifyUser, async (req, res) => {
         const request = {
             ...customerBookingFields(row),
             _id: String(row.id),
-            serviceStatus: row.status,
+            serviceStatus: customerStatus(row.status),
             paymentStatus: ["completed", "paid"].includes(String(row.payment_status || "").toLowerCase()) ? "paid" : (row.payment_status || null),
             technician: row.technician_id ? {
                 id: row.technician_id,

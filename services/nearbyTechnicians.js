@@ -3,7 +3,7 @@ import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.j
 import { createShortCache } from "../utils/shortCache.js";
 import { getPlatformPricingConfig } from "./platformPricing.js";
 import { toPublicNearbyTechnician } from "./publicTechnician.js";
-import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceNormalization.js";
+import { canonicalizeServiceDomain, canonicalizeVehicleFamily, isEmergencyService, isOpenToAllService } from "./serviceNormalization.js";
 import { indexTechnicianPricingRows, resolveTechnicianDisplayPrice } from "./technicianPriceDisplay.js";
 import { technicianRangeKm } from "./technicianRange.js";
 import { nearbyTechnicianSql } from "./technicianSearch.js";
@@ -58,14 +58,14 @@ export function nearbyRequest(query = {}) {
 }
 
 function offersService(technician, serviceType) {
-  if (!serviceType || serviceType === "all") return true;
+  if (!serviceType || serviceType === "all" || isOpenToAllService(serviceType)) return true;
   const specialties = technician.specialties.map((item) => canonicalizeServiceDomain(String(item)));
   return specialties.some((item) => item.includes(serviceType) || serviceType.includes(item)) ||
     canonicalizeServiceDomain(technician.service_type || "").includes(serviceType);
 }
 
-function takesVehicle(technician, { vehicleFamily, policy }) {
-  if (!vehicleFamily) return true;
+function takesVehicle(technician, { vehicleFamily, policy, serviceType }) {
+  if (!vehicleFamily || isEmergencyService(serviceType)) return true;
   const supported = Object.entries(technician.vehicle_types).filter(([, on]) => Boolean(on)).map(([key]) => canonicalizeVehicleFamily(key));
   return supported.length === 0 || supported.some((family) => policy.allowedFamilies.includes(family));
 }
@@ -112,7 +112,7 @@ async function search(pool, point, wanted) {
   const prices = indexTechnicianPricingRows(priceRows);
   const reviews = new Map(reviewRows.map((row) => [recordId(row.technician_id), Number(row.reviews)]));
   const { request, policy, serviceType, vehicleFamily } = wanted;
-  const checkEv = policy.family === "ev" || policy.invalidCode;
+  const checkEv = !isOpenToAllService(serviceType) && (policy.family === "ev" || policy.invalidCode);
 
   return nearest
     .map((technician) => {

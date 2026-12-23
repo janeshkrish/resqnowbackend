@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
 import { TABLES } from "../../models/schema/index.js";
 
@@ -12,11 +13,20 @@ const INDEXES = [
 ];
 const withoutForeignKeys = (sql) => sql.replace(/,\s*FOREIGN KEY[^,)]*\([^)]*\)\s*REFERENCES[^,)]*\([^)]*\)(\s*ON DELETE [A-Z ]+)?/gi, "");
 
-async function realDatabase() {
+/** The columns the server adds to a table when it starts, on top of its CREATE TABLE. */
+const bootstrap = readFileSync(new URL("../../models/bootstrap.js", import.meta.url), "utf8");
+const addedColumns = (name) => [...bootstrap.matchAll(/addColumnIfNotExists\(p, '(\w+)', (["'`])(.*?)\2\)/g)].filter((match) => match[1] === name).map((match) => match[3]);
+
+async function realDatabase(NAMES) {
   const { createDisposableDatabase } = await import("./appAnalyticsDatabase.mjs");
   const database = await createDisposableDatabase();
   await database.pool.query("DROP TABLE technicians, users");
-  for (const name of NAMES) await database.pool.query(withoutForeignKeys(TABLES[name]));
+  for (const name of NAMES) {
+    await database.pool.query(withoutForeignKeys(TABLES[name]));
+    for (const column of addedColumns(name)) {
+      await database.pool.query(`ALTER TABLE ${name} ADD COLUMN ${column}`).catch((error) => { if (error.code !== "ER_DUP_FIELDNAME") throw error; });
+    }
+  }
   for (const index of INDEXES) await database.pool.query(index);
   const driver = mysql.createPool({ ...database.config, dateStrings: false, connectionLimit: 20 });
   return { driver, kind: "mysql", close: async () => { await driver.end(); await database.close(); } };
@@ -26,9 +36,11 @@ const stamp = (date) => date.toISOString().slice(0, 19).replace("T", " ");
 
 function columnsOf(name) {
   const body = TABLES[name].slice(TABLES[name].indexOf("(") + 1);
-  return body.split("\n").map((line) => line.trim().replace(/,$/, "")).flatMap((line) => {
+  const seen = new Set();
+  return [...body.split("\n").map((line) => line.trim().replace(/,$/, "")), ...addedColumns(name)].flatMap((line) => {
     const column = line.match(/^([a-z_]+) (CHAR|VARCHAR|DECIMAL|JSON|TIMESTAMP|DATETIME|BOOLEAN|TINYINT|INT|TEXT|FLOAT|ENUM|LONGBLOB)\b(?:\((\d+))?/);
-    if (!column) return [];
+    if (!column || seen.has(column[1])) return [];
+    seen.add(column[1]);
     const [, id, type, size] = column;
     const fallback = line.match(/DEFAULT ('[^']*'|CURRENT_TIMESTAMP|TRUE|FALSE|[\d.]+)/)?.[1];
     return [{ id, type, sql: [id, id === "id" ? "PRIMARY KEY" : "", / UNIQUE\b/.test(line) ? "UNIQUE" : "", fallback ? `DEFAULT ${fallback}` : "",
@@ -40,9 +52,11 @@ const translate = (sql) => sql
   .replace(/\s+FOR UPDATE\s*$/i, "")
   .replace(/NOW\(\) - INTERVAL (\d+) (MINUTE|HOUR)/g, (_, n, unit) => `datetime('now', '-${n} ${unit.toLowerCase()}s')`)
   .replace(/TIMESTAMPDIFF\(SECOND, ([\w.]+), NOW\(\)\)/g, "(strftime('%s', 'now') - strftime('%s', $1))")
-  .replace(/NOW\(\)/g, "datetime('now')");
+  .replace(/DATE_SUB\(NOW\(\), INTERVAL \? MINUTE\)/g, "datetime('now', '-' || ? || ' minutes')")
+  .replace(/LEFT\((\w+), (\d+)\)/g, "substr($1, 1, $2)")
+  .replace(/NOW\((?:3)?\)/g, "datetime('now')");
 
-async function builtInDatabase() {
+async function builtInDatabase(NAMES) {
   const { DatabaseSync } = await import("node:sqlite");
   const database = new DatabaseSync(":memory:");
   const decimals = new Set();
@@ -86,5 +100,9 @@ async function builtInDatabase() {
   return { driver, kind: "sqlite", close: async () => database.close() };
 }
 
-export const createRefundDatabase = () => (process.env.APP_ANALYTICS_TEST_DB === "1" ? realDatabase() : builtInDatabase());
+/** `more`: other tables of the real schema a test needs besides these. */
+export const createRefundDatabase = ({ more = [] } = {}) => {
+  const names = [...NAMES, ...more];
+  return process.env.APP_ANALYTICS_TEST_DB === "1" ? realDatabase(names) : builtInDatabase(names);
+};
 export { NAMES as REFUND_TABLES };

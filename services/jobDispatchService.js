@@ -7,6 +7,8 @@ import {
     normalizeText,
     parseVehicleTypes,
     serviceDomainsFromCosts,
+    isEmergencyService,
+    isOpenToAllService
 } from "./serviceNormalization.js";
 import { markTechnicianReserved, JobOwnershipError, isActiveJobStatus, attachFleetSpareUnits } from "./technicianStateService.js";
 import { estimateTechnicianEarningForRequest } from "./technicianEarningsService.js";
@@ -149,12 +151,16 @@ export const jobDispatchService = {
             .map((d) => canonicalizeDomain(d))
             .filter(Boolean);
 
-        if (domains.length === 0) reasons.push("service_profile_missing");
-        if (domains.length > 0 && !domains.includes(reqType)) reasons.push("service_mismatch");
+        // SOS and "Something else" are not services anyone signs up for: every technician nearby may take them.
+        if (!isOpenToAllService(reqType)) {
+            if (domains.length === 0) reasons.push("service_profile_missing");
+            if (domains.length > 0 && !domains.includes(reqType)) reasons.push("service_mismatch");
+        }
 
         const techVehicles = parseVehicleTypes(tech.vehicle_types);
         const vehicleSupport = evaluateVehicleServiceSupport(criteria.jobRequest || { service_type: reqType, vehicle_type: reqVehicle }, tech);
-        if (!vehicleSupport.eligible) reasons.push(vehicleSupport.code);
+        // In an SOS the nearest help counts, whatever vehicles they usually work on.
+        if (!vehicleSupport.eligible && !isEmergencyService(reqType)) reasons.push(vehicleSupport.code);
 
         if (reqType === "towing") {
             const capability = evaluateTowTruckCapability(criteria.requiredTowTruckType, tech.fleet_vehicles);
