@@ -36,7 +36,8 @@ const query = async (sql, params = []) => {
   if (/FROM service_requests WHERE user_id = \? AND idempotency_key = \?/.test(sql)) {
     return [[...state.bookings.values()].filter(row => row.user_id === params[0] && row.idempotency_key === params[1])];
   }
-  if (state.creating && /SELECT id FROM service_requests WHERE user_id/.test(sql)) return [[]];
+  if (state.creating && /SELECT id FROM service_requests\s+WHERE user_id/.test(sql)) return [[]];
+  if (/FROM users WHERE id = \? FOR UPDATE/.test(sql)) return [[{ id: 3 }]];
   if (/FROM service_requests/.test(sql)) return [[{ ...state.request }]];
   if (/FROM users/.test(sql)) {
     if (state.failUserLookup) { state.failUserLookup = false; throw new Error("Lost post-commit connection"); }

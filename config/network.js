@@ -160,11 +160,19 @@ export function isOriginAllowed(origin) {
   return false;
 }
 
+/** A website that may not call this API: answered with 403, and not an error on our side. */
+export class OriginNotAllowed extends Error {
+  constructor(origin) {
+    super(`CORS policy violation for origin: ${origin}`);
+    this.status = 403;
+  }
+}
+
 export function buildCorsOptions() {
   return {
     origin(origin, callback) {
       if (isOriginAllowed(origin)) return callback(null, true);
-      return callback(new Error(`CORS policy violation for origin: ${origin}`));
+      return callback(new OriginNotAllowed(origin));
     },
     credentials: true,
     methods: ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],

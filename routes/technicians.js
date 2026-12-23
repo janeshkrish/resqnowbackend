@@ -69,6 +69,7 @@ import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
 import { parseServicePoint } from "../utils/coordinates.js";
 import rateLimit from "express-rate-limit";
+import { textProblem } from "../utils/textInput.js";
 import { toPublicNearbyTechnician } from "../services/publicTechnician.js";
 import { isActiveJobStatus } from "../services/technicianStateService.js";
 import { joinRunningRounds } from "../services/dispatchQueueService.js";
@@ -1642,6 +1643,13 @@ router.patch("/me/profile", verifyTechnician, async (req, res) => {
       profile_photo,
       documents
     } = req.body;
+    const problem = textProblem(req.body, {
+      name: { label: "The name", max: 255 }, phone: { label: "The phone number", max: 32 }, address: { label: "The address", max: 512 },
+    });
+    if (problem) return res.status(400).json(problem);
+    if (experience !== undefined && !(Number(experience) >= 0 && Number(experience) <= 80)) {
+      return res.status(400).json({ field: "experience", error: "Enter your experience in years, from 0 to 80." });
+    }
 
     const pool = await db.getPool();
     const [existingRows] = await pool.query(

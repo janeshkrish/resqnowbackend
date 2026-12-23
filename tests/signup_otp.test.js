@@ -86,6 +86,21 @@ test("a code sent as a number works too", async () => {
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
 });
 
+test("sign-up answers the same for an address that has an account, and tells only its owner", async () => {
+  accounts.add("owner@example.test");
+  const known = await post("/send-otp", { name: "Asha", email: "owner@example.test", password: "Passw0rd!" });
+  assert.match(sent[0].subject, /already have/);
+  assert.equal(codeIn(sent[0]), undefined, "no code is sent");
+  assert.deepEqual([sent[0].to].flat(), ["owner@example.test"]);
+  const knownWrong = await post("/verify-otp", { name: "Asha", email: "owner@example.test", password: "Passw0rd!", otp: "000000" });
+  otpRow = null;
+  const fresh = await post("/send-otp", { name: "Asha", email: "fresh@example.test", password: "Passw0rd!" });
+  const freshWrong = await post("/verify-otp", { name: "Asha", email: "fresh@example.test", password: "Passw0rd!", otp: "000000" });
+  assert.deepEqual([known.status, known.body], [fresh.status, fresh.body]);
+  assert.deepEqual([knownWrong.status, knownWrong.body], [freshWrong.status, freshWrong.body]);
+  assert.equal(known.status, 200);
+});
+
 test("a name cannot put its own HTML into the email", async () => {
   await post("/send-otp", { name: '<a href="https://evil.test">win</a>', email: "html@example.test", password: "Passw0rd!" });
   assert.equal(sent[0].html.includes("<a href"), false);

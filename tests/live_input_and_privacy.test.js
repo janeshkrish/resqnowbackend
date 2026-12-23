@@ -56,6 +56,22 @@ test("input checks, limits and private data on the real server", { skip: !redisU
       for (const name of ["technician_documents", "technician_pricing", "technician_service_costs", "idempotency_key", "booking_payload_hash", "booking_dispatch_pending"]) assert.equal(text.includes(name), false, name);
     });
 
+    await t.test("two bookings for one problem at the same moment make one", async () => {
+      const send = (fields) => asCustomer("POST", "/api/service-requests", booking({ service_type: "car-lockout", ...fields }));
+      const answers = await Promise.all([send(), send(), send()]);
+      assert.deepEqual(answers.map((answer) => answer.status).sort(), [200, 409, 409], JSON.stringify(answers.map((answer) => answer.body)));
+      const made = answers.find((answer) => answer.status === 200).body.id;
+      for (const refused of answers.filter((answer) => answer.status === 409)) assert.deepEqual([refused.body.code, refused.body.id], ["live_request_exists", made]);
+      // With the app's attempt key the same answer comes back instead of a refusal.
+      const key = randomUUID();
+      const again = await Promise.all([send({ service_type: "car-fuel", idempotencyKey: key }), send({ service_type: "car-fuel", idempotencyKey: key })]);
+      assert.deepEqual(again.map((answer) => answer.status), [200, 200]);
+      assert.equal(again[0].body.id, again[1].body.id);
+      // A search that found nobody never stops the next one, and neither does another service.
+      await server.pool.query("UPDATE service_requests SET dispatch_exhausted_at = NOW(3) WHERE id = ?", [made]);
+      assert.equal((await send()).status, 200);
+    });
+
     await t.test("anyone can see who is around, but not exactly where they are", async () => {
       const list = await server.call("GET", "/api/technicians/public-list");
       const [near] = (await server.call("GET", "/api/technicians/nearby?lat=11.0168&lng=76.9558&service_type=car-flat-tire&vehicle_type=car")).body;
@@ -103,6 +119,43 @@ test("input checks, limits and private data on the real server", { skip: !redisU
       const [[row]] = await server.pool.query("SELECT name, service_costs FROM technicians WHERE id = ?", [technician.id]);
       assert.equal(row.name, "New name");
       assert.match(JSON.stringify(row.service_costs), /450/);
+
+      const edit = (body) => server.call("PUT", `/api/admin/technicians/${technician.id}`, { token: adminToken, body });
+      assert.equal((await edit({ name: "Second name", email: technician.email })).status, 200, "without phone or status");
+      const wrong = await edit({ name: "Second name", email: technician.email, status: "banana" });
+      assert.deepEqual([wrong.status, wrong.body.field], [400, "status"]);
+      assert.equal((await edit({ name: { first: "x" } })).status, 400);
+      const [[kept]] = await server.pool.query("SELECT name, phone, status, service_type FROM technicians WHERE id = ?", [technician.id]);
+      assert.deepEqual({ ...kept }, { name: "Second name", phone: technician.phone, status: "approved", service_type: technician.service_type });
+    });
+
+    await t.test("wrong technician profiles and vehicles get a clear answer", async () => {
+      const profile = (body) => server.call("PATCH", "/api/technicians/me/profile", { token: techToken, body });
+      assert.deepEqual([(await profile({ name: { first: "x" } })).status, (await profile({ address: "a".repeat(600) })).status, (await profile({ experience: "many" })).status, (await profile({ address: "Gandhipuram" })).status], [400, 400, 400, 200]);
+      const long = await asCustomer("POST", "/api/vehicles", { type: "car", make: "a".repeat(400), model: "Swift" });
+      assert.deepEqual([long.status, long.body.field], [400, "make"]);
+      const { id } = (await asCustomer("POST", "/api/vehicles", { type: "car", make: "Maruti", model: "Swift" })).body;
+      assert.equal((await asCustomer("DELETE", `/api/vehicles/${randomUUID()}`)).status, 404);
+      assert.equal((await asCustomer("DELETE", `/api/vehicles/${id}`)).status, 200);
+      assert.equal((await asCustomer("DELETE", `/api/vehicles/${id}`)).status, 404);
+    });
+
+    await t.test("every answer has the protection headers, and an unknown website gets 403", async () => {
+      const { headers } = await server.call("GET", "/health", { headers: { "x-forwarded-proto": "https" } });
+      assert.equal(headers.get("x-content-type-options"), "nosniff");
+      assert.equal(headers.get("x-frame-options"), "DENY");
+      assert.match(headers.get("strict-transport-security"), /max-age=\d{7,}/);
+      assert.equal(headers.get("x-powered-by"), null);
+      const stranger = await server.call("GET", "/api/public/stats", { headers: { origin: "https://unknown.example" } });
+      assert.equal(stranger.status, 403);
+      assert.equal(stranger.headers.get("access-control-allow-origin"), null);
+      assert.equal(server.log().includes("CORS policy violation"), false, "it is not an error of ours");
+      assert.equal((await server.call("GET", "/api/public/stats", { headers: { origin: "http://127.0.0.1:5173" } })).status, 200);
+    });
+
+    await t.test("the chatbot stops answering one visitor who sends 60 messages", async () => {
+      const statuses = await Promise.all(Array.from({ length: 60 }, async () => (await server.call("POST", "/api/chatbot/message", { body: { sessionId: "one", message: "hello" } })).status));
+      assert.deepEqual([statuses.filter((status) => status === 200).length, statuses.filter((status) => status === 429).length], [20, 40]);
     });
 
     await t.test("the contact form and technician sign-up stop after a few", async () => {

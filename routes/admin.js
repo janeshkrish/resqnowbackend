@@ -63,6 +63,7 @@ import {
   triggerWalletPayout,
 } from "../controllers/financeController.js";
 import { getAnalytics } from "../controllers/analyticsController.js";
+import { textProblem } from "../utils/textInput.js";
 import {
   createComplaint,
   getComplaints,
@@ -998,20 +999,31 @@ router.get("/technicians", async (req, res) => {
 router.put("/technicians/:id", async (req, res) => {
   try {
     const id = req.params.id;
-    const { name, email, phone, service_type, status } = req.body;
-    const trimmedName = (name || "").trim();
-    const normalizedEmail = (email || "").trim().toLowerCase();
-
-    if (!trimmedName || !normalizedEmail) {
-      return res.status(400).json({ error: "Name and email are required." });
-    }
+    const problem = textProblem(req.body, {
+      name: { label: "The name", max: 255 }, email: { label: "The email address", max: 255 }, phone: { label: "The phone number", max: 32 },
+      service_type: { label: "The service", max: 100 }, status: { label: "The status", max: 32 },
+    });
+    if (problem) return res.status(400).json(problem);
 
     const pool = await db.getPool();
 
     // Check if technician exists
-    const [existing] = await pool.query("SELECT id, phone FROM technicians WHERE id = ?", [id]);
+    const [existing] = await pool.query("SELECT id, name, email, phone, service_type, status FROM technicians WHERE id = ?", [id]);
     if (existing.length === 0) {
       return res.status(404).json({ error: "Technician not found." });
+    }
+    // Only what was sent changes; everything else keeps its value.
+    const sent = (field) => (typeof req.body?.[field] === "string" && req.body[field].trim() ? req.body[field].trim() : existing[0][field]);
+    const trimmedName = sent("name");
+    const normalizedEmail = sent("email")?.toLowerCase() ?? null;
+    const phone = sent("phone");
+    const service_type = sent("service_type");
+    const status = sent("status");
+    if (!["pending", "approved", "rejected"].includes(status)) {
+      return res.status(400).json({ field: "status", error: "The status must be pending, approved or rejected." });
+    }
+    if (phone !== existing[0].phone && !loginPhone(phone)) {
+      return res.status(400).json({ field: "phone", error: "A valid mobile number is required." });
     }
     if (loginPhone(phone) !== loginPhone(existing[0].phone) && await isTechnicianPhoneTaken(pool, phone, id)) {
       return res.status(409).json({ error: PHONE_TAKEN });

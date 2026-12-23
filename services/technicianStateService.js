@@ -96,10 +96,11 @@ export class JobOwnershipError extends Error {
   }
 }
 
-export async function createRequestWithReservation(pool, sql, values, technicianId, { afterReserve } = {}) {
+export async function createRequestWithReservation(pool, sql, values, technicianId, { beforeInsert, afterReserve } = {}) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    if (beforeInsert) await beforeInsert(conn);
     // Lock capacity before inserting an assigned row. Competing direct bookings
     // must not hold each other's new request rows while waiting for this lock.
     if (technicianId) {

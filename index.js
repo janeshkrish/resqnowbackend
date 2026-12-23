@@ -46,7 +46,9 @@ import {
   buildCorsOptions,
   getFrontendUrl,
   getGoogleCallbackUrl,
+  OriginNotAllowed,
 } from "./config/network.js";
+import { securityHeaders } from "./middleware/securityHeaders.js";
 import { validateEnvironmentOrThrow, logEnvironmentSummary } from "./config/envValidation.js";
 import { socketService } from "./services/socket.js";
 import { notificationService } from "./services/notificationService.js";
@@ -239,6 +241,8 @@ async function bootstrapDatabase() {
 function createApp() {
   const app = express();
   app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
 
   const corsOptions = buildCorsOptions();
   app.use(cors(corsOptions));
@@ -388,6 +392,9 @@ function createApp() {
   });
 
   app.use((err, _req, res, _next) => {
+    if (err instanceof OriginNotAllowed) return res.status(403).json({ error: "This website may not use the ResQNow API." });
+    // The body was larger than allowed, or cut off: the sender's mistake, not ours.
+    if (err?.expose && err.status >= 400 && err.status < 500) return res.status(err.status).json({ error: "The request could not be read." });
     console.error("[UNHANDLED ROUTE ERROR]", err?.stack || err);
     if (res.headersSent) return;
     res.status(500).json({ error: "Internal server error" });

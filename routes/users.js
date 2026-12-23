@@ -19,6 +19,8 @@ import { confirmEmail, sendConfirmEmail } from "../services/confirmEmail.js";
 import { passwordProblem } from "../services/passwordRules.js";
 import { readProfileChanges } from "../services/profileInput.js";
 import { escapeHtml } from "../utils/escapeHtml.js";
+import { textProblem } from "../utils/textInput.js";
+import { getFrontendUrl } from "../config/network.js";
 
 const router = Router();
 
@@ -137,6 +139,8 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
 
   try {
     const { name, email, password } = req.body;
+    const wrongText = textProblem(req.body, { name: { label: "The name", max: 120 }, email: { label: "The email address", max: 255 } });
+    if (wrongText) return res.status(400).json(wrongText);
     const normalizedEmail = (email || "").trim().toLowerCase();
     const trimmedName = (name || "").trim();
 
@@ -188,10 +192,9 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
       }
     }, OTP_COOLDOWN_SECONDS * 1000).unref();
 
-    const existingUser = await db.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
-    if (existingUser.length > 0) {
-      return res.status(409).json({ error: "This email is already registered. Please log in." });
-    }
+    // The answer is the same for every address, so this can't be used to find out who has an account.
+    // The owner of an existing account gets an email that says so, and no code.
+    const hasAccount = (await db.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail])).length > 0;
 
     const pool = await db.getPool();
     const rateLimit = await enforceOtpRateLimit(pool, normalizedEmail);
@@ -222,7 +225,8 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
       });
     }
 
-    // Never logged: whoever reads the server logs could finish someone else's sign-up.
+    // Never logged: whoever reads the server logs could finish someone else's sign-up. For an existing
+    // account a code is made and saved as well, but sent to nobody, so a wrong code also answers the same.
     const otp = String(crypto.randomInt(100000, 1000000));
     const otpHash = await bcrypt.hash(otp, 10);
     const expiresAt = new Date(Date.now() + OTP_TTL_MINUTES * 60 * 1000);
@@ -234,7 +238,7 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
     const otpRequestId = rateLimit.otpRequestId;
 
     try {
-      await mail.sendMail({
+      await mail.sendMail(hasAccount ? accountExistsMail(normalizedEmail) : {
         to: normalizedEmail,
         subject: "Your OTP for ResQNow",
         html: `Hello ${escapeHtml(trimmedName)},<br><br>Your OTP for verification is: <b>${otp}</b><br><br>It expires in ${OTP_TTL_MINUTES} minutes.<br><br>Regards,<br>ResQNow Team`,
@@ -306,6 +310,16 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
     }
     return res.status(500).json(responsePayload);
   }
+}
+
+function accountExistsMail(email) {
+  const login = `${getFrontendUrl()}/login`;
+  return {
+    to: email,
+    subject: "You already have a ResQNow account",
+    text: `Hello,\n\nSomeone, probably you, tried to sign up for ResQNow with this email address. You already have an account.\n\nLog in: ${login}\nIf you forgot your password, choose "Forgot password" on that page.\n\nIf this was not you, you can ignore this email.\n\nResQNow Team`,
+    html: `Hello,<br><br>Someone, probably you, tried to sign up for ResQNow with this email address. You already have an account.<br><br><a href="${escapeHtml(login)}">Log in to ResQNow</a><br>If you forgot your password, choose "Forgot password" on that page.<br><br>If this was not you, you can ignore this email.<br><br>ResQNow Team`,
+  };
 }
 
 // 1. Send OTP (Step 1 of Registration)

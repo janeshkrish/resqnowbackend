@@ -2,6 +2,7 @@
 import { Router } from "express";
 import * as db from "../db.js";
 import { verifyUser } from "../middleware/auth.js";
+import { textProblem } from "../utils/textInput.js";
 
 const router = Router();
 
@@ -35,9 +36,14 @@ router.post("/", verifyUser, async (req, res) => {
         const userId = req.user.userId || req.user.id;
         const { type, make, model, license_plate, status } = req.body;
 
-        if (!type || !make || !model) {
-            return res.status(400).json({ error: "Missing required fields" });
-        }
+        // The lengths the columns hold.
+        const problem = textProblem(req.body, {
+            type: { label: "The vehicle type", max: 50, required: true },
+            make: { label: "The make", max: 100, required: true },
+            model: { label: "The model", max: 100, required: true },
+            license_plate: { label: "The number plate", max: 50 },
+        });
+        if (problem) return res.status(400).json(problem);
 
         const pool = await db.getPool();
         const [result] = await pool.execute(
@@ -58,7 +64,8 @@ router.delete("/:id", verifyUser, async (req, res) => {
         const userId = req.user.userId || req.user.id;
         const { id } = req.params;
         const pool = await db.getPool();
-        await pool.execute("DELETE FROM user_vehicles WHERE id = ? AND user_id = ?", [id, userId]);
+        const [result] = await pool.execute("DELETE FROM user_vehicles WHERE id = ? AND user_id = ?", [id, userId]);
+        if (!result?.affectedRows) return res.status(404).json({ error: "Vehicle not found" });
 
         res.json({ success: true, message: "Vehicle removed" });
     } catch (err) {

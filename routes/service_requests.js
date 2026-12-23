@@ -20,6 +20,7 @@ import { estimateRequestAmount, estimateRequestAmountAsync, estimateTechnicianPa
 import { getPlatformPricingConfig } from "../services/platformPricing.js";
 import { CONTACT_PHONE_ERROR, bookingContactPhone, bookingTextProblem } from "../services/bookingInput.js";
 import { customerBookingFields } from "../services/customerBookingFields.js";
+import { LiveBookingExists, refuseSecondLiveBooking } from "../services/liveBooking.js";
 import { buildMarketplacePricingSnapshot } from "../services/marketplacePaymentService.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { buildTowingQuote, normalizeTowingQuoteError } from "../services/towingQuoteService.js";
@@ -375,21 +376,8 @@ router.post("/", verifyUser, async (req, res) => {
             (await pool.query("SELECT phone, phone_e164 FROM users WHERE id = ? LIMIT 1", [userId]))[0]?.[0]);
         if (!contactPhone) return res.status(400).json({ code: "invalid_contact_phone", field: "contact_phone", error: CONTACT_PHONE_ERROR });
 
-        // 1. Prevent Duplicate Bookings
-        const [recentRequests] = await pool.query(
-            "SELECT id FROM service_requests WHERE user_id = ? AND service_type = ? AND status IN ('pending', 'assigned', 'accepted') AND created_at > DATE_SUB(NOW(), INTERVAL 5 MINUTE)",
-            [userId, canonicalServiceType]
-        );
-
-        if (recentRequests.length > 0) {
-            if (await respondToReplay(pool)) return;
-            return res.status(409).json({
-                error: "A similar request is already active.",
-                id: recentRequests[0].id
-            });
-        }
-
-        // 2. Validate selection + resolve server-side amount
+        // Validate selection + resolve server-side amount. A second live booking for the same
+        // service is refused inside the transaction that saves this one (services/liveBooking.js).
         const incomingAmount = Number(req.body.amount ?? req.body.price);
         const hasDirectTechnician = technician_id !== undefined && technician_id !== null && String(technician_id).trim() !== "";
         let directTechnicianId = hasDirectTechnician ? recordId(technician_id) : null;
@@ -583,7 +571,8 @@ router.post("/", verifyUser, async (req, res) => {
                 requestDetails ? JSON.stringify(requestDetails) : null
             ],
             directTechnicianId,
-            { afterReserve: async (conn, inserted) => {
+            { beforeInsert: (conn) => refuseSecondLiveBooking(conn, userId, canonicalServiceType),
+              afterReserve: async (conn, inserted) => {
                 if (!directTechnicianId) return;
                 inserted.dispatchOffer = await createPricedDispatchOffer(conn, { id: inserted.insertId }, selectedTechnician,
                     { connection: conn, expiresAt: null });
@@ -592,7 +581,8 @@ router.post("/", verifyUser, async (req, res) => {
         } catch (error) {
             // The unique key serializes competing INSERTs across server instances. The winning
             // transaction owns technician reservation, offer creation and the dispatch below.
-            if ((error.code === "ER_DUP_ENTRY" || error instanceof JobOwnershipError) && await respondToReplay(pool)) return;
+            if ((error.code === "ER_DUP_ENTRY" || error instanceof JobOwnershipError || error instanceof LiveBookingExists) && await respondToReplay(pool)) return;
+            if (error instanceof LiveBookingExists) return res.status(409).json({ code: "live_request_exists", error: error.message, id: error.id });
             if (error instanceof JobOwnershipError || error.code === "pricing_unavailable") return res.status(409).json({ code: error.code, error: error.message });
             throw error;
         }

@@ -1,15 +1,27 @@
 import express from "express";
+import rateLimit from "express-rate-limit";
+import { textProblem } from "../utils/textInput.js";
 import { chatbotService } from "../services/ChatbotService.js";
 
 const router = express.Router();
 
-router.post("/message", async (req, res) => {
+const messageLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: Number(process.env.CHATBOT_LIMIT_PER_MINUTE || 20),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "You are sending messages very quickly. Please wait a minute and try again." },
+});
+
+router.post("/message", messageLimiter, async (req, res) => {
     try {
         const { sessionId, message } = req.body;
 
         if (!sessionId || !message) {
             return res.status(400).json({ error: "sessionId and message are required" });
         }
+        const problem = textProblem(req.body, { sessionId: { label: "sessionId", max: 200 }, message: { label: "The message", max: 2000 } });
+        if (problem) return res.status(400).json(problem);
 
         const response = await chatbotService.processMessage(sessionId, message);
 
