@@ -23,7 +23,7 @@ const gatewayMock = mock.method(Razorpay.prototype, "addResources", function () 
     // Razorpay's SDK rejects with a plain object, not an Error.
     if (state.gatewayRefusal) throw state.gatewayRefusal;
     return { id: "order_simulated", amount: data.amount, currency: data.currency };
-  } };
+  }, fetchPayments: async () => ({ items: [] }) };
   this.payments = { fetch: async id => {
     state.gatewayFetches.push(id);
     if (state.gatewayFailure) throw new Error("Simulated gateway outage");
@@ -173,6 +173,7 @@ test("wallet backfill skips an invalid negative recorded earning instead of cred
 });
 
 test("online order records the agreed technician earnings and funded customer amount", async () => {
+  state.request = accepted({ status: "service_completed" });
   const res = response();
   await handler("/create-order")({ body: { requestId: 501 }, user: { userId: 3 } }, res);
   assert.equal(res.statusCode, 200);
@@ -425,6 +426,7 @@ for (const [refusal, code, says] of [
   [{ statusCode: 400, error: { code: "BAD_REQUEST_ERROR", description: "Your account is not activated for live payments" } }, "PAYMENT_GATEWAY_REJECTED", /not activated for live payments/],
 ]) {
   test(`a Razorpay refusal (${refusal.statusCode}) reaches the customer as a 502 with the reason, not as their own ${refusal.statusCode}`, async () => {
+    state.request = accepted({ status: "service_completed" });
     state.gatewayRefusal = refusal;
     const res = response();
     await handler("/create-order")({ body: { requestId: 501 }, user: { userId: 3 } }, res);

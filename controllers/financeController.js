@@ -162,7 +162,8 @@ export async function getFinanceSummary(_req, res) {
          WHERE LOWER(COALESCE(
            CASE
              WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid') THEN 'completed'
+             WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
+             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
              ELSE p.status
            END,
            ''
@@ -176,7 +177,8 @@ export async function getFinanceSummary(_req, res) {
          WHERE LOWER(COALESCE(
            CASE
              WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid') THEN 'completed'
+             WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
+             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
              ELSE p.status
            END,
            ''
@@ -189,7 +191,8 @@ export async function getFinanceSummary(_req, res) {
          WHERE LOWER(COALESCE(
            CASE
              WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid') THEN 'completed'
+             WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
+             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
              ELSE p.status
            END,
            ''
@@ -243,7 +246,8 @@ export async function getFinanceTransactions(req, res) {
         whereClauses.push(`LOWER(COALESCE(
           CASE
             WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-            WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid') THEN 'completed'
+            WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
+            WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
             ELSE p.status
           END,
           ''
@@ -269,7 +273,8 @@ export async function getFinanceTransactions(req, res) {
          COALESCE(NULLIF(LOWER(TRIM(p.payment_to_technician_status)), ''), 'pending') AS payment_to_technician_status,
          CASE
            WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid') THEN 'completed'
+           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
+           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
            ELSE p.status
          END AS status,
          p.created_at
@@ -328,7 +333,8 @@ export async function exportFinanceCsv(req, res) {
          COALESCE(NULLIF(LOWER(TRIM(p.payment_to_technician_status)), ''), 'pending') AS payment_to_technician_status,
          CASE
            WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid') THEN 'completed'
+           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
+           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
            ELSE p.status
          END AS status,
          p.created_at
@@ -815,7 +821,8 @@ export async function getFlaggedPayments(req, res) {
          COALESCE(NULLIF(LOWER(TRIM(p.payment_to_technician_status)), ''), 'pending') AS payment_to_technician_status,
          CASE
            WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid') THEN 'completed'
+           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
+           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
            ELSE p.status
          END AS status,
          p.created_at,

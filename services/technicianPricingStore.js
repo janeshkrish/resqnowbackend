@@ -1,6 +1,7 @@
 import { recordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { normalizeFleetTowTruckType } from "./towTruckCapability.js";
+import { removeFleetTruck } from "./fleetTrips.js";
 import {
   findTechnicianPricingEntry,
   mapStoredPricingRowToTechnicianPricing,
@@ -187,8 +188,6 @@ export async function replaceTechnicianFleetVehicles(connectionOrPool, technicia
     throw new Error("technician_id is invalid.");
   }
 
-  await connectionOrPool.execute("DELETE FROM technician_fleet_vehicles WHERE technician_id = ?", [normalizedTechnicianId]);
-
   const fleetsToInsert = new Set();
   
   // Custom simple parser since normalizeTechnicianPricingEntries flattens it out
@@ -211,6 +210,18 @@ export async function replaceTechnicianFleetVehicles(connectionOrPool, technicia
       }
     }
   }
+
+  // The technician's own trucks always stay: they carry real number plates and may be out on a job. Only a "TBD-…"
+  // truck, made here at sign-up, goes when its type is no longer ticked. (All trucks used to be deleted and put
+  // back as "TBD-…" each time the admin saved the profile.)
+  const [trucks] = await connectionOrPool.query("SELECT id, vehicle_type, vehicle_number FROM technician_fleet_vehicles WHERE technician_id = ?", [normalizedTechnicianId]);
+  const present = new Set();
+  for (const truck of trucks) {
+    const type = normalizeFleetTowTruckType(truck.vehicle_type);
+    if (fleetsToInsert.has(type)) present.add(type);
+    else if (/^TBD-/i.test(String(truck.vehicle_number || ""))) await removeFleetTruck(connectionOrPool, { technicianId: normalizedTechnicianId, vehicleId: truck.id });
+  }
+  present.forEach((type) => fleetsToInsert.delete(type));
 
   if (fleetsToInsert.size > 0) {
     const placeholders = Array.from(fleetsToInsert).map(() => "(?, ?, ?, ?)").join(", ");

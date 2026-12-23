@@ -87,7 +87,7 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
 
     const alreadyInFinalState =
       (closeStatus === "cancelled" && previousStatus === "cancelled") ||
-      (closeStatus === "completed" && (previousStatus === "completed" || previousStatus === "paid"));
+      (closeStatus === "completed" && ["completed", "paid", "closed"].includes(previousStatus));
 
     if (alreadyInFinalState) {
       const paymentStatus = closeStatus === "completed" ? "completed" : "cancelled";
@@ -105,7 +105,7 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
          SET status = ?,
              is_settled = ?
          WHERE service_request_id = ?
-           AND LOWER(COALESCE(status, '')) <> ?`,
+           AND LOWER(COALESCE(status, '')) NOT IN (?, 'refunded', 'partially_refunded', 'duplicate')`,
         [paymentStatus, paymentSettled, parsedRequestId, paymentStatus]
       );
       await conn.commit();
@@ -168,7 +168,7 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
        SET status = ?,
            is_settled = ?
        WHERE service_request_id = ?
-         AND LOWER(COALESCE(status, '')) <> ?`,
+         AND LOWER(COALESCE(status, '')) NOT IN (?, 'refunded', 'partially_refunded', 'duplicate')`,
       [paymentStatus, paymentSettled, parsedRequestId, paymentStatus]
     );
     const paymentRowsUpdated = Number(paymentUpdateResult?.affectedRows || 0);

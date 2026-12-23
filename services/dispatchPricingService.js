@@ -1,6 +1,7 @@
 import { recordId } from "../models/identifiers.js";
 import { estimateTechnicianEarningForRequest } from "./technicianEarningsService.js";
 import { computeServiceRequestPaymentAmounts, normalizeServiceRequestPaymentMode } from "./serviceRequestPaymentService.js";
+import { isOpenToAllService } from "./serviceNormalization.js";
 import { isTowingServiceType } from "./towingServiceType.js";
 import { roundMoney } from "../utils/money.js";
 
@@ -18,6 +19,9 @@ const money = (value) => {
   return Number.isFinite(amount) && amount >= 0 ? roundMoney(amount) : null;
 };
 const registeredSources = new Set(["technician", "technician_fleet", "technician_pricing"]);
+// The price from Admin > Pricing is only good for SOS and "Something else", which nobody prices themselves.
+const isAllowedSource = (source, serviceType) => registeredSources.has(source) ||
+  (source === "platform_base" && isOpenToAllService(serviceType));
 const ACCEPTED_STATUSES = new Set(["accepted", "processing", "on-the-way", "on_the_way", "en-route", "en_route",
   "arrived", "service_started", "in-progress", "in_progress", "awaiting_payment", "payment_pending", "completed",
   "paid", "closed", "en_route_pickup", "arrived_pickup", "vehicle_loaded", "enroute_drop", "arrived_drop", "service_completed"]);
@@ -45,7 +49,7 @@ export async function buildDispatchPricingSnapshot({ request, technician = null,
     throw error;
   }
   const technicianEarning = money(earning?.amount);
-  if (technicianEarning == null || technicianEarning <= 0 || !registeredSources.has(earning?.source) ||
+  if (technicianEarning == null || technicianEarning <= 0 || !isAllowedSource(earning?.source, request?.service_type ?? request?.serviceType) ||
       String(earning?.currency || "INR").toUpperCase() !== "INR") throw unavailable();
 
   const bookingBreakdown = parseObject(request?.pricing_breakdown_json ?? request?.pricingBreakdown) || {};
@@ -95,7 +99,7 @@ export async function hasOfferPrice({ request, technician, connection = null, es
 export function readDispatchPricingSnapshot(value, { requestId, technicianId } = {}) {
   const snapshot = parseObject(value);
   if (!snapshot || snapshot.version !== 1 || snapshot.currency !== "INR" ||
-      !registeredSources.has(snapshot.earnings_source) || !isObject(snapshot.pricing_breakdown) ||
+      !isObject(snapshot.pricing_breakdown) || !isAllowedSource(snapshot.earnings_source, snapshot.pricing_breakdown.service_type) ||
       !["cash", "upi"].includes(snapshot.payment_mode)) return null;
   const storedRequestId = positiveId(snapshot.request_id);
   const storedTechnicianId = positiveId(snapshot.technician_id);

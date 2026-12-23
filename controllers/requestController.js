@@ -42,7 +42,7 @@ const REQUEST_STATUS_FILTER_SET = {
   in_progress: ["in_progress", "in-progress"],
   service_started: ["service_started", "en-route", "on-the-way", "arrived"],
   payment_pending: ["payment_pending", "awaiting_payment"],
-  completed: ["completed", "paid"],
+  completed: ["completed", "paid", "closed"],
   closed: ["closed"],
   cancelled: ["cancelled"],
 };
@@ -768,7 +768,7 @@ export async function overrideRequestPricing(req, res, { getPool: resolvePool = 
       if (hasAcceptedRequestPricing(requestRow)) {
         throw new JobOwnershipError("pricing_locked", "This request has an accepted pricing agreement and cannot be silently repriced.");
       }
-      const paidStatus = new Set(["paid", "completed"]);
+      const paidStatus = new Set(["paid", "completed", "closed"]);
       if (paidStatus.has(String(requestRow.status || "").toLowerCase()) ||
           paidStatus.has(String(requestRow.payment_status || "").toLowerCase())) {
         throw new JobOwnershipError("pricing_paid", "Cannot override pricing after payment is complete.");

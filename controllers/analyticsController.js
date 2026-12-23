@@ -126,7 +126,7 @@ export async function getAnalytics(req, res) {
         "completedRequests",
         `SELECT COUNT(*) AS total
          FROM service_requests
-         WHERE LOWER(COALESCE(status, '')) IN ('completed', 'paid')`
+         WHERE LOWER(COALESCE(status, '')) IN ('completed', 'paid', 'closed')`
       ),
       safeQuery(
         pool,

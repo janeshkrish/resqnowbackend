@@ -7,7 +7,7 @@ import { socketService } from "./socket.js";
 import { isTowingServiceType } from "./towingServiceType.js";
 import { createPricedDispatchOffer, dispatchOfferPricingFields } from "./dispatchOfferService.js";
 import { buildTechnicianJobDetails } from "./technicianJobDetails.js";
-import { ADMIN_NOTIFICATION_TYPES } from "./adminNotificationTypes.js";
+import { raiseAdminAlert } from "./adminAlerts.js";
 
 export const DISPATCH_QUEUE_NAME = "job-dispatch-queue";
 const NEW_JOB_EVENT = "new-job";
@@ -577,13 +577,7 @@ export async function markDispatchExhausted(pool, requestId, { sockets = socketS
   const title = "No technician available";
   const where = row.address ? ` at ${row.address}` : "";
   const message = `Request #${shortId(requestId)} (${row.service_type || "service"})${where} found no technician. Assign one manually or contact the customer.`;
-  try {
-    await pool.execute("INSERT INTO notifications (type, title, message) VALUES (?, ?, ?)",
-      [ADMIN_NOTIFICATION_TYPES.SYSTEM_ALERT, title, message]);
-    sockets.notifyAdmins("admin:notification", { title, message, requestId: String(requestId), created_at: new Date() });
-  } catch (error) {
-    console.error("[Dispatch Queue] Admin alert for exhausted dispatch failed:", error?.message || error);
-  }
+  await raiseAdminAlert({ pool, sockets, title, message, requestId });
   return { marked: true };
 }
 

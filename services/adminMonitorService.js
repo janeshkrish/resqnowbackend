@@ -569,6 +569,8 @@ async function arrivalRows(pool, technicianId, sinceDate) {
 }
 
 const ALERT_REASONS = {
+  sos_waiting: "SOS without a technician",
+  no_technician: "No technician found",
   arrival_delay: "ETA past the deadline",
   sla_risk: "Close to the deadline",
   start_delay: "Not moving after accepting",
