@@ -17,6 +17,7 @@ import { createPublicPageVisitsRouter, createAdminPageVisitsRouter } from './rou
 import { startPageVisitMaintenance } from './services/pageVisitService.js';
 import { startRateLimitMaintenance } from './services/rateLimitMaintenance.js';
 import { startLocationHistoryMaintenance } from './services/locationHistoryMaintenance.js';
+import { startRefundFollowUp } from './services/marketplaceRefundService.js';
 import { fileOwnershipGuard, startFileOwnerMaintenance } from './services/uploadOwnership.js';
 import { appAnalyticsEnabled, appAnalyticsService, startAppAnalyticsMaintenance } from './services/appAnalyticsService.js';
 import usersRouter from "./routes/users.js";
@@ -507,6 +508,10 @@ async function startServer() {
           .catch((error) => console.error("[Fleet] trip sweep failed:", error?.message || error));
       }, 60 * 1000).unref();
       startTechnicianActivityMonitor();
+      // Refunds Razorpay has not confirmed yet are checked every minute until they are done or undone (BUG-031).
+      startRefundFollowUp({
+        onChange: ({ paymentId, status }) => socketService.notifyAdmins("admin:payment_update", { transactionId: paymentId, refund: status, at: new Date().toISOString() }),
+      });
       startFuelPriceSync();
       coverage.start();
       // Not waited for: if it fails, only analytics is affected, and it tries again by itself.

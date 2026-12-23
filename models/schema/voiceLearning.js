@@ -1,4 +1,4 @@
-// "Help Thozhan learn": each customer's own yes or no, and, only while it is yes, what they said to
+// "Help Thozhan learn": each customer's own yes or no (no row: on by default), and, only while it is on, what they said to
 // ResQNow-Thozhan with names and numbers taken out (services/voiceLearning.js). Text only, never sound.
 export const voice_learning_consents = `
 CREATE TABLE IF NOT EXISTS voice_learning_consents (

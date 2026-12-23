@@ -198,11 +198,11 @@ Update `.env` with local, staging, or production values before starting the serv
 | `ANDROID_APK_RELEASE_DIR` / `APK_RELEASE_DIR` | unset | Directory used to locate APK release file. |
 | `ANDROID_APK_FILE_NAME` / `APK_FILE_NAME` | `resqnow.apk` | APK file name for public download. |
 | `VOICE_THOZHAN` | `all` | ResQNow-Thozhan voice requests: `all`, `off`, or a comma-separated list of customer ids for a gradual launch. |
-| `ANTHROPIC_API_KEY` | unset | Turns on ResQNow-Thozhan's AI step for sentences the app can't read on its own. Without it, voice still works on the app's word lists. |
+| `ANTHROPIC_API_KEY` | unset | Turns on ResQNow-Thozhan's AI step, which only older versions of the app still call. The current app reads those sentences with its own model, on the phone. |
 | `VOICE_AI_MODEL` | `claude-haiku-5-5` | Model for the AI step. |
 | `VOICE_AI_TIMEOUT_MS` | `3500` | After this the app carries on without the AI step. |
 | `VOICE_WAKE_WORD` / `VOICE_RECOGNITION` | `on` | Set either to `off` to disable foreground wake or microphone transcription independently. Typed requests continue. |
-| `VOICE_LEARNING` | `on` | "Help Thozhan learn": lets customers choose to share what they say, as text without names, numbers or places, kept 12 months. `off` hides the choice and saves nothing new. |
+| `VOICE_LEARNING` | `on` | "Help Thozhan learn": on unless the customer turns it off, after a notice in the app: what they say is saved as text without names, numbers or places, kept 12 months. `off` hides the choice and saves nothing new. |
 | `VOICE_AI_MAX_CONCURRENT` / `VOICE_TTS_MAX_CONCURRENT` | `16` / `24` | Maximum simultaneous provider calls. With `REDIS_URL`, replicas share expiring leases; otherwise each process applies its own limit. Busy or unavailable providers fall back to local interpretation and device speech. |
 | `SARVAM_API_KEY` | unset | Gives ResQNow-Thozhan a natural, human-sounding voice from Sarvam's Bulbul (made for Indian languages). Without a voice key, the phone's own voice is used. |
 | `GOOGLE_TTS_API_KEY` | unset | The same with Google's Chirp 3 HD voices instead (Cloud Text-to-Speech API key). |

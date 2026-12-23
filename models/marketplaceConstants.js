@@ -23,6 +23,14 @@ export const WALLET_ENTRY_TYPE = Object.freeze({
   adjustmentDebit: "adjustment_debit",
 });
 
+// payment_refunds.status
+export const REFUND_STATUS = Object.freeze({
+  started: "started", // saved, Razorpay has not confirmed it yet
+  pending: "pending", // accepted by Razorpay, the bank is working on it
+  processed: "processed",
+  failed: "failed", // no money was sent; everything was put back
+});
+
 export const PAYOUT_STATUS = Object.freeze({
   draft: "draft",
   processing: "processing",

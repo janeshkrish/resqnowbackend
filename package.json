@@ -17,6 +17,7 @@
     "production:check-login": "node scripts/production-login-check.mjs",
     "build": "node scripts/build-check.mjs",
     "email:test": "node scripts/email-smoke-test.mjs",
+    "voice:lessons": "node scripts/export-voice-lessons.mjs",
     "admin:hash-password": "node scripts/hash-admin-password.mjs",
     "test:dispatch-matching": "node --test tests/dispatch_matching.test.js",
     "test:technician-pricing": "node --test tests/technician_pricing.test.js",
@@ -60,6 +61,7 @@
     "engine.io-client": {
       "ws": "^8.23.1"
     },
-    "semver": "^7.8.6"
+    "semver": "^7.8.6",
+    "cron-parser": "^5.10.7"
   }
 }

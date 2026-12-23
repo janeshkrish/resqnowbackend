@@ -21,6 +21,13 @@ export async function findCompletedServiceSettlement(conn, requestId) {
   return rows[0] || null;
 }
 
+const isAnyOf = (value, words) => words.includes(String(value || '').trim().toLowerCase());
+/** A finished job must be marked as paid. A refund does not undo that: the money came in first. */
+export function paidStatusMatches(requestStatus, paymentStatus) {
+  return !isAnyOf(requestStatus, ['paid', 'completed'])
+    || isAnyOf(paymentStatus, ['paid', 'completed', 'partially_refunded', 'refunded']);
+}
+
 export function assertRequestNotCancelled(request) {
   if (['cancelled', 'canceled', 'rejected', 'expired'].includes(String(request.status || '').trim().toLowerCase())) {
     throw settlementConflict('REQUEST_NOT_PAYABLE', 'This request cannot be settled in its current state.');

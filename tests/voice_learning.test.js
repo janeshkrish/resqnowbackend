@@ -16,7 +16,7 @@ function fakePool() {
     if (/^SELECT is_on, policy_version FROM voice_learning_consents/.test(s)) return [state.consents.filter((c) => c.user_id === p[0])];
     if (/^SELECT COALESCE\(SUM/.test(s)) return [[{ saved: String(state.talks.filter((t) => t.user_id === p[0]).reduce((n, t) => n + t.sentences, 0)) }]];
     if (/^SELECT COUNT/.test(s)) return [[{ n: state.many ?? state.talks.filter((t) => t.user_id === p[0]).length }]];
-    if (/^SELECT full_name FROM users/.test(s)) return [[{ full_name: "Asha Kumar" }]];
+    if (/^SELECT full_name FROM users/.test(s)) return [state.gone ? [] : [{ full_name: "Asha Kumar" }]];
     if (/^INSERT INTO voice_learning_consents/.test(s)) {
       state.consents = state.consents.filter((c) => c.user_id !== p[0]);
       state.consents.push({ user_id: p[0], is_on: p[1], policy_version: p[2] });
@@ -45,8 +45,9 @@ const talk = (extra = {}) => ({
     { asked: "tyretype", via: "voice", lang: "tg", result: "missed", said: "you bless" },
     { asked: "tyretype", via: "tap", result: "tap", value: "tubeless", said: "ignored" },
     { asked: "landmark", via: "voice", result: "understood", said: "12 Gandhi Street", value: "12 Gandhi Street" },
-  ], ...extra,
+  ], policyVersion: LEARNING_POLICY_VERSION, ...extra,
 });
+const SHOWN = LEARNING_POLICY_VERSION, OLD_APP = { policyVersion: undefined };
 beforeEach(() => { state = { consents: [], talks: [], old: [], commits: 0, rollbacks: 0, released: 0 }; });
 
 test("names, numbers and places are taken out", () => {
@@ -87,23 +88,39 @@ test("a conversation keeps the form's own ids, never an address or free text in 
   assert.equal(cleanConversation(talk({ turns: Array(90).fill(talk().turns[0]) })).turns.length, 40);
 });
 
-test("off until the customer turns it on; nothing is saved before", async () => {
+test("on until the customer turns it off, but only from an app that shows today's notice", async () => {
   const learning = make();
-  assert.deepEqual(await learning.status(ASHA), { available: true, on: false, saved: 0, policyVersion: LEARNING_POLICY_VERSION, keepMonths: 12 });
-  assert.deepEqual(await learning.save(ASHA, talk()), { saved: false });
+  assert.deepEqual(await learning.status(ASHA, SHOWN), { available: true, on: true, chosen: false, saved: 0, policyVersion: LEARNING_POLICY_VERSION, keepMonths: 12 });
+  assert.equal((await learning.status(ASHA)).on, false, "an older app told them it is off");
+  assert.deepEqual(await learning.save(ASHA, talk(OLD_APP)), { saved: false });
+  assert.deepEqual(await learning.save(ASHA, talk({ policyVersion: "2026-12-22" })), { saved: false });
   assert.equal(state.talks.length, 0);
-  assert.equal((await learning.choose(ASHA, true, LEARNING_POLICY_VERSION)).on, true);
   assert.deepEqual(await learning.save(ASHA, talk()), { saved: true });
   assert.deepEqual(await learning.save(ASHA, talk()), { saved: true });
   assert.equal(state.talks.length, 1, "the same conversation sent twice is kept once");
-  assert.equal((await learning.status(ASHA)).saved, 2);
-  assert.deepEqual(await learning.save(RAVI, talk()), { saved: false }, "one customer's yes is not another's");
+  assert.equal((await learning.status(ASHA, SHOWN)).saved, 2);
+});
+
+test("a no is a no: from any app, for any wording, and only for that customer", async () => {
+  const learning = make();
+  state.consents.push({ user_id: ASHA, is_on: 0, policy_version: "2026-12-22" });
+  assert.deepEqual([(await learning.status(ASHA, SHOWN)).on, (await learning.status(ASHA, SHOWN)).chosen], [false, true]);
+  assert.deepEqual(await learning.save(ASHA, talk()), { saved: false });
+  assert.deepEqual(await learning.save(RAVI, talk()), { saved: true });
+  assert.equal((await learning.choose(RAVI, false)).on, false);
+  assert.deepEqual(await learning.save(RAVI, talk({ key: `${KEY}-2` })), { saved: false });
+  assert.equal(state.talks.length, 0);
+});
+
+test("nothing is saved for an account that is gone", async () => {
+  state.gone = true;
+  assert.deepEqual(await make().save(ASHA, talk()), { saved: false });
 });
 
 test("turning it off deletes what was saved, for that customer only", async () => {
   const learning = make();
   for (const user of [ASHA, RAVI]) { await learning.choose(user, true, LEARNING_POLICY_VERSION); await learning.save(user, talk()); }
-  assert.deepEqual(await learning.choose(ASHA, false), { available: true, on: false, saved: 0, policyVersion: LEARNING_POLICY_VERSION, keepMonths: 12 });
+  assert.deepEqual(await learning.choose(ASHA, false), { available: true, on: false, chosen: true, saved: 0, policyVersion: LEARNING_POLICY_VERSION, keepMonths: 12 });
   assert.deepEqual(state.talks.map((t) => t.user_id), [RAVI]);
   assert.deepEqual(await learning.save(ASHA, talk({ key: `${KEY}-2` })), { saved: false });
 });
@@ -115,16 +132,18 @@ test("deleting keeps the switch on; the sent form is the right answer for its ow
   assert.deepEqual(await learning.confirm(RAVI, KEY, { service: "battery" }), { saved: false });
   assert.deepEqual(await learning.confirm(ASHA, KEY, { service: "battery", family: "car", answers: { need: "jump" }, phone: "9876543210" }), { saved: true });
   assert.deepEqual(state.talks[0].confirmed, { service: "battery", family: "car", answers: { need: "jump" } });
-  const after = await learning.forget(ASHA);
+  const after = await learning.forget(ASHA, SHOWN);
   assert.equal(after.on, true);
   assert.equal(after.saved, 0);
 });
 
-test("a yes to older wording does not count, and an old app can't say yes to new wording", async () => {
+test("a yes given last time still stands in an older app; a yes to unknown wording does not, and an old app can't say yes to new wording", async () => {
   const learning = make();
-  state.consents.push({ user_id: ASHA, is_on: 1, policy_version: "2026-01-01" });
-  assert.equal((await learning.status(ASHA)).on, false);
-  assert.deepEqual(await learning.save(ASHA, talk()), { saved: false });
+  state.consents.push({ user_id: ASHA, is_on: 1, policy_version: "2026-12-22" }, { user_id: RAVI, is_on: 1, policy_version: "2026-01-01" });
+  assert.equal((await learning.status(ASHA)).on, true);
+  assert.deepEqual(await learning.save(ASHA, talk(OLD_APP)), { saved: true });
+  assert.equal((await learning.status(RAVI)).on, false);
+  assert.deepEqual(await learning.save(RAVI, talk(OLD_APP)), { saved: false });
   await assert.rejects(learning.choose(ASHA, true, "2026-01-01"), { status: 409 });
   await assert.rejects(learning.choose(ASHA, "yes", LEARNING_POLICY_VERSION), { status: 400 });
 });
@@ -136,7 +155,7 @@ test("one account can't fill the collection, the server switch stops it, and tur
   state.many = undefined;
   await make().save(ASHA, talk());
   const off = make({ enabled: () => false });
-  assert.deepEqual(await off.status(ASHA), { available: false, on: false, saved: 2, policyVersion: LEARNING_POLICY_VERSION, keepMonths: 12 });
+  assert.deepEqual(await off.status(ASHA, SHOWN), { available: false, on: false, chosen: true, saved: 2, policyVersion: LEARNING_POLICY_VERSION, keepMonths: 12 });
   assert.deepEqual(await off.save(ASHA, talk({ key: `${KEY}-3` })), { saved: false });
   await assert.rejects(off.choose(ASHA, true, LEARNING_POLICY_VERSION), { status: 503 });
   await off.choose(ASHA, false);
@@ -170,6 +189,8 @@ test("the routes: signed in only, own data only, and errors never repeat the wor
     return { status: res.status, body: await res.json() };
   };
   assert.equal((await call("GET", "/learning", null, null)).status, 401);
+  assert.equal((await call("GET", "/learning")).body.on, false);
+  assert.equal((await call("GET", `/learning?policy=${SHOWN}`)).body.on, true);
   assert.equal((await call("PUT", "/learning", { on: true, policyVersion: LEARNING_POLICY_VERSION })).body.on, true);
   assert.deepEqual((await call("POST", "/learning/conversations", talk())).body, { saved: true });
   assert.deepEqual((await call("POST", `/learning/conversations/${KEY}/sent`, { service: "flat-tire" })).body, { saved: true });

@@ -1,4 +1,5 @@
-// "Help Thozhan learn" (off unless the customer turns it on). While it is on, a finished conversation is saved as
+// "Help Thozhan learn": on unless the customer turns it off, and only from an app that has first shown them the notice
+// (components/voice/LearnNotice.tsx in the website). While it is on, a finished conversation is saved as
 // what was said, what Thozhan read in it and what the customer finally sent: the lesson a later model learns from.
 //   - names, numbers and places are taken out first (services/voiceScrub.js), and drop points and landmarks never come here
 //   - text only: no sound reaches this server
@@ -7,8 +8,13 @@ import * as db from "../db.js";
 import { ensureVoiceLearningSchema } from "../models/voiceLearningSchema.js";
 import { scrubSpeech } from "./voiceScrub.js";
 
-/** Change this when the wording customers agree to changes: everyone is then asked again. */
-export const LEARNING_POLICY_VERSION = "2026-12-22";
+/**
+ * The wording of the notice. An app sends the version it shows. Change it together with the website's when the wording
+ * changes: an app that still shows older wording then shares nothing for customers who have not chosen for themselves.
+ */
+export const LEARNING_POLICY_VERSION = "2026-12-23";
+/** Older wording for the same use of the same words: a customer's own yes to it still stands. */
+const SAME_USE = new Set([LEARNING_POLICY_VERSION, "2026-12-22"]);
 export const KEEP_MONTHS = 12;
 const MAX_TURNS = 40;
 /** One account can't fill the collection, by accident or to teach Thozhan something wrong. */
@@ -60,7 +66,13 @@ export function cleanConversation(body, names = []) {
 
 export function createVoiceLearning({ getPool = db.getPool, ensureSchema = () => ensureVoiceLearningSchema({ getPool }), enabled = () => String(process.env.VOICE_LEARNING || "on").toLowerCase() !== "off", now = () => new Date() } = {}) {
   const ready = async () => { await ensureSchema(); return getPool(); };
-  const isOn = (row) => Boolean(Number(row?.is_on)) && row.policy_version === LEARNING_POLICY_VERSION;
+  /** Their own no always counts, whatever the wording was. Without a choice it is on, once the app shows today's notice. */
+  const isOn = (row, shown) => {
+    if (row && !Number(row.is_on)) return false;
+    return shown === LEARNING_POLICY_VERSION || Boolean(row && SAME_USE.has(row.policy_version));
+  };
+  /** One customer's choice and savings go one after the other, also when no choice is stored yet. */
+  const lockCustomer = async (conn, userId) => (await conn.execute("SELECT full_name FROM users WHERE id = ? FOR UPDATE", [userId]))[0][0];
 
   async function inTransaction(work) {
     const conn = await (await ready()).getConnection();
@@ -78,13 +90,14 @@ export function createVoiceLearning({ getPool = db.getPool, ensureSchema = () =>
   const service = {
     enabled,
 
-    async status(userId) {
+    /** `shown`: the wording this app shows; left out by apps from before it was on by default. */
+    async status(userId, shown) {
       const pool = await ready();
       const [[consent]] = await pool.execute("SELECT is_on, policy_version FROM voice_learning_consents WHERE user_id = ?", [userId]);
       const [[count]] = await pool.execute("SELECT COALESCE(SUM(sentences), 0) AS saved FROM voice_learning_conversations WHERE user_id = ?", [userId]);
       // Switched off on the server: nothing new is saved, but what is there can still be seen and deleted.
       const available = enabled();
-      return { available, on: available && isOn(consent), saved: Number(count?.saved) || 0, policyVersion: LEARNING_POLICY_VERSION, keepMonths: KEEP_MONTHS };
+      return { available, on: available && isOn(consent, shown), chosen: Boolean(consent), saved: Number(count?.saved) || 0, policyVersion: LEARNING_POLICY_VERSION, keepMonths: KEEP_MONTHS };
     },
 
     /** On: from now on. Off: stops, and everything saved is deleted with it. */
@@ -94,18 +107,19 @@ export function createVoiceLearning({ getPool = db.getPool, ensureSchema = () =>
       // An old app must not say yes to wording it never showed.
       if (on && policyVersion !== LEARNING_POLICY_VERSION) throw new VoiceLearningError("Please update the app and choose again.", 409);
       await inTransaction(async (conn) => {
+        await lockCustomer(conn, userId);
         await conn.execute(
           `INSERT INTO voice_learning_consents (user_id, is_on, policy_version, changed_at) VALUES (?, ?, ?, ?)
            ON DUPLICATE KEY UPDATE is_on = VALUES(is_on), policy_version = VALUES(policy_version), changed_at = VALUES(changed_at)`,
           [userId, on ? 1 : 0, LEARNING_POLICY_VERSION, now()]);
         if (!on) await conn.execute("DELETE FROM voice_learning_conversations WHERE user_id = ?", [userId]);
       });
-      return service.status(userId);
+      return service.status(userId, policyVersion);
     },
 
-    async forget(userId) {
+    async forget(userId, shown) {
       await (await ready()).execute("DELETE FROM voice_learning_conversations WHERE user_id = ?", [userId]);
-      return service.status(userId);
+      return service.status(userId, shown);
     },
 
     /** Saves one conversation, only if this customer's switch is on at this moment. */
@@ -113,10 +127,10 @@ export function createVoiceLearning({ getPool = db.getPool, ensureSchema = () =>
       if (!enabled()) return { saved: false };
       return inTransaction(async (conn) => {
         // Locked, so turning it off at the same moment can't leave a conversation behind.
+        const user = await lockCustomer(conn, userId);
         const [[consent]] = await conn.execute("SELECT is_on, policy_version FROM voice_learning_consents WHERE user_id = ? FOR UPDATE", [userId]);
-        if (!isOn(consent)) return { saved: false };
-        const [[user]] = await conn.execute("SELECT full_name FROM users WHERE id = ?", [userId]);
-        const talk = cleanConversation(body, [user?.full_name]);
+        if (!user || !isOn(consent, body?.policyVersion)) return { saved: false };
+        const talk = cleanConversation(body, [user.full_name]);
         const [[count]] = await conn.execute("SELECT COUNT(*) AS n FROM voice_learning_conversations WHERE user_id = ?", [userId]);
         if (Number(count?.n) >= MAX_CONVERSATIONS) return { saved: false };
         await conn.execute(

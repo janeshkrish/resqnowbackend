@@ -101,9 +101,9 @@ export function createVoiceRouter({ config = voiceConfig(), understanding = crea
       return res.status(500).json({ error: "That didn’t work. Please try again." });
     }
   };
-  router.get("/learning", auth, learningLimiter, learn((user) => learning.status(user)));
+  router.get("/learning", auth, learningLimiter, learn((user, req) => learning.status(user, String(req.query.policy ?? ""))));
   router.put("/learning", auth, learningLimiter, learn((user, req) => learning.choose(user, req.body?.on, req.body?.policyVersion)));
-  router.delete("/learning/conversations", auth, learningLimiter, learn((user) => learning.forget(user)));
+  router.delete("/learning/conversations", auth, learningLimiter, learn((user, req) => learning.forget(user, String(req.query.policy ?? ""))));
   router.post("/learning/conversations", auth, learningLimiter, learn((user, req) => learning.save(user, req.body)));
   router.post("/learning/conversations/:key/sent", auth, learningLimiter, learn((user, req) => learning.confirm(user, req.params.key, req.body)));
 

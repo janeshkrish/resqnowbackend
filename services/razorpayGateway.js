@@ -1,4 +1,5 @@
 import Razorpay from "razorpay";
+import { toPaise } from "../utils/money.js";
 
 // Razorpay keys, how a refusal from Razorpay is told to the app, and whether Razorpay accepts our keys.
 //
@@ -68,6 +69,55 @@ export function describeGatewayError(error) {
   if (!isGatewayError(error)) return String(error?.message || error);
   const { status, reason, code } = gatewayErrorDetails(error);
   return `Razorpay refused (HTTP ${status}${code ? `, ${code}` : ""})${reason ? `: ${reason}` : ""}`;
+}
+
+const RAZORPAY_API = "https://api.razorpay.com/v1";
+
+/**
+ * One call to Razorpay. The SDK (2.9) cannot send the refund key header and has no time limit, so refunds
+ * use this. A refusal is thrown as the SDK throws it ({ statusCode, error }); a time-out, a lost connection
+ * or an unreadable answer as an Error: then nobody knows what Razorpay did.
+ */
+async function razorpayRequest(path, { method = "GET", headers = {}, body, env = process.env, timeoutMs = 20_000 } = {}) {
+  const credentials = Buffer.from(`${razorpayEnv("RAZORPAY_KEY_ID", env)}:${razorpayEnv("RAZORPAY_KEY_SECRET", env)}`).toString("base64");
+  const response = await fetch(`${RAZORPAY_API}${path}`, {
+    method,
+    headers: { Authorization: `Basic ${credentials}`, ...(body ? { "Content-Type": "application/json" } : {}), ...headers },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const answer = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = answer?.error && typeof answer.error === "object" ? answer.error : { description: answer?.message || null };
+    throw { statusCode: response.status, error };
+  }
+  if (!answer || typeof answer !== "object") throw new Error("Razorpay's answer could not be read.");
+  return answer;
+}
+
+/** Sends a refund. `reference` is ours: Razorpay answers a second request with the same one with the first refund. */
+export async function createRazorpayRefund({ razorpayPaymentId, reference, amount, notes }) {
+  const refund = await razorpayRequest(`/payments/${encodeURIComponent(razorpayPaymentId)}/refund`, {
+    method: "POST",
+    headers: { "X-Refund-Idempotency": reference },
+    body: { amount: toPaise(amount), speed: "normal", receipt: reference, notes },
+  });
+  if (!refund.id) throw new Error("Razorpay's answer has no refund number.");
+  return refund;
+}
+
+/** The refund we sent under `reference`, or null if Razorpay has none. Sends nothing. */
+export async function findRazorpayRefund({ razorpayPaymentId, reference }) {
+  let items;
+  try {
+    ({ items } = await razorpayRequest(`/payments/${encodeURIComponent(razorpayPaymentId)}/refunds?count=100`));
+  } catch (error) {
+    // Razorpay does not know the payment (for example a test payment with live keys): it has no refund either.
+    if (isGatewayError(error) && /does not exist/i.test(String(error.error.description))) return null;
+    throw error;
+  }
+  if (!Array.isArray(items)) throw new Error("Razorpay's list of refunds could not be read.");
+  return items.find((item) => item?.receipt === reference || item?.notes?.refund_reference === reference) || null;
 }
 
 let credentialState = { credentials: "unchecked", checkedAt: null, reason: null };
