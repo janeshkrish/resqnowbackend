@@ -168,6 +168,39 @@ test("an invoice without a PDF gets one when it is opened, and keeps it", run, a
   assert.ok(saved.size > 500);
 });
 
+test("an offer that is being written does not hold up the offers of other bookings", run, async () => {
+  const { createPricedDispatchOffer } = await import("../services/dispatchOfferService.js");
+  const { withUuidPersistence } = await import("../models/persistence.js");
+  const mysql = (await import("mysql2/promise")).default;
+  const helper = await server.addTechnician();
+  // Two bookings that are neighbours in the table: a lock on the place around one of them would reach the other.
+  const [one, two] = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
+  await server.pool.query("INSERT INTO service_requests (id, user_id, service_type, vehicle_type, address, status, location_lat, location_lng) VALUES ?",
+    [[one, two].map((id) => [id, customer.id, "flat-tire", "car", "Street", "pending", 11.0168, 76.9558])]);
+  const pool = mysql.createPool({ ...server.pool.pool.config.connectionConfig, connectionLimit: 2 });
+  const [first, second] = [await pool.getConnection(), await pool.getConnection()];
+  const offer = (connection, id) => createPricedDispatchOffer(null, { id }, helper, { timeoutMs: 25_000, connection: withUuidPersistence(connection) });
+  try {
+    await second.query("SET SESSION innodb_lock_wait_timeout = 1");
+    await first.beginTransaction();
+    await offer(first, one);
+    await second.beginTransaction();
+    await offer(second, two); // "Lock wait timeout exceeded" when the first one holds more than its own booking
+    await second.commit();
+    await first.commit();
+    // Offered again: the older offer ends, and only the new one is open.
+    await offer(first, one);
+    const [again] = await server.pool.query("SELECT status, COUNT(*) AS n FROM dispatch_offers WHERE service_request_id = ? GROUP BY status ORDER BY status", [one]);
+    assert.deepEqual(again.map(({ status, n }) => [status, n]), [["pending", 1], ["expired", 1]]);
+  } finally {
+    for (const connection of [first, second]) { await connection.rollback(); connection.release(); }
+    await pool.end();
+    await server.pool.query("DELETE FROM dispatch_offers WHERE service_request_id IN (?)", [[one, two]]);
+    await server.pool.query("DELETE FROM service_requests WHERE id IN (?)", [[one, two]]);
+    await server.pool.query("UPDATE technicians SET is_active = 0 WHERE id = ?", [helper.id]);
+  }
+});
+
 test("old location points are removed, newer ones stay", run, async () => {
   const point = (days) => [randomUUID(), technician.id, openId, 11.01, 76.95, new Date(Date.now() - days * DAY)];
   await server.pool.query("INSERT INTO technician_location_history (id, technician_id, service_request_id, latitude, longitude, captured_at) VALUES ?", [[point(120), point(91), point(89), point(1)]]);

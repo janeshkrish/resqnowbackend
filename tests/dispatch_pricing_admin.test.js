@@ -52,6 +52,11 @@ const pool = { query: async (sql, params = []) => {
     for (const offer of state.offers) if (offer.technician_id !== Number(params[1]) && offer.status === "pending") offer.status = "expired";
     return [{ affectedRows: 1 }];
   }
+  if (/SELECT id FROM dispatch_offers/.test(sql)) return [state.offers.filter(offer => offer.technician_id === Number(params[1]) && offer.status === "pending").map(({ id }) => ({ id }))];
+  if (/UPDATE dispatch_offers/.test(sql) && /WHERE id = \?/.test(sql)) {
+    for (const offer of state.offers) if (offer.id === params[0] && offer.status === "pending") offer.status = "expired";
+    return [{ affectedRows: 1 }];
+  }
   if (/UPDATE dispatch_offers/.test(sql)) {
     for (const offer of state.offers) if (offer.technician_id === Number(params[1]) && offer.status === "pending") offer.status = "expired";
     return [{ affectedRows: 1 }];

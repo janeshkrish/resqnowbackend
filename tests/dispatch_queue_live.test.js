@@ -42,12 +42,14 @@ function bookingDatabase() {
     }
     if (/UPDATE dispatch_offers/.test(sql)) {
       const open = offers.filter((offer) => offer.status === "pending"
+        && (!/WHERE id = \?/.test(sql) || offer.id === args[0])
         && (!/technician_id = \?/.test(sql) || offer.technician_id === args[1])
         && (!/expires_at <= NOW\(\)/.test(sql) || offer.expires_at <= seconds())
         && (!/sent_at <= \?/.test(sql) || offer.sent_at * 1000 <= new Date(args[1]).getTime()));
       for (const offer of open) offer.status = "expired";
       return [{ affectedRows: open.length }];
     }
+    if (/^SELECT id FROM dispatch_offers/.test(sql)) return [offers.filter((offer) => offer.status === "pending" && offer.technician_id === args[1])];
     if (/FROM dispatch_offers/.test(sql)) {
       if (!/status IN/.test(sql)) return [offers.filter((offer) => offer.status === "pending" && offer.expires_at > seconds())];
       return [offers.filter((offer) => offer.status === "accepted" || offer.status === "rejected"

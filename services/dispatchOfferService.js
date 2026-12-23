@@ -40,7 +40,13 @@ export async function createPricedDispatchOffer(pool, request, technician, optio
     if (!snapshot) throw unavailable('No valid registered price is available for this offer.', 'pricing_unavailable');
     const expiresAt = options.expiresAt !== undefined ? options.expiresAt
       : new Date(Date.now() + (options.timeoutMs ?? 20_000));
-    await conn.query("UPDATE dispatch_offers SET status = 'expired', expires_at = COALESCE(expires_at, NOW()) WHERE service_request_id = ? AND technician_id = ? AND status = 'pending'", [current.id, technicianId]);
+    // An older offer to the same technician ends. It is looked up first: in MySQL an update that finds nothing still
+    // locks the place in the table where it looked, and bookings made at the same moment then stopped each other
+    // ("deadlock") and waited two seconds. The request's own row, locked above, keeps two rounds of it apart.
+    const [older] = await conn.query("SELECT id FROM dispatch_offers WHERE service_request_id = ? AND technician_id = ? AND status = 'pending'", [current.id, technicianId]);
+    for (const { id } of older || []) {
+      await conn.query("UPDATE dispatch_offers SET status = 'expired', expires_at = COALESCE(expires_at, NOW()) WHERE id = ? AND status = 'pending'", [id]);
+    }
     const [result] = await conn.query(
       "INSERT INTO dispatch_offers (service_request_id, technician_id, status, sent_at, expires_at, pricing_snapshot) VALUES (?, ?, 'pending', NOW(), ?, ?)",
       [current.id, technicianId, expiresAt, JSON.stringify(snapshot)]
