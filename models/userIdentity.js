@@ -18,6 +18,17 @@ export async function ensureAdminIdentity(email, pool = null) {
   return rows[0].id;
 }
 
+/** The admin with this id or email address, or null. */
+export async function findAdmin(pool, idOrEmail) {
+  const value = String(idOrEmail || "").trim();
+  if (!value) return null;
+  const [rows] = await pool.query(
+    `SELECT id, email, full_name FROM users WHERE ${isUuid(value) ? "id" : "email"} = ? AND role = 'admin' LIMIT 1`,
+    [value.toLowerCase()]
+  );
+  return rows[0] || null;
+}
+
 export function adminActorId(req) {
   return req.adminExtended?.adminId || req.admin?.userId || req.admin?.id || null;
 }

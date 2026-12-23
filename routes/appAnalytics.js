@@ -1,5 +1,5 @@
 import express,{Router} from 'express';
-import rateLimit from 'express-rate-limit';
+import { limiter } from "../middleware/limiter.js";
 import {verifyUser,verifyTechnician,verifyAdmin} from '../middleware/auth.js';
 import {appAnalyticsEnabled,appAnalyticsService} from '../services/appAnalyticsService.js';
 import {validateAnalyticsReport,validateAnalyticsQuery} from '../services/appAnalyticsValidation.js';
@@ -7,8 +7,8 @@ const failure=(res,e)=>res.status([400,403,409,413,429].includes(e?.status)?e.st
 export function createAppAnalyticsRouter({store=appAnalyticsService,customerGuard=verifyUser,technicianGuard=verifyTechnician,enabled=appAnalyticsEnabled,now=Date.now,limits={registrations:30,telemetry:6}}={}){
  const router=Router();
  router.use(express.json({limit:'2kb'}));
- const registrations=rateLimit({windowMs:60000,limit:limits.registrations,standardHeaders:true,legacyHeaders:false});
- const telemetry=rateLimit({windowMs:60000,limit:limits.telemetry,keyGenerator:req=>req.analytics.installationId,standardHeaders:true,legacyHeaders:false});
+ const registrations=limiter({name:'app-registrations',windowMs:60000,limit:limits.registrations});
+ const telemetry=limiter({name:'app-telemetry',windowMs:60000,limit:limits.telemetry,keyGenerator:req=>req.analytics.installationId});
  const collection=(req,res,next)=>enabled()?next():res.status(204).end();
  const validate=kind=>(req,res,next)=>{try{req.analytics=validateAnalyticsReport(req.body,kind);next();}catch(e){failure(res,e);}};
  const call=fn=>async(req,res)=>{try{await fn(req,res);}catch(e){failure(res,e);}};

@@ -6,12 +6,13 @@ import jwt from "jsonwebtoken";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
 import { addClient } from "../sse.js";
+import { socketService } from "../services/socket.js";
 import { signAdminToken, verifyAdmin } from "../middleware/auth.js";
 import { adminEmail as configuredAdminEmail, checkAdminLogin } from "../services/adminCredentials.js";
 import { loginThrottle, emailFromBody } from "../services/loginThrottle.js";
-import { PHONE_TAKEN, isTechnicianPhoneTaken, loginPhone } from "../services/technicianLoginPhone.js";
 import { waitingJoinRequests } from "../services/technicianJoinRequests.js";
-import { getFrontendUrl } from "../config/network.js";
+import { sendConfirmEmail } from "../services/confirmEmail.js";
+import { passwordProblem } from "../services/passwordRules.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "../services/serviceNormalization.js";
 import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.js";
 import { replaceTechnicianPricingRows } from "../services/technicianPricingStore.js";
@@ -199,7 +200,7 @@ function emitAdminNotification(req, payload = {}) {
   const message = String(payload.message || "").trim();
   if (!title || !message) return;
 
-  req.io?.emit?.("admin:notification", {
+  socketService.notifyAdmins("admin:notification", {
     id: payload.id ?? null,
     type: payload.type || ADMIN_NOTIFICATION_TYPES.SYSTEM_ALERT,
     title,
@@ -874,106 +875,6 @@ router.put("/technician/:id/pricing", async (req, res) => {
   }
 });
 
-router.put("/update-technician/:id", async (req, res) => {
-  const technicianId = recordId(req.params.id);
-  if (!isRecordId(technicianId)) {
-    return res.status(400).json({ error: "Invalid technician id." });
-  }
-
-  const pool = await db.getPool();
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    const [existingRows] = await conn.query("SELECT * FROM technicians WHERE id = ? LIMIT 1", [technicianId]);
-    if (!Array.isArray(existingRows) || existingRows.length === 0) {
-      await conn.rollback();
-      return res.status(404).json({ error: "Technician not found." });
-    }
-    const existing = existingRows[0];
-
-    const shopName = String(req.body?.shop_name ?? req.body?.name ?? existing.name ?? "").trim();
-    if (!shopName) {
-      await conn.rollback();
-      return res.status(400).json({ error: "Shop name is required." });
-    }
-
-    const proprietorName = String(req.body?.proprietor_name ?? existing.proprietor_name ?? "").trim();
-    const contactNumber = String(req.body?.contact ?? req.body?.phone ?? existing.phone ?? "").trim();
-    const address = String(req.body?.address ?? existing.address ?? "").trim();
-    if (loginPhone(contactNumber) !== loginPhone(existing.phone) && await isTechnicianPhoneTaken(conn, contactNumber, technicianId)) {
-      await conn.rollback();
-      return res.status(409).json({ error: PHONE_TAKEN });
-    }
-
-    const incomingServices = normalizeStringArray(req.body?.services ?? req.body?.specialties);
-    const currentServices = normalizeStringArray(safeJsonParse(existing.specialties, []));
-    const specialties = incomingServices.length > 0 ? incomingServices : currentServices;
-    const primaryService =
-      canonicalizeServiceDomain(req.body?.service_type || specialties[0] || existing.service_type || "other") ||
-      canonicalizeServiceDomain(existing.service_type) ||
-      "other";
-
-    const serviceCostsInput = req.body?.service_costs ?? req.body?.services_pricing ?? req.body?.pricing_config;
-    const serviceCostsNormalized =
-      serviceCostsInput != null
-        ? normalizeServiceCostEntries(serviceCostsInput)
-        : safeJsonParse(existing.service_costs, []);
-
-    const pricingInput = req.body?.pricing;
-    const pricing = pricingInput != null ? safeJsonParse(pricingInput, {}) : safeJsonParse(existing.pricing, {});
-
-    const documentsInput = req.body?.verification_images ?? req.body?.documents;
-    const documents =
-      documentsInput != null
-        ? safeJsonParse(documentsInput, {})
-        : safeJsonParse(existing.documents, {});
-
-    await conn.execute(
-      `UPDATE technicians
-       SET name = ?,
-           proprietor_name = ?,
-           phone = ?,
-           address = ?,
-           service_type = ?,
-           specialties = ?,
-           pricing = ?,
-           service_costs = ?,
-           documents = ?
-       WHERE id = ?`,
-      [
-        shopName,
-        proprietorName || null,
-        contactNumber || null,
-        address || null,
-        primaryService,
-        JSON.stringify(specialties),
-        JSON.stringify(pricing && typeof pricing === "object" ? pricing : {}),
-        JSON.stringify(Array.isArray(serviceCostsInput) ? serviceCostsInput : []),
-        JSON.stringify(documents && typeof documents === "object" ? documents : {}),
-        technicianId
-      ]
-    );
-
-    if (serviceCostsInput != null) {
-      await replaceTechnicianServicePricingRows(conn, technicianId, serviceCostsNormalized);
-      // Inventory is managed through /technicians/vehicles. Profile/pricing edits preserve it.
-    }
-
-    await conn.commit();
-    const [updatedRows] = await pool.query("SELECT * FROM technicians WHERE id = ? LIMIT 1", [technicianId]);
-    return res.json({
-      message: "Technician updated successfully.",
-      technician: Array.isArray(updatedRows) && updatedRows.length > 0 ? updatedRows[0] : null
-    });
-  } catch (err) {
-    await conn.rollback();
-    console.error("[Admin update-technician]", err);
-    return res.status(500).json({ error: "Failed to update technician." });
-  } finally {
-    conn.release();
-  }
-});
-
 router.get("/technicians", async (req, res) => {
   try {
     const status = (req.query.status || "").toLowerCase();
@@ -991,46 +892,6 @@ router.get("/technicians", async (req, res) => {
   } catch (err) {
     console.error("[Admin technicians list]", err);
     return res.status(500).json({ error: "Failed to fetch technicians." });
-  }
-});
-
-router.put("/technicians/:id", async (req, res) => {
-  try {
-    const id = req.params.id;
-    const { name, email, phone, service_type, status } = req.body;
-    const trimmedName = (name || "").trim();
-    const normalizedEmail = (email || "").trim().toLowerCase();
-
-    if (!trimmedName || !normalizedEmail) {
-      return res.status(400).json({ error: "Name and email are required." });
-    }
-
-    const pool = await db.getPool();
-
-    // Check if technician exists
-    const [existing] = await pool.query("SELECT id, phone FROM technicians WHERE id = ?", [id]);
-    if (existing.length === 0) {
-      return res.status(404).json({ error: "Technician not found." });
-    }
-    if (loginPhone(phone) !== loginPhone(existing[0].phone) && await isTechnicianPhoneTaken(pool, phone, id)) {
-      return res.status(409).json({ error: PHONE_TAKEN });
-    }
-
-    // Check unique email if changed
-    const [emailCheck] = await pool.query("SELECT id FROM technicians WHERE email = ? AND id != ?", [normalizedEmail, id]);
-    if (emailCheck.length > 0) {
-      return res.status(409).json({ error: "Email already in use by another technician." });
-    }
-
-    await pool.execute(
-      "UPDATE technicians SET name = ?, email = ?, phone = ?, service_type = ?, status = ? WHERE id = ?",
-      [trimmedName, normalizedEmail, phone, service_type, status, id]
-    );
-
-    return res.json({ message: "Technician updated successfully.", id });
-  } catch (err) {
-    console.error("[Admin update technician]", err);
-    return res.status(500).json({ error: "Failed to update technician." });
   }
 });
 
@@ -1274,6 +1135,7 @@ router.delete("/technicians/:id", async (req, res) => {
     await (await import('../services/appAnalyticsStore.js')).deleteInstallationAccountLinks({connection:conn,kind:'technician',accountId:technicianId});
     const [result] = await conn.execute("DELETE FROM technicians WHERE id = ?", [technicianId]);
     await conn.commit();
+    socketService.revokeSessions("technician", technicianId);
 
     if (result.affectedRows === 0) {
       return res.status(404).json({ message: "Technician not found" });
@@ -1308,13 +1170,13 @@ router.delete("/technicians/:id", async (req, res) => {
 router.get("/users", async (req, res) => {
   try {
     const rows = await db.query(
-      "SELECT id, full_name, email, email_confirmed, created_at FROM users ORDER BY created_at DESC"
+      "SELECT id, full_name, email, is_verified, created_at FROM users ORDER BY created_at DESC"
     );
     return res.json(rows.map((r) => ({
       id: r.id,
       full_name: r.full_name,
       email: r.email,
-      email_confirmed: Boolean(r.email_confirmed),
+      email_confirmed: Boolean(r.is_verified),
       created_at: r.created_at,
     })));
   } catch (err) {
@@ -1331,9 +1193,8 @@ router.post("/users", async (req, res) => {
     if (!trimmedName || !normalizedEmail || !password) {
       return res.status(400).json({ error: "Name, email and password are required." });
     }
-    if (password.length < 8) {
-      return res.status(400).json({ error: "Password must be at least 8 characters." });
-    }
+    const badPassword = passwordProblem(password);
+    if (badPassword) return res.status(400).json({ error: badPassword });
     const existing = await db.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
     if (existing.length > 0) {
       return res.status(409).json({ error: "A user with this email already exists." });
@@ -1345,18 +1206,11 @@ router.post("/users", async (req, res) => {
       [trimmedName, normalizedEmail, password_hash]
     );
     const insertId = insertResult.insertId;
+    let emailSent = false;
     if (insertId != null) {
-      if (!JWT_SECRET) {
-        return res.status(503).json({ error: "JWT is not configured." });
-      }
-      const confirmationToken = jwt.sign({ userId: insertId, email: normalizedEmail }, JWT_SECRET, { expiresIn: "1d" });
-      const confirmationUrl = `${getFrontendUrl()}/confirm-email?token=${encodeURIComponent(confirmationToken)}`;
       try {
-        await mail.sendMail({
-          to: normalizedEmail,
-          subject: "Confirm Your Email for ResQNow",
-          html: `Hello ${trimmedName},<br><br>An admin created an account for you. Please click the link below to confirm your email:<br><br><a href="${confirmationUrl}">Confirm Email</a><br><br>This link expires in 24 hours.<br><br>Regards,<br>ResQNow Team`,
-        });
+        await sendConfirmEmail({ userId: insertId, email: normalizedEmail, name: trimmedName }, { sendMail: mail.sendMail });
+        emailSent = true;
       } catch (mailErr) {
         console.error("[Admin add user confirmation email failed]", mailErr?.message || mailErr);
       }
@@ -1365,7 +1219,10 @@ router.post("/users", async (req, res) => {
       id: insertId,
       full_name: trimmedName,
       email: normalizedEmail,
-      message: "User created. A confirmation email has been sent.",
+      emailSent,
+      message: emailSent
+        ? "User created. A confirmation email has been sent."
+        : "User created, but the confirmation email could not be sent. They get a new link when they try to log in.",
     });
   } catch (err) {
     console.error("[Admin add user]", err);
@@ -1389,9 +1246,8 @@ router.put("/users/:id", async (req, res) => {
       return res.status(404).json({ error: "User not found." });
     }
 
-    if (password && password.length < 8) {
-      return res.status(400).json({ error: "Password must be at least 8 characters." });
-    }
+    const badPassword = password ? passwordProblem(password) : null;
+    if (badPassword) return res.status(400).json({ error: badPassword });
 
     if (password) {
       const password_hash = await bcrypt.hash(password, 10);
@@ -1399,6 +1255,7 @@ router.put("/users/:id", async (req, res) => {
         "UPDATE users SET full_name = ?, password_hash = ?, auth_version = auth_version + 1 WHERE id = ?",
         [trimmedName, password_hash, id]
       );
+      socketService.revokeSessions("user", id);
     } else {
       await pool.execute(
         "UPDATE users SET full_name = ? WHERE id = ?",
@@ -1433,6 +1290,20 @@ router.delete("/users/:id", async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
     const userEmail = String(userRows[0]?.email || "").trim().toLowerCase();
+
+    // The same rule as for technicians: a job that is still running is never deleted under someone.
+    const [liveBookings] = await conn.query(
+      `SELECT id FROM service_requests
+       WHERE user_id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('completed', 'cancelled', 'paid') FOR UPDATE`,
+      [userId]
+    );
+    if (liveBookings.length > 0) {
+      await conn.rollback();
+      return res.status(409).json({
+        message: "This customer has a booking that is still open. Finish or cancel it first, then delete the customer.",
+        openBookings: liveBookings.length,
+      });
+    }
 
     const requestIds = toPositiveIntegerList(
       await queryRowsIfTableExists(
@@ -1680,6 +1551,7 @@ router.delete("/users/:id", async (req, res) => {
     await (await import('../services/appAnalyticsStore.js')).deleteInstallationAccountLinks({connection:conn,kind:'user',accountId:userId});
     const [result] = await conn.execute("DELETE FROM users WHERE id = ?", [userId]);
     await conn.commit();
+    socketService.revokeSessions("user", userId);
 
     if (Number(result?.affectedRows || 0) === 0) {
       return res.status(404).json({ message: "User not found" });

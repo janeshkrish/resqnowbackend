@@ -402,7 +402,8 @@ class NotificationService {
 
     if (userType === "technician" && event === "job:revoked") {
       const requestId = normalizeText(data?.requestId || data?.jobId || data?.id);
-      const body = "This job has already been taken by another technician.";
+      const body = data?.code === "request_cancelled" && data?.message ? normalizeText(data.message)
+        : "This job has already been taken by another technician.";
       const dashboardPath = "/technician/dashboard";
       const dashboardLink = frontendBaseUrl ? `${frontendBaseUrl}${dashboardPath}` : undefined;
 

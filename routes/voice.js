@@ -1,5 +1,5 @@
 import express from "express";
-import rateLimit from "express-rate-limit";
+import { limiter as sharedLimit } from "../middleware/limiter.js";
 import { verifyUser } from "../middleware/auth.js";
 import { voiceLearning } from "../services/voiceLearning.js";
 import { createVoiceSpeech, sanitizeSpeech, speechConfig } from "../services/voiceSpeech.js";
@@ -19,11 +19,10 @@ export function createVoiceRouter({ config = voiceConfig(), understanding = crea
       ...(config.wake === false && { wake: false }), ...(config.recognition === false && { recognition: false }) });
   });
 
-  const limiter = rateLimit({
+  const limiter = sharedLimit({
+    name: "voice",
     windowMs: 60 * 1000,
     max: 20,
-    standardHeaders: true,
-    legacyHeaders: false,
     keyGenerator: (req) => `voice:${req.user?.userId ?? "anon"}`,
     handler: (_req, res) => res.status(429).json({ error: "Too many voice requests. Try again in a minute." }),
   });
@@ -55,11 +54,10 @@ export function createVoiceRouter({ config = voiceConfig(), understanding = crea
   });
 
   // A conversation says about twenty lines; this leaves room for a few conversations a minute.
-  const speakLimiter = rateLimit({
+  const speakLimiter = sharedLimit({
+    name: "voice-speak",
     windowMs: 60 * 1000,
     max: 90,
-    standardHeaders: true,
-    legacyHeaders: false,
     keyGenerator: (req) => `voice-speak:${req.user?.userId ?? "anon"}`,
     handler: (_req, res) => res.status(429).json({ error: "Too many voice requests. Try again in a minute." }),
   });
@@ -85,11 +83,10 @@ export function createVoiceRouter({ config = voiceConfig(), understanding = crea
   });
 
   // "Help Thozhan learn": the customer's choice, and what they agreed to share.
-  const learningLimiter = rateLimit({
+  const learningLimiter = sharedLimit({
+    name: "voice-learning",
     windowMs: 60 * 1000,
     max: 30,
-    standardHeaders: true,
-    legacyHeaders: false,
     keyGenerator: (req) => `voice-learning:${req.user?.userId ?? "anon"}`,
     handler: (_req, res) => res.status(429).json({ error: "Too many requests. Try again in a minute." }),
   });

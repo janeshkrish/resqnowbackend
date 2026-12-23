@@ -25,19 +25,11 @@ import {
   getTechnicianWalletSummary,
 } from "./marketplaceWalletService.js";
 import { roundMoney, subtractMoney } from "../utils/money.js";
+import { csvCell as csvEscape } from "../utils/csv.js";
 
 function nextPayoutReference(prefix = "PAYOUT") {
   const nonce = crypto.randomBytes(4).toString("hex").toUpperCase();
   return `${prefix}-${Date.now()}-${nonce}`;
-}
-
-function csvEscape(value) {
-  if (value == null) return "";
-  const str = String(value);
-  if (str.includes("\"") || str.includes(",") || str.includes("\n")) {
-    return `"${str.replace(/"/g, "\"\"")}"`;
-  }
-  return str;
 }
 
 function buildPayoutIdempotencyKey({
@@ -207,6 +199,7 @@ export async function settlePaymentToTechnician({
       alreadyCompleted: false,
       paymentId,
       payoutId,
+      technicianId: recordId(paymentRow.technician_id),
       amount: remainingAmount,
       idempotencyReused: false,
     };

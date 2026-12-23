@@ -6,6 +6,7 @@ process.env.DB_MIGRATION_MODE = 'off';
 process.env.DB_USER = 'simulated';
 process.env.DB_PASSWORD = 'simulated';
 process.env.DB_NAME = 'simulated';
+process.env.NEARBY_CACHE_MS = '0';
 let state;
 const provider = (id, family, domain) => ({ id, name: `Provider ${id}`, status: 'approved', is_active: 1, is_available: 1,
   service_type: domain, specialties: JSON.stringify([domain]), vehicle_types: JSON.stringify({ [family]: true }),
@@ -14,6 +15,7 @@ const pool = { query: async sql => {
   if (sql === 'SELECT 1') return [[{ ok: 1 }]];
   if (/FROM platform_pricing_config/.test(sql)) return [[{ id: 1, currency: 'INR' }]];
   if (/FROM technician_services/.test(sql)) return [state.prices];
+  if (/FROM reviews/.test(sql)) return [[]];
   if (/FROM technicians/.test(sql)) return [state.providers];
   throw new Error(`Unexpected simulated nearby query: ${sql}`);
 }, end: async () => {} };

@@ -66,3 +66,13 @@ test('public sign-in endpoints accept new credentials even when clients attach a
     assert.equal(accepted,true,path);
   }
 });
+
+// BUG-007: a rejected technician kept a working login for up to 7 days and could go online again.
+test('a rejected technician is signed out everywhere, whoever and however they were rejected',async()=>{
+  let status='approved';
+  const validate=createCredentialSessionValidator({getPool:async()=>({query:async(sql)=>[/FROM technicians/.test(sql)&&/<> 'rejected'/.test(sql)&&status==='rejected'?[]:[{auth_version:0}]]})});
+  for(const allowed of ['approved','pending']) { status=allowed; await validate({id:ID,role:'technician',sessionVersion:0}); }
+  status='rejected';
+  await assert.rejects(validate({id:ID,role:'technician',sessionVersion:0}),{statusCode:401});
+  await validate({id:ID,role:'user',sessionVersion:0});
+});

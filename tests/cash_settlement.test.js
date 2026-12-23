@@ -23,6 +23,7 @@ let writeEntered, writeReady, resumeWrite, writePaused;
 
 async function query(sql, args = [], tx = null) {
   if (sql === 'SELECT 1') return [[{ result: 1 }]];
+  if (/^SELECT technician_id FROM dispatch_offers/.test(sql)) return [[]];
   if (/^UPDATE technicians SET current_job_id/.test(sql)) { assert.ok(tx?.requestLocked); state.releases++; state.technician.current_job_id = null; return [{ affectedRows: 1 }]; }
   if (/^UPDATE technicians/.test(sql)) { assert.ok(tx?.requestLocked); state.technician.is_available = 1; return [{ affectedRows: 1 }]; }
   if (/FROM platform_pricing_config/.test(sql)) return [[{ id: USER, currency: state.pricingCurrency || 'INR', welcome_coupon_active: false }]];

@@ -4,12 +4,17 @@ import { loadTechnicianFleetVehicles } from "./towTruckCapability.js";
 import { isTowingServiceType } from "./towingServiceType.js";
 import { loadChargingServiceProfiles } from './vehicleServiceCompatibility.js';
 import { attachFleetSpareUnits } from "./technicianStateService.js";
+import { nearbyTechnicianSql } from "./technicianSearch.js";
+import { parseServicePoint } from "../utils/coordinates.js";
 
 export const jobMatcher = {
     async findBestMatch(jobRequest, excludeTechnicianIds = [], { pool: suppliedPool } = {}) {
         try {
             const pool = suppliedPool || await db.getPool();
-            let [rows] = await pool.query("SELECT * FROM technicians");
+            const point = parseServicePoint(jobRequest.location_lat, jobRequest.location_lng);
+            if (!point) return null;
+            const near = nearbyTechnicianSql(point, { freeOnly: true });
+            let [rows] = await pool.query(`SELECT * FROM technicians WHERE ${near.where}`, near.values);
             rows = await loadChargingServiceProfiles(pool, jobRequest, rows);
             if (isTowingServiceType(jobRequest.service_type)) rows = await loadTechnicianFleetVehicles(pool, rows);
             rows = await attachFleetSpareUnits(pool, rows);

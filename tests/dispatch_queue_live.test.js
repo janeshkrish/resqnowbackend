@@ -42,12 +42,14 @@ function bookingDatabase() {
     }
     if (/UPDATE dispatch_offers/.test(sql)) {
       const open = offers.filter((offer) => offer.status === "pending"
+        && (!/WHERE id = \?/.test(sql) || offer.id === args[0])
         && (!/technician_id = \?/.test(sql) || offer.technician_id === args[1])
         && (!/expires_at <= NOW\(\)/.test(sql) || offer.expires_at <= seconds())
         && (!/sent_at <= \?/.test(sql) || offer.sent_at * 1000 <= new Date(args[1]).getTime()));
       for (const offer of open) offer.status = "expired";
       return [{ affectedRows: open.length }];
     }
+    if (/^SELECT id FROM dispatch_offers/.test(sql)) return [offers.filter((offer) => offer.status === "pending" && offer.technician_id === args[1])];
     if (/FROM dispatch_offers/.test(sql)) {
       if (!/status IN/.test(sql)) return [offers.filter((offer) => offer.status === "pending" && offer.expires_at > seconds())];
       return [offers.filter((offer) => offer.status === "accepted" || offer.status === "rejected"
@@ -129,11 +131,12 @@ test("the real queue asks every free technician at once, says when nobody is fre
         searches = 0;
         await book();
         await until(told, "the customer is told nobody is free");
-        assert.equal(searches, 7, "the first search and DISPATCH_MAX_RETRIES more");
+        // Tries 0 1 2 3 4 6: from the fifth on, a longer wait counts as two.
+        assert.equal(searches, 6, "the search is repeated until DISPATCH_MAX_RETRIES tries are used up");
         await pause(1100); // the restart time keeps whole seconds
         await tryAgain();
         await until(told, "the customer is told again");
-        assert.equal(searches, 14);
+        assert.equal(searches, 12);
       });
 
       await t.test("start-up recovery leaves a request alone while the queue still works on it", async () => {

@@ -7,7 +7,8 @@ import {streamAndroidRelease} from '../services/androidReleaseStream.js';
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import rateLimit from "express-rate-limit";
+import { limiter, personOrAddress } from "../middleware/limiter.js";
+import { keepFor } from "../utils/keepFor.js";
 import * as db from "../db.js";
 import { sendMail } from "../services/mailer.js";
 import {
@@ -24,6 +25,29 @@ import { getMapTileService, MapTileError } from "../services/mapTiles.js";
 import { EvTripError, getEvTripService } from "../services/evTripService.js";
 import { EvModelError, getEvModelService } from "../services/evModels.js";
 
+import { escapeHtml } from "../utils/escapeHtml.js";
+import { readContactMessage } from "../services/contactMessage.js";
+
+// The home page's totals are counted at most once every five minutes (LOAD-027).
+const publicTotals = keepFor(5 * 60 * 1000, async () => {
+    const pool = await db.getPool();
+    const [[userRows], [techRows], [incidentRows], [serviceRows]] = await Promise.all([
+        pool.query("SELECT COUNT(*) AS count FROM users"),
+        pool.query("SELECT COUNT(*) AS count FROM technicians WHERE LOWER(COALESCE(status, '')) = 'approved'"),
+        pool.query("SELECT COUNT(*) AS count FROM service_requests"),
+        pool.query(
+            "SELECT COUNT(*) AS count FROM service_requests WHERE LOWER(COALESCE(status, '')) IN ('completed', 'paid')"
+        ),
+    ]);
+    return {
+        users: Number(userRows[0]?.count || 0),
+        technicians: Number(techRows[0]?.count || 0),
+        incidents: Number(incidentRows[0]?.count || 0),
+        completedServices: Number(serviceRows[0]?.count || 0),
+        generatedAt: new Date().toISOString(),
+    };
+});
+
 const router = Router();
 router.use(createAndroidUpdatesRouter());
 
@@ -32,58 +56,65 @@ const BACKEND_ROOT = path.resolve(ROUTES_DIR, "..");
 const DEFAULT_ANDROID_APK_FILE_NAME = "resqnow.apk";
 const DEFAULT_ANDROID_APK_RELATIVE_PATH = path.join("public", "downloads", DEFAULT_ANDROID_APK_FILE_NAME);
 
-const locationSearchLimiter = rateLimit({
+const locationSearchLimiter = limiter({
+    name: "location-search",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
     max: Number(process.env.LOCATION_SEARCH_RATE_LIMIT_PER_MINUTE || 45),
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: "Too many location searches. Please try again shortly." },
 });
 
-const reverseGeocodeLimiter = rateLimit({
+const contactLimiter = limiter({
+    name: "contact-form",
+    windowMs: 60 * 60 * 1000,
+    max: Number(process.env.CONTACT_FORM_LIMIT_PER_HOUR || 5),
+    message: { error: "You have sent several messages already. Please try again in an hour, or call us." },
+});
+
+const reverseGeocodeLimiter = limiter({
+    name: "reverse-geocode",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
     max: Number(process.env.REVERSE_GEOCODE_RATE_LIMIT_PER_MINUTE || 60),
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: "Too many reverse geocode requests. Please try again shortly." },
 });
 
-const fuelPriceLimiter = rateLimit({
+const fuelPriceLimiter = limiter({
+    name: "fuel-prices",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
     max: Number(process.env.FUEL_PRICE_RATE_LIMIT_PER_MINUTE || 30),
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: "Too many fuel price requests. Please try again shortly." },
 });
 
-const evStationsLimiter = rateLimit({
+const evStationsLimiter = limiter({
+    name: "ev-stations",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
     max: Number(process.env.EV_SEARCH_RATE_LIMIT_PER_MINUTE || 30),
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: "Too many EV charging searches. Please try again shortly." },
 });
-const evTripLimiter = rateLimit({
+const evTripLimiter = limiter({
+    name: "ev-trip",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
     max: Number(process.env.EV_TRIP_RATE_LIMIT_PER_MINUTE || 10),
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: "Too many trip checks. Please try again shortly." },
 });
 
-const vehiclePhotoLimiter = rateLimit({
+const vehiclePhotoLimiter = limiter({
+    name: "vehicle-photo",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
     max: Number(process.env.VEHICLE_PHOTO_RATE_LIMIT_PER_MINUTE || 60),
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: "Too many vehicle photo requests. Please try again shortly." },
 });
 
-const routeLimiter = rateLimit({
+const routeLimiter = limiter({
+    name: "routes",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
     max: Number(process.env.ROUTE_RATE_LIMIT_PER_MINUTE || 60),
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: "Too many route requests. Please try again shortly." },
 });
 
@@ -226,30 +257,9 @@ function setAndroidApkHeaders(res, fileName, fileSize = null) {
  */
 router.get("/stats", async (req, res) => {
     try {
-        const pool = await db.getPool();
-
-        const [[userRows], [techRows], [incidentRows], [serviceRows]] = await Promise.all([
-            pool.query("SELECT COUNT(*) AS count FROM users"),
-            pool.query("SELECT COUNT(*) AS count FROM technicians WHERE LOWER(COALESCE(status, '')) = 'approved'"),
-            pool.query("SELECT COUNT(*) AS count FROM service_requests"),
-            pool.query(
-                "SELECT COUNT(*) AS count FROM service_requests WHERE LOWER(COALESCE(status, '')) IN ('completed', 'paid')"
-            ),
-        ]);
-
-        const users = Number(userRows[0]?.count || 0);
-        const technicians = Number(techRows[0]?.count || 0);
-        const incidents = Number(incidentRows[0]?.count || 0);
-        const completedServices = Number(serviceRows[0]?.count || 0);
-
+        const totals = await publicTotals();
         res.set("Cache-Control", "no-store, no-cache, must-revalidate");
-        res.json({
-            users,
-            technicians,
-            incidents,
-            completedServices,
-            generatedAt: new Date().toISOString(),
-        });
+        res.json(totals);
     } catch (error) {
         console.error("[Public Stats] Error:", error);
         res.status(500).json({ error: "Failed to fetch stats" });
@@ -260,12 +270,9 @@ router.get("/stats", async (req, res) => {
  * POST /api/public/contact
  * Handles contact form submissions.
  */
-router.post("/contact", async (req, res) => {
-    const { name, email, subject, message } = req.body;
-
-    if (!name || !email || !subject || !message) {
-        return res.status(400).json({ error: "All fields are required" });
-    }
+router.post("/contact", contactLimiter, async (req, res) => {
+    const { problem, name, email, subject, message } = readContactMessage(req.body);
+    if (problem) return res.status(400).json(problem);
 
     try {
         const contactReceiver = getContactReceiverEmail();
@@ -279,12 +286,12 @@ router.post("/contact", async (req, res) => {
             text: `Name: ${name}\nEmail: ${email}\n\nMessage:\n${message}`,
             html: `
         <h3>New Contact Message</h3>
-        <p><strong>Name:</strong> ${name}</p>
-        <p><strong>Email:</strong> ${email}</p>
-        <p><strong>Subject:</strong> ${subject}</p>
+        <p><strong>Name:</strong> ${escapeHtml(name)}</p>
+        <p><strong>Email:</strong> ${escapeHtml(email)}</p>
+        <p><strong>Subject:</strong> ${escapeHtml(subject)}</p>
         <br/>
         <p><strong>Message:</strong></p>
-        <p>${message.replace(/\n/g, "<br>")}</p>
+        <p>${escapeHtml(message).replace(/\n/g, "<br>")}</p>
       `,
             replyTo: email
         });
@@ -317,12 +324,13 @@ router.get("/location-search", locationSearchLimiter, async (req, res) => {
     }
 });
 
-// A screenful of map is about 20 tiles, and panning asks for more, so this allows plenty for one person.
-const mapTileLimiter = rateLimit({
+// A screenful of map is about 20 tiles, and panning asks for more. The map cannot send who is signed in, and
+// a mobile company gives many customers one address, so this leaves room for many people moving the map at once.
+const mapTileLimiter = limiter({
+    name: "map-tiles",
+    keyGenerator: personOrAddress,
     windowMs: 60 * 1000,
-    max: Number(process.env.MAP_TILE_RATE_LIMIT_PER_MINUTE || 600),
-    standardHeaders: true,
-    legacyHeaders: false,
+    max: Number(process.env.MAP_TILE_RATE_LIMIT_PER_MINUTE || 3000),
     message: { error: "Too many map requests. Please try again shortly." },
 });
 

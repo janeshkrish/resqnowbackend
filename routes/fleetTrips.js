@@ -1,6 +1,6 @@
 // Fleet owners send a driver and a truck on a job; the driver works from a link with no login.
 import { Router } from "express";
-import rateLimit from "express-rate-limit";
+import { limiter } from "../middleware/limiter.js";
 
 import { getPool } from "../db.js";
 import { verifyTechnician } from "../middleware/auth.js";
@@ -130,11 +130,10 @@ export function createFleetDriverRouter({
 } = {}) {
   const router = Router();
   // Limited per link, not per address: many drivers share one mobile network address.
-  const perLink = (max) => (limits ? rateLimit({
+  const perLink = (what, max) => (limits ? limiter({
+    name: `fleet-trip-${what}`,
     windowMs: 60 * 1000,
     max,
-    standardHeaders: true,
-    legacyHeaders: false,
     keyGenerator: (req) => {
       const token = readTripToken(req);
       return token ? `trip:${hashTripToken(token)}` : `ip:${req.ip}`;
@@ -165,7 +164,7 @@ export function createFleetDriverRouter({
     return found.trip;
   }
 
-  router.get("/current", perLink(60), async (req, res) => {
+  router.get("/current", perLink("current", 60), async (req, res) => {
     try {
       const trip = await withTrip(req, res);
       if (!trip) return undefined;
@@ -208,10 +207,10 @@ export function createFleetDriverRouter({
     }
   };
   // The app's background service sends PATCH, the same as a technician's phone; the web page sends POST.
-  router.patch("/location", perLink(240), receiveLocation);
-  router.post("/location", perLink(240), receiveLocation);
+  router.patch("/location", perLink("location", 240), receiveLocation);
+  router.post("/location", perLink("location", 240), receiveLocation);
 
-  router.post("/step", perLink(30), async (req, res) => {
+  router.post("/step", perLink("step", 30), async (req, res) => {
     try {
       const trip = await withTrip(req, res);
       if (!trip) return undefined;

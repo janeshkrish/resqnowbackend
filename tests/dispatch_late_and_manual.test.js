@@ -170,6 +170,7 @@ test("admin re-dispatch, Reassign > Send out again, widen search and going on du
     "the admin portal's Reassign > Send out again");
   assert.match(read("../services/adminExtendedDispatchOverride.js"), /dispatchJob\(requestRow, candidates\);\s+\/\/ The search goes on[^\n]*\n\s+await followUpManualOffers\(pool, requestRow\.id\)/);
   const technicians = read("../routes/technicians.js");
-  assert.equal(technicians.match(/if \(active\) joinNowOnDuty\(req\.technicianId\);/g)?.length, 2, "both on-duty routes");
+  assert.equal(technicians.match(/if \(active\) joinNowOnDuty\(req\.technicianId\);/g)?.length, 1, "going on duty, in one place");
+  assert.equal(technicians.match(/if \(!\(await changeDuty\(req, active\)\)\) return/g)?.length, 2, "both on-duty routes");
   assert.match(read("../services/dispatchQueueService.js"), /setInterval\(\(\) => \{\s+void joinRunningRounds\(\)/);
 });

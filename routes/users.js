@@ -1,5 +1,6 @@
-import { enforceOtpRateLimit } from "../models/otp.js";
+import { enforceOtpRateLimit, OTP_COOLDOWN_SECONDS } from "../models/otp.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
+import crypto from "node:crypto";
 import { Router } from "express";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
@@ -14,6 +15,13 @@ import { sendEventEmail } from "../utils/eventEmail.js";
 import { handlePhoneLogin } from "../services/phoneLogin.js";
 import { parseSettingsValue } from "../utils/notificationSettings.js";
 import { safeRequestId } from "../middleware/requestLog.js";
+import { confirmEmail, sendConfirmEmail } from "../services/confirmEmail.js";
+import { passwordProblem } from "../services/passwordRules.js";
+import { readProfileChanges } from "../services/profileInput.js";
+import { escapeHtml } from "../utils/escapeHtml.js";
+import { textProblem } from "../utils/textInput.js";
+import { getFrontendUrl } from "../config/network.js";
+import { SharedLimitStore } from "../middleware/limiter.js";
 
 const router = Router();
 
@@ -123,7 +131,9 @@ function maskEmail(email) {
 const OTP_TTL_MINUTES = toPositiveInt(process.env.OTP_TTL_MINUTES, 5);
 const OTP_DEBUG_ROUTE_ENABLED = String(process.env.OTP_DEBUG_ROUTE_ENABLED || "").toLowerCase() === "true";
 const OTP_DEBUG_TOKEN = String(process.env.OTP_DEBUG_TOKEN || "").trim();
-const otpRequestMap = new Map();
+// One new confirmation link a minute for each account, counted for all servers together.
+const confirmEmails = new SharedLimitStore("confirm-email");
+confirmEmails.init({ windowMs: OTP_COOLDOWN_SECONDS * 1000 });
 
 async function handleSendOtp(req, res, { debug = false } = {}) {
   const requestId = buildRequestId(req);
@@ -132,6 +142,8 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
 
   try {
     const { name, email, password } = req.body;
+    const wrongText = textProblem(req.body, { name: { label: "The name", max: 120 }, email: { label: "The email address", max: 255 } });
+    if (wrongText) return res.status(400).json(wrongText);
     const normalizedEmail = (email || "").trim().toLowerCase();
     const trimmedName = (name || "").trim();
 
@@ -159,35 +171,15 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
     if (!trimmedName || !normalizedEmail || !password) {
       return res.status(400).json({ error: "Name, email and password are required." });
     }
-    if (password.length < 6) {
-      return res.status(400).json({ error: "Password must be at least 6 characters." });
-    }
+    const badPassword = passwordProblem(password);
+    if (badPassword) return res.status(400).json({ error: badPassword });
     if (!EMAIL_REGEX.test(normalizedEmail)) {
       return res.status(400).json({ error: "Invalid email format." });
     }
 
-    const nowMs = Date.now();
-    const lastMailRequestMs = otpRequestMap.get(normalizedEmail);
-    if (lastMailRequestMs && nowMs - lastMailRequestMs < OTP_COOLDOWN_SECONDS * 1000) {
-      const retryAfterSeconds = Math.ceil((OTP_COOLDOWN_SECONDS * 1000 - (nowMs - lastMailRequestMs)) / 1000);
-      res.setHeader("Retry-After", String(retryAfterSeconds));
-      return res.status(429).json({
-        success: false,
-        error: `Please wait ${retryAfterSeconds} seconds before requesting another OTP.`,
-      });
-    }
-
-    otpRequestMap.set(normalizedEmail, nowMs);
-    setTimeout(() => {
-      if (otpRequestMap.get(normalizedEmail) === nowMs) {
-        otpRequestMap.delete(normalizedEmail);
-      }
-    }, OTP_COOLDOWN_SECONDS * 1000);
-
-    const existingUser = await db.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
-    if (existingUser.length > 0) {
-      return res.status(409).json({ error: "This email is already registered. Please log in." });
-    }
+    // The answer is the same for every address, so this can't be used to find out who has an account.
+    // The owner of an existing account gets an email that says so, and no code.
+    const hasAccount = (await db.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail])).length > 0;
 
     const pool = await db.getPool();
     const rateLimit = await enforceOtpRateLimit(pool, normalizedEmail);
@@ -218,8 +210,9 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
       });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    console.log("OTP:", otp);
+    // Never logged: whoever reads the server logs could finish someone else's sign-up. For an existing
+    // account a code is made and saved as well, but sent to nobody, so a wrong code also answers the same.
+    const otp = String(crypto.randomInt(100000, 1000000));
     const otpHash = await bcrypt.hash(otp, 10);
     const expiresAt = new Date(Date.now() + OTP_TTL_MINUTES * 60 * 1000);
 
@@ -230,10 +223,10 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
     const otpRequestId = rateLimit.otpRequestId;
 
     try {
-      await mail.sendMail({
+      await mail.sendMail(hasAccount ? accountExistsMail(normalizedEmail) : {
         to: normalizedEmail,
         subject: "Your OTP for ResQNow",
-        html: `Hello ${trimmedName},<br><br>Your OTP for verification is: <b>${otp}</b><br><br>It expires in ${OTP_TTL_MINUTES} minutes.<br><br>Regards,<br>ResQNow Team`,
+        html: `Hello ${escapeHtml(trimmedName)},<br><br>Your OTP for verification is: <b>${otp}</b><br><br>It expires in ${OTP_TTL_MINUTES} minutes.<br><br>Regards,<br>ResQNow Team`,
         text: `Hello ${trimmedName},\n\nYour OTP for verification is: ${otp}\n\nIt expires in ${OTP_TTL_MINUTES} minutes.\n\nRegards,\nResQNow Team`,
       });
     } catch (sendError) {
@@ -304,6 +297,16 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
   }
 }
 
+function accountExistsMail(email) {
+  const login = `${getFrontendUrl()}/login`;
+  return {
+    to: email,
+    subject: "You already have a ResQNow account",
+    text: `Hello,\n\nSomeone, probably you, tried to sign up for ResQNow with this email address. You already have an account.\n\nLog in: ${login}\nIf you forgot your password, choose "Forgot password" on that page.\n\nIf this was not you, you can ignore this email.\n\nResQNow Team`,
+    html: `Hello,<br><br>Someone, probably you, tried to sign up for ResQNow with this email address. You already have an account.<br><br><a href="${escapeHtml(login)}">Log in to ResQNow</a><br>If you forgot your password, choose "Forgot password" on that page.<br><br>If this was not you, you can ignore this email.<br><br>ResQNow Team`,
+  };
+}
+
 // 1. Send OTP (Step 1 of Registration)
 router.post("/send-otp", async (req, res) => {
   return handleSendOtp(req, res, { debug: false });
@@ -323,8 +326,10 @@ router.post("/send-otp-debug", async (req, res) => {
 // 2. Verify OTP and Create User (Step 2 of Registration)
 router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: emailFromBody }), async (req, res) => {
   try {
-    const { email, otp, name, password } = req.body;
-    const normalizedEmail = (email || "").trim().toLowerCase();
+    const { email, password } = req.body;
+    const otp = String(req.body.otp ?? "").trim();
+    const name = String(req.body.name ?? "").trim();
+    const normalizedEmail = String(email || "").trim().toLowerCase();
     const clientIp = req.ip || req.connection.remoteAddress;
 
     console.log(`[AUTH OTP-VERIFY] Attempt from ${clientIp} for ${maskEmail(normalizedEmail)}`);
@@ -333,6 +338,8 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
       console.warn(`[AUTH OTP-VERIFY] Missing fields from ${clientIp}`);
       return res.status(400).json({ error: "Missing required fields." });
     }
+    const badPassword = passwordProblem(password);
+    if (badPassword) return res.status(400).json({ error: badPassword });
 
     const pool = await db.getPool();
 
@@ -396,6 +403,33 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
   }
 });
 
+// Accounts made by an admin: the link in their email opens /confirm-email, which calls this.
+router.get("/confirm-email", async (req, res) => {
+  try {
+    if (!(await confirmEmail(await db.getPool(), req.query.token))) {
+      return res.status(400).json({ error: "This link is not valid or has expired. Sign in and we will send you a new one." });
+    }
+    return res.json({ message: "Email confirmed. You can now log in." });
+  } catch (err) {
+    console.error("[Confirm email]", err);
+    return res.status(500).json({ error: "We could not confirm your email. Please try again." });
+  }
+});
+
+/** A new confirmation link for someone who knows the password; at most one a minute for each account. */
+async function sendNewConfirmEmail(user) {
+  const { totalHits } = await confirmEmails.increment(user.email);
+  if (totalHits > 1) return true;
+  try {
+    await sendConfirmEmail({ userId: user.id, email: user.email, name: user.full_name });
+    return true;
+  } catch (error) {
+    await confirmEmails.resetKey(user.email);
+    console.error("[AUTH LOGIN] Confirmation email failed:", error?.message || error);
+    return false;
+  }
+}
+
 // 3. Login
 const SIGN_IN_FAILED = "Invalid email or password. If you signed up with Google, use Continue with Google.";
 
@@ -450,7 +484,13 @@ router.post('/login', loginThrottle({ scope: "user", account: emailFromBody }), 
 
     if (!user.is_verified) {
       console.warn(`[AUTH LOGIN] User not verified: ${maskEmail(normalizedEmail)} from ${clientIp}`);
-      return res.status(403).json({ error: "Account not verified." });
+      const sent = await sendNewConfirmEmail(user);
+      return res.status(403).json({
+        code: "EMAIL_NOT_CONFIRMED",
+        error: sent
+          ? "Confirm your email first. We sent a link to your inbox: open it, then log in here."
+          : "Confirm your email first. We could not send the link right now. Please try again in a few minutes.",
+      });
     }
 
     const token = signUserToken(user.id, user.email, user.auth_version || 0);
@@ -484,32 +524,15 @@ router.post('/phone-login', (req, res) => {
 router.put('/:id', verifyUser, async (req, res) => {
   try {
     const userId = req.params.id;
-    const { name, phone, birthday, gender } = req.body;
-
     // Security check: Ensure token user matches param user (or is admin - omitted for now)
     if (String(req.user.userId || req.user.id) !== String(userId)) {
       return res.status(403).json({ error: "Forbidden: Cannot update other users." });
     }
 
-    const updates = [];
-    const values = [];
-
-    if (name) {
-      updates.push("full_name = ?");
-      values.push(name);
-    }
-    if (phone !== undefined) {
-      updates.push("phone = ?");
-      values.push(phone);
-    }
-    if (birthday !== undefined) {
-      updates.push("birthday = ?");
-      values.push(birthday);
-    }
-    if (gender !== undefined) {
-      updates.push("gender = ?");
-      values.push(gender);
-    }
+    const { changes, problem } = readProfileChanges(req.body);
+    if (problem) return res.status(400).json(problem);
+    const updates = Object.keys(changes).map((column) => `${column} = ?`);
+    const values = Object.values(changes);
 
     if (updates.length === 0) {
       return res.status(400).json({ error: "No fields to update." });
@@ -620,29 +643,30 @@ router.post('/reviews', verifyUser, async (req, res) => {
     if (!Number.isFinite(normalizedRating) || normalizedRating < 1 || normalizedRating > 5) {
       return res.status(400).json({ error: "Rating must be between 1 and 5." });
     }
-    if (normalizedRequestId !== null && (!isRecordId(normalizedRequestId))) {
+    if (normalizedRequestId === null) {
+      return res.status(400).json({ error: "Choose the booking you want to review." });
+    }
+    if (!isRecordId(normalizedRequestId)) {
       return res.status(400).json({ error: "Invalid request id." });
     }
 
     const pool = await db.getPool();
-    if (normalizedRequestId !== null) {
-      const [requestRows] = await pool.query(
-        "SELECT id, user_id, technician_id, status FROM service_requests WHERE id = ? LIMIT 1",
-        [normalizedRequestId]
-      );
-      if (requestRows.length === 0) {
-        return res.status(404).json({ error: "Service request not found." });
-      }
-      const request = requestRows[0];
-      if (String(request.user_id) !== String(authUserId)) {
-        return res.status(403).json({ error: "You can only review your own request." });
-      }
-      if (String(request.technician_id) !== String(normalizedTechnicianId)) {
-        return res.status(400).json({ error: "Technician mismatch for this request." });
-      }
-      if (!['completed', 'paid'].includes(String(request.status || '').toLowerCase())) {
-        return res.status(400).json({ error: "Review allowed only after completion/payment." });
-      }
+    const [requestRows] = await pool.query(
+      "SELECT id, user_id, technician_id, status FROM service_requests WHERE id = ? LIMIT 1",
+      [normalizedRequestId]
+    );
+    if (requestRows.length === 0) {
+      return res.status(404).json({ error: "Service request not found." });
+    }
+    const request = requestRows[0];
+    if (String(request.user_id) !== String(authUserId)) {
+      return res.status(403).json({ error: "You can only review your own request." });
+    }
+    if (String(request.technician_id) !== String(normalizedTechnicianId)) {
+      return res.status(400).json({ error: "Technician mismatch for this request." });
+    }
+    if (!['completed', 'paid'].includes(String(request.status || '').toLowerCase())) {
+      return res.status(400).json({ error: "Review allowed only after completion/payment." });
     }
 
     const [existing] = await pool.query(
@@ -661,9 +685,10 @@ router.post('/reviews', verifyUser, async (req, res) => {
       [authUserId, normalizedTechnicianId, normalizedRating, comment || '', normalizedRequestId]
     );
 
-    // Update technician average rating
-    const [rows] = await pool.query("SELECT AVG(rating) as avg_rating FROM reviews WHERE technician_id = ?", [normalizedTechnicianId]);
-    const avg = rows[0]?.avg_rating || 0;
+    // Update technician average rating. Old reviews that name no booking could come from anyone, so
+    // they are left out. MySQL sends an average as text.
+    const [rows] = await pool.query("SELECT AVG(rating) as avg_rating FROM reviews WHERE technician_id = ? AND service_request_id IS NOT NULL", [normalizedTechnicianId]);
+    const avg = Number(rows[0]?.avg_rating) || 0;
 
     await pool.execute("UPDATE technicians SET rating = ? WHERE id = ?", [avg.toFixed(1), normalizedTechnicianId]);
 
@@ -691,6 +716,10 @@ router.post('/reviews', verifyUser, async (req, res) => {
     });
 
   } catch (err) {
+    // Two taps at the same moment: both passed the check above, the database kept one.
+    if (err?.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ error: "Review already submitted for this request." });
+    }
     console.error("Submit review error:", err);
     res.status(500).json({ error: "Failed to submit review" });
   }

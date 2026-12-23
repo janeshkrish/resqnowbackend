@@ -3,36 +3,10 @@ import { getPool } from "../db.js";
 import { requireAdminExtendedAccess } from "../middleware/adminExtendedAccess.js";
 import { adminExtendedAuditLogger } from "../middleware/adminExtendedAuditLogger.js";
 import { ensureAdminExtendedSchema } from "../services/adminExtendedSchema.js";
+import { buildDailySeries } from "../controllers/analyticsController.js";
+import { istDaySql, istDayStartSql, istHourSql } from "../services/istTime.js";
 
 const router = Router();
-
-function adminExtendedFormatDayKey(dateValue) {
-  const date = new Date(dateValue);
-  if (Number.isNaN(date.getTime())) return null;
-  return date.toISOString().slice(0, 10);
-}
-
-function adminExtendedBuildDailySeries(rows, daysBack) {
-  const map = new Map();
-  for (const row of rows) {
-    const dayKey = adminExtendedFormatDayKey(row.day);
-    if (!dayKey) continue;
-    map.set(dayKey, Number(row.request_count || 0));
-  }
-
-  const result = [];
-  for (let index = daysBack - 1; index >= 0; index -= 1) {
-    const day = new Date();
-    day.setHours(0, 0, 0, 0);
-    day.setDate(day.getDate() - index);
-    const dayKey = day.toISOString().slice(0, 10);
-    result.push({
-      day: dayKey,
-      requestCount: map.get(dayKey) || 0,
-    });
-  }
-  return result;
-}
 
 router.use(requireAdminExtendedAccess);
 router.use(async (_req, res, next) => {
@@ -60,17 +34,16 @@ router.get("/analytics/pilot", async (req, res) => {
       [utilizationRows],
     ] = await Promise.all([
       pool.query(
-        `SELECT DATE(created_at) AS day, COUNT(*) AS request_count
+        `SELECT ${istDaySql("created_at")} AS day, COUNT(*) AS request_count
          FROM service_requests
-         WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-         GROUP BY DATE(created_at)
-         ORDER BY DATE(created_at) ASC`,
-        [daysBack - 1]
+         WHERE created_at >= ${istDayStartSql(daysBack - 1)}
+         GROUP BY day
+         ORDER BY day ASC`
       ),
       pool.query(
-        `SELECT HOUR(created_at) AS hour_of_day, COUNT(*) AS request_count
+        `SELECT ${istHourSql("created_at")} AS hour_of_day, COUNT(*) AS request_count
          FROM service_requests
-         GROUP BY HOUR(created_at)
+         GROUP BY hour_of_day
          ORDER BY request_count DESC, hour_of_day ASC
          LIMIT ?`,
         [peakLimit]
@@ -96,7 +69,7 @@ router.get("/analytics/pilot", async (req, res) => {
       ),
     ]);
 
-    const requestsPerDay = adminExtendedBuildDailySeries(requestsPerDayRows, daysBack);
+    const requestsPerDay = buildDailySeries(requestsPerDayRows, daysBack);
     const peakHours = peakHoursRows.map((row) => ({
       hourOfDay: Number(row.hour_of_day || 0),
       requestCount: Number(row.request_count || 0),

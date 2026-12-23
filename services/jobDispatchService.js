@@ -20,6 +20,7 @@ import { buildDispatchPricingSnapshot, readDispatchPricingSnapshot, customerPric
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport, loadChargingServiceProfiles } from "./vehicleServiceCompatibility.js";
 import { parseServicePoint } from "../utils/coordinates.js";
 import { technicianRangeKm } from "./technicianRange.js";
+import { nearbyTechnicianSql } from "./technicianSearch.js";
 
 
 /**
@@ -214,8 +215,7 @@ export const jobDispatchService = {
      */
     async findTopTechnicians(jobRequest, radiusKm = null, { pool: suppliedPool, routeProvider = getRoute, throwOnError = false,
         onlyTechnicianId = null, exclude = null } = {}) {
-        console.log(`[Dispatch] Finding technicians for Job #${jobRequest.id} (Radius: ${radiusKm}km)`);
-        const { userLat, userLng } = this.buildRequestCriteria(jobRequest, radiusKm);
+        const { userLat, userLng, globalRadius: maxKm } = this.buildRequestCriteria(jobRequest, radiusKm);
 
         if (!Number.isFinite(userLat) || !Number.isFinite(userLng)) {
             console.error("[Dispatch] Invalid job location");
@@ -227,9 +227,11 @@ export const jobDispatchService = {
             const pool = suppliedPool || await db.getPool();
             // onlyTechnicianId / exclude: a technician joining a running round (#45) is matched by the
             // same rules, without routing everyone already asked.
+            // Only free technicians whose own range reaches the job are read; the rules below still decide.
+            const near = nearbyTechnicianSql({ lat: userLat, lng: userLng }, { maxKm, freeOnly: true });
             let [rows] = onlyTechnicianId
                 ? await pool.query("SELECT * FROM technicians WHERE id = ?", [onlyTechnicianId])
-                : await pool.query("SELECT * FROM technicians");
+                : await pool.query(`SELECT * FROM technicians WHERE ${near.where}`, near.values);
             if (exclude?.size) rows = rows.filter((row) => !exclude.has(String(row.id)));
             rows = await loadChargingServiceProfiles(pool, jobRequest, rows);
             if (isTowingServiceType(jobRequest.service_type)) rows = await loadTechnicianFleetVehicles(pool, rows);
@@ -241,23 +243,16 @@ export const jobDispatchService = {
                 return [];
             }
             let candidates = rows
-                .map((row) => {
-                    const evalRow = analysis.find((a) => String(a.technicianId) === String(row.id));
-                    return { ...row, evaluation: evalRow };
-                })
+                .map((row, index) => ({ ...row, evaluation: analysis[index] }))
                 .filter((row) => row.evaluation?.eligible)
                 .map((row) => ({
                     ...row,
                     haversineDist: Number(row.evaluation?.distanceKm || 0)
                 }));
 
-            console.log(`[Dispatch] Found ${candidates.length} candidates within ${radiusKm}km.`);
-            if (candidates.length === 0) {
-                console.log("[Dispatch] No candidates found. Dumping technician summary for debug:");
-                rows.forEach(r => console.log(`- ${r.name} (${r.service_type}) @ ${r.latitude},${r.longitude}`));
-                console.log("[Dispatch] Rejection summary:", reasonCounts);
-                return [];
-            }
+            console.log(`[Dispatch] Request #${jobRequest.id}: ${candidates.length} of ${rows.length} free technician(s) nearby can take it.` +
+                (candidates.length ? "" : ` Reasons: ${JSON.stringify(reasonCounts)}`));
+            if (candidates.length === 0) return [];
 
             // 3. ETA scoring
             // Use fallback ETA for everyone; enrich top N with the shared OSM route service.

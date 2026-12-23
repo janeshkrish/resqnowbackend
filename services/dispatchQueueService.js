@@ -13,7 +13,8 @@ export const DISPATCH_QUEUE_NAME = "job-dispatch-queue";
 const NEW_JOB_EVENT = "new-job";
 const DISPATCH_TIMEOUT_EVENT = "dispatch-timeout";
 
-const DISPATCH_WORKER_CONCURRENCY = Math.max(1, Number(process.env.DISPATCH_WORKER_CONCURRENCY || 8));
+// Mostly waiting for the database and the route service, so many bookings can be handled together.
+const DISPATCH_WORKER_CONCURRENCY = Math.max(1, Number(process.env.DISPATCH_WORKER_CONCURRENCY || 16));
 // 25 s: long enough to stop or take out the phone. A technician who taps Reject doesn't use it up.
 const DISPATCH_OFFER_TIMEOUT_MS = Math.max(1000, Number(process.env.DISPATCH_OFFER_TIMEOUT_MS || 25000));
 const DISPATCH_RETRY_DELAY_MS = Math.max(500, Number(process.env.DISPATCH_RETRY_DELAY_MS || 1500));
@@ -613,6 +614,12 @@ export async function retryExhaustedDispatch({ pool, requestId, userId, deliver 
   return { ok: true };
 }
 
+/**
+ * With nobody nearby, look again soon at first and then less often: 1.5 s, later up to 9 s. Each
+ * longer wait uses up as many tries as it lasts, so the customer is told at the same moment as before.
+ */
+export const noCandidateWait = (retryCount) => Math.min(6, 1 + Math.floor(Math.max(0, retryCount) / 4));
+
 export async function processNewDispatchJob(data, options = {}) {
   const payload = buildQueuePayload(data);
   const jobId = payload.jobId;
@@ -688,18 +695,19 @@ export async function processNewDispatchJob(data, options = {}) {
   if (fresh.length === 0) {
     const shouldResetAttempts = (candidates || []).length > 0 && attemptedSet.size >= (candidates || []).length;
     const nextAttempted = shouldResetAttempts ? [] : Array.from(attemptedSet);
+    const wait = noCandidateWait(payload.retryCount);
 
     await (options.requeue || requeueJob)(
       {
         ...payload,
         attemptedTechnicianIds: nextAttempted,
-        retryCount: payload.retryCount + 1,
+        retryCount: payload.retryCount + wait,
         source: "no_candidate_retry",
       },
-      DISPATCH_RETRY_DELAY_MS
+      DISPATCH_RETRY_DELAY_MS * wait
     );
     console.warn(
-      `[Dispatch Queue] No eligible technician for requestId=${jobId}. Requeued retryCount=${payload.retryCount + 1}`
+      `[Dispatch Queue] No eligible technician for requestId=${jobId}. Requeued retryCount=${payload.retryCount + wait}`
     );
     return { queued: true, reason: "no_available_candidate" };
   }

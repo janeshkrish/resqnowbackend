@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { compactPaymentReceipt } from '../utils/paymentReference.js';
 import { describeGatewayError, isGatewayError } from './razorpayGateway.js';
+import { settleCoveredDues } from './technicianDues.js';
 
 const failure = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
 const positiveInteger = value => (typeof value === 'number' || typeof value === 'string') &&
@@ -15,7 +16,8 @@ function registrationIsCompleted(technician) {
   return status === 'completed';
 }
 
-// Separate from service-request accounting: these orders buy account entitlements.
+// Separate from service-request accounting: these orders buy account entitlements, or pay a
+// technician's platform dues.
 export function createAccountPaymentService({ pool, gateway, keySecret }) {
   async function lookup(orderId, connection = pool, lock = false) {
     const [rows] = await connection.query(
@@ -26,7 +28,7 @@ export function createAccountPaymentService({ pool, gateway, keySecret }) {
   function checkBinding(row, { purpose, ownerId, planCode }) {
     const validOwner = purpose === 'subscription'
       ? row?.user_id === ownerId && row?.technician_id == null && row?.plan_code === planCode
-      : purpose === 'registration' && row?.technician_id === ownerId && row?.user_id == null && row?.plan_code == null;
+      : ['registration', 'dues'].includes(purpose) && row?.technician_id === ownerId && row?.user_id == null && row?.plan_code == null;
     if (!row || row.purpose !== purpose || !validOwner) {
       throw failure(409, 'PAYMENT_BINDING_MISMATCH', 'Payment does not match this account, purpose or plan.');
     }
@@ -92,17 +94,22 @@ export function createAccountPaymentService({ pool, gateway, keySecret }) {
         return { success: true, duplicate: true };
       }
       const subscription = locked.purpose === 'subscription';
+      const registration = locked.purpose === 'registration';
       const [owners] = await connection.query(
         `SELECT id${subscription ? '' : ', registration_payment_status'} FROM ${subscription ? 'users' : 'technicians'} WHERE id = ? FOR UPDATE`, [input.ownerId]);
       if (!owners.length) throw failure(409, 'PAYMENT_OWNER_MISSING', 'Payment account no longer exists.');
       // Different pending orders also serialize on the technician. Record their
       // valid captures, but only the first can complete the registration account.
-      const registrationAlreadyPaid = !subscription && registrationIsCompleted(owners[0]);
+      const registrationAlreadyPaid = registration && registrationIsCompleted(owners[0]);
       await connection.execute(
         "UPDATE account_payment_orders SET razorpay_payment_id = ?, status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?",
         [input.paymentId, locked.id]);
       if (subscription) {
         await connection.execute('UPDATE users SET subscription = ? WHERE id = ?', [locked.plan_code, locked.user_id]);
+      } else if (!registration) {
+        const settled = await settleCoveredDues(connection, { technicianId: locked.technician_id, covers: locked.covered_items });
+        // Two checkouts for the same dues, both paid: the money is recorded, a person decides the refund.
+        if (!settled) console.warn(`[Payments] dues payment ${input.paymentId} covered dues that were already settled; check for a refund.`);
       } else if (!registrationAlreadyPaid) {
         // Payment completion must not reset approval, availability or a current job.
         const [transition] = await connection.execute(
@@ -126,23 +133,24 @@ export function createAccountPaymentService({ pool, gateway, keySecret }) {
   }
 
   return {
-    async createOrder({ purpose, ownerId, planCode = null, amountPaise, currency }) {
-      if (!['registration', 'subscription'].includes(purpose) || !ownerId ||
+    async createOrder({ purpose, ownerId, planCode = null, amountPaise, currency, covers = null }) {
+      if (!['registration', 'subscription', 'dues'].includes(purpose) || !ownerId || (purpose === 'dues') !== (covers != null) ||
         (purpose === 'subscription' && (typeof planCode !== 'string' || !planCode || planCode.length > 50)) ||
-        (purpose === 'registration' && planCode != null) || !positiveInteger(amountPaise) || !/^[A-Z]{3}$/.test(currency)) {
+        (purpose !== 'subscription' && planCode != null) || !positiveInteger(amountPaise) || !/^[A-Z]{3}$/.test(currency)) {
         throw failure(400, 'INVALID_PAYMENT_ORDER', 'Invalid account payment order.');
       }
       const subscription = purpose === 'subscription';
+      const registration = purpose === 'registration';
       const [owners] = await pool.query(`SELECT id, ${subscription ? 'subscription' : 'registration_payment_status'} FROM ${subscription ? 'users' : 'technicians'} WHERE id = ?`, [ownerId]);
       if (!owners.length) throw failure(404, 'PAYMENT_OWNER_MISSING', 'Payment account not found.');
-      if (!subscription && registrationIsCompleted(owners[0])) {
+      if (registration && registrationIsCompleted(owners[0])) {
         throw failure(409, 'REGISTRATION_ALREADY_PAID', 'Registration has already been paid.');
       }
       const notes = subscription ? { type: purpose, userId: ownerId, planId: planCode }
         : { type: purpose, technicianId: ownerId };
       let order;
       try {
-        order = await gateway.orders.create({ amount: Number(amountPaise), currency, notes,
+        order = await gateway.orders.create({ amount: Number(amountPaise), currency, notes, ...(purpose === 'dues' ? { payment_capture: 1 } : {}),
           receipt: compactPaymentReceipt(`${purpose}_${ownerId}_${crypto.randomUUID()}`) });
       } catch (error) {
         // Razorpay's reason goes to the log (it was dropped before); the app gets a clear message.
@@ -161,14 +169,15 @@ export function createAccountPaymentService({ pool, gateway, keySecret }) {
         const [currentOwners] = await connection.query(
           `SELECT id, ${subscription ? 'subscription' : 'registration_payment_status'} FROM ${subscription ? 'users' : 'technicians'} WHERE id = ? FOR UPDATE`, [ownerId]);
         if (!currentOwners.length) throw failure(404, 'PAYMENT_OWNER_MISSING', 'Payment account not found.');
-        if (!subscription && registrationIsCompleted(currentOwners[0])) {
+        if (registration && registrationIsCompleted(currentOwners[0])) {
           throw failure(409, 'REGISTRATION_ALREADY_PAID', 'Registration has already been paid.');
         }
         await connection.execute(`INSERT INTO account_payment_orders
-          (purpose, user_id, technician_id, plan_code, amount_paise, currency, razorpay_order_id, status)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [purpose, subscription ? ownerId : null, subscription ? null : ownerId, planCode, Number(amountPaise), currency, order.id, 'created']);
-        if (!subscription) {
+          (purpose, user_id, technician_id, plan_code, amount_paise, currency, razorpay_order_id, status${covers ? ', covered_items' : ''})
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?${covers ? ', ?' : ''})`,
+        [purpose, subscription ? ownerId : null, subscription ? null : ownerId, planCode, Number(amountPaise), currency, order.id, 'created',
+          ...(covers ? [JSON.stringify(covers)] : [])]);
+        if (registration) {
           await connection.execute(
             "UPDATE technicians SET registration_order_id = ?, registration_payment_status = 'processing' WHERE id = ?",
             [order.id, ownerId]);

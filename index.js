@@ -2,7 +2,7 @@ import "./loadEnv.js";
 import 'dotenv/config';
 import express from "express";
 import cors from "cors";
-import rateLimit from "express-rate-limit";
+import compression from "compression";
 import { createServer } from "http";
 import path from "path";
 
@@ -16,6 +16,7 @@ import { createAppAnalyticsRouter } from './routes/appAnalytics.js';
 import { createPublicPageVisitsRouter, createAdminPageVisitsRouter } from './routes/pageVisits.js';
 import { startPageVisitMaintenance } from './services/pageVisitService.js';
 import { startRateLimitMaintenance } from './services/rateLimitMaintenance.js';
+import { startLocationHistoryMaintenance } from './services/locationHistoryMaintenance.js';
 import { startRefundFollowUp } from './services/marketplaceRefundService.js';
 import { fileOwnershipGuard, startFileOwnerMaintenance } from './services/uploadOwnership.js';
 import { appAnalyticsEnabled, appAnalyticsService, startAppAnalyticsMaintenance } from './services/appAnalyticsService.js';
@@ -47,7 +48,11 @@ import {
   buildCorsOptions,
   getFrontendUrl,
   getGoogleCallbackUrl,
+  OriginNotAllowed,
 } from "./config/network.js";
+import { securityHeaders } from "./middleware/securityHeaders.js";
+import { limiter } from "./middleware/limiter.js";
+import { refuseWhenBusy } from "./middleware/busyDatabase.js";
 import { validateEnvironmentOrThrow, logEnvironmentSummary } from "./config/envValidation.js";
 import { socketService } from "./services/socket.js";
 import { notificationService } from "./services/notificationService.js";
@@ -240,10 +245,15 @@ async function bootstrapDatabase() {
 function createApp() {
   const app = express();
   app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
 
   const corsOptions = buildCorsOptions();
   app.use(cors(corsOptions));
   app.options("*", cors(corsOptions));
+
+  // Replies are sent compressed (LOAD-016). Not the admin's live events: compressing would hold them back.
+  app.use(compression({ filter: (req, res) => !/event-stream/i.test(String(res.getHeader("Content-Type"))) && compression.filter(req, res) }));
 
   // Uploaded files open only through signed links; every JSON response signs the
   // links it carries (services/uploadLinks.js, launch checklist #4).
@@ -251,6 +261,7 @@ function createApp() {
 
   // No route (including webhooks and uploads) may run against a partial transfer.
   app.use(databaseReadiness(dbState));
+  app.use(refuseWhenBusy());
   mountCredentialSessions(app);
 
   // Razorpay webhook must receive the untouched raw body for signature verification.
@@ -261,6 +272,7 @@ function createApp() {
   app.use('/api/page-visits', createPublicPageVisitsRouter());
   startPageVisitMaintenance();
   startRateLimitMaintenance();
+  startLocationHistoryMaintenance();
   startVoiceLearningMaintenance();
   app.use(express.json({ limit: "2mb" }));
   app.use(express.urlencoded({ extended: true }));
@@ -270,25 +282,18 @@ function createApp() {
   // Logs, and shows in /ready, whether Razorpay accepts the payment keys (live or test).
   startRazorpayCredentialCheck();
 
-  const otpLimiter = rateLimit({
-    windowMs: 5 * 60 * 1000,
-    max: 5,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: {
-      success: false,
-      message: "Too many OTP requests. Try again later",
-    },
-    handler: (req, res) => {
-      return res.status(429).json({
-        success: false,
-        message: "Too many OTP requests. Try again later"
-      });
-    },
-  });
+  // Each person has their own limit (LOAD-006). A mobile company gives many customers one internet
+  // address, so the limit for an address is much higher and only stops a flood.
+  const tooManyCodes = { success: false, message: "Too many OTP requests. Try again later", error: "Too many OTP requests. Try again later" };
+  const otpLimiters = [
+    limiter({ name: "otp-address", windowMs: 5 * 60 * 1000, max: Number(process.env.OTP_LIMIT_PER_ADDRESS || 100), message: tooManyCodes }),
+    limiter({
+      name: "otp-email", windowMs: 5 * 60 * 1000, max: 5, message: tooManyCodes,
+      keyGenerator: (req) => String(req.body?.email || "").trim().toLowerCase() || `address:${req.ip}`,
+    }),
+  ];
 
-  app.use("/api/users/send-otp", otpLimiter);
-  app.use("/api/users/send-otp-debug", otpLimiter);
+  app.use(["/api/users/send-otp", "/api/users/send-otp-debug"], otpLimiters);
 
   app.use((err, _req, res, next) => {
     if (err && err.type === "entity.parse.failed") {
@@ -389,6 +394,9 @@ function createApp() {
   });
 
   app.use((err, _req, res, _next) => {
+    if (err instanceof OriginNotAllowed) return res.status(403).json({ error: "This website may not use the ResQNow API." });
+    // The body was larger than allowed, or cut off: the sender's mistake, not ours.
+    if (err?.expose && err.status >= 400 && err.status < 500) return res.status(err.status).json({ error: "The request could not be read." });
     console.error("[UNHANDLED ROUTE ERROR]", err?.stack || err);
     if (res.headersSent) return;
     res.status(500).json({ error: "Internal server error" });

@@ -7,7 +7,7 @@ export const MAX_TECHNICIAN_RANGE_KM = 200;
 
 export function technicianRangeKm(technician) {
   const range = Number(technician?.service_area_range);
-  return Number.isFinite(range) && range > 0 ? range : DEFAULT_TECHNICIAN_RANGE_KM;
+  return Number.isFinite(range) && range > 0 ? Math.min(range, MAX_TECHNICIAN_RANGE_KM) : DEFAULT_TECHNICIAN_RANGE_KM;
 }
 
 /** A range a technician may save: whole or decimal km within the limits, else null. */

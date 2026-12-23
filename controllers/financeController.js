@@ -1,6 +1,9 @@
 import { adminActorId } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
+import { socketService } from "../services/socket.js";
+import { istDayStartSql } from "../services/istTime.js";
+import { csvCell as csvEscape } from "../utils/csv.js";
 import { buildPagination, likeFilter, toNumber, toPositiveInt } from "./utils.js";
 import {
   createTechnicianWalletPayout,
@@ -60,15 +63,6 @@ function safeJsonParse(value, fallback = null) {
   } catch {
     return fallback;
   }
-}
-
-function csvEscape(value) {
-  if (value == null) return "";
-  const str = String(value);
-  if (str.includes('"') || str.includes(",") || str.includes("\n")) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
 }
 
 function buildCsv(rows) {
@@ -173,7 +167,7 @@ export async function getFinanceSummary(_req, res) {
            END,
            ''
          )) = 'completed'
-           AND DATE(p.created_at) = CURDATE()`
+           AND p.created_at >= ${istDayStartSql()}`
       ),
       pool.query(
         `SELECT COUNT(*) AS count
@@ -379,14 +373,18 @@ export async function markTechnicianPaymentCompleted(req, res) {
         ).trim() || `payment-payout:${transactionId}`,
     });
 
-    req.io?.emit?.("admin:payment_update", {
+    socketService.notifyAdmins("admin:payment_update", {
       transactionId,
       paymentToTechnicianStatus: PAYMENT_TO_TECHNICIAN_STATUS.completed,
       at: new Date().toISOString(),
     });
-    req.io?.emit?.("admin:payout_update", {
+    socketService.notifyAdmins("admin:payout_update", {
       payoutId: result.payoutId || null,
       transactionId,
+      at: new Date().toISOString(),
+    });
+    socketService.tellTechnician(result.technicianId, "technician:financials_update", {
+      technicianId: result.technicianId || null,
       at: new Date().toISOString(),
     });
 
@@ -460,10 +458,14 @@ export async function startWithdrawalProcessing(req, res) {
       notes: String(req.body?.notes || "").trim(),
     });
 
-    req.io?.emit?.("admin:payout_update", {
+    socketService.notifyAdmins("admin:payout_update", {
       withdrawalRequestId,
       payoutId: result.request?.payoutId || null,
       status: result.request?.status || "processing",
+      at: new Date().toISOString(),
+    });
+    socketService.tellTechnician(result.request?.technicianId, "technician:financials_update", {
+      technicianId: result.request?.technicianId || null,
       at: new Date().toISOString(),
     });
 
@@ -495,13 +497,17 @@ export async function rejectWithdrawal(req, res) {
       notes: String(req.body?.notes || "").trim(),
     });
 
-    req.io?.emit?.("admin:payout_update", {
+    socketService.notifyAdmins("admin:payout_update", {
       withdrawalRequestId,
       payoutId: result.request?.payoutId || null,
       status: result.request?.status || "rejected",
       at: new Date().toISOString(),
     });
-    req.io?.emit?.("admin:payment_update", {
+    socketService.tellTechnician(result.request?.technicianId, "technician:financials_update", {
+      technicianId: result.request?.technicianId || null,
+      at: new Date().toISOString(),
+    });
+    socketService.notifyAdmins("admin:payment_update", {
       technicianId: result.request?.technicianId || null,
       at: new Date().toISOString(),
     });
@@ -535,17 +541,17 @@ export async function markWithdrawalPaid(req, res) {
       notes: String(req.body?.notes || "").trim(),
     });
 
-    req.io?.emit?.("admin:payout_update", {
+    socketService.notifyAdmins("admin:payout_update", {
       withdrawalRequestId,
       payoutId: result.request?.payoutId || null,
       status: result.request?.status || "paid",
       at: new Date().toISOString(),
     });
-    req.io?.emit?.("admin:payment_update", {
+    socketService.notifyAdmins("admin:payment_update", {
       technicianId: result.request?.technicianId || null,
       at: new Date().toISOString(),
     });
-    req.io?.emit?.("technician:financials_update", {
+    socketService.tellTechnician(result.request?.technicianId, "technician:financials_update", {
       technicianId: result.request?.technicianId || null,
       at: new Date().toISOString(),
     });
@@ -593,13 +599,14 @@ export async function triggerWalletPayout(req, res) {
       idempotencyKey: String(req.body?.idempotencyKey || req.headers["x-idempotency-key"] || "").trim(),
     });
 
-    req.io?.emit?.("admin:payout_update", {
+    socketService.notifyAdmins("admin:payout_update", {
       payoutId: result.payoutId || null,
       technicianId,
       amount: result.amount,
       at: new Date().toISOString(),
     });
-    req.io?.emit?.("admin:payment_update", {
+    socketService.tellTechnician(technicianId, "technician:financials_update", { technicianId, at: new Date().toISOString() });
+    socketService.notifyAdmins("admin:payment_update", {
       technicianId,
       at: new Date().toISOString(),
     });
@@ -685,7 +692,7 @@ export async function refundTransaction(req, res) {
       gatewayRefundId: String(req.body?.gatewayRefundId || "").trim(),
     });
 
-    req.io?.emit?.("admin:payment_update", {
+    socketService.notifyAdmins("admin:payment_update", {
       transactionId,
       refundStatus: result.refundStatus,
       at: new Date().toISOString(),

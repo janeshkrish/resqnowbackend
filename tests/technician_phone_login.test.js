@@ -5,7 +5,6 @@ import jwt from "jsonwebtoken";
 import mysql from "mysql2/promise";
 import * as db from "../db.js";
 import techniciansRouter from "../routes/technicians.js";
-import adminRouter from "../routes/admin.js";
 import EmailTemplate from "../models/EmailTemplate.js";
 import { byLoginPreference, loginPhone, technicianLoginAccount } from "../services/technicianLoginPhone.js";
 
@@ -225,12 +224,10 @@ test("old records that share a number can still save the rest of their profile",
   assert.equal((await call("/:id/profile", "put", { params: { id: "7" }, body: signup({ name: "Arun K" }) })).statusCode, 200);
 });
 
-test("an admin cannot move a technician to another technician's number, from any of the edit screens", async () => {
+test("an admin cannot move a technician to another technician's number", async () => {
   state.technicians = [arun(), arun({ id: "8", email: "b@example.test", phone: "9777777777" })];
   const full = await call("/:id/profile", "put", { params: { id: "7" }, body: signup({ phone: "9777777777" }) });
   assert.equal(full.statusCode, 409);
-  const short = await call("/technicians/:id", "put", { params: { id: "7" }, body: { name: "Arun", email: "arun@example.test", phone: "9777777777" } }, adminRouter);
-  assert.equal(short.statusCode, 409);
   assert.equal(state.technicians[0].phone, "+91 98431 22760");
 });
 

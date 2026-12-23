@@ -1,5 +1,5 @@
 import { Server } from "socket.io";
-import jwt from "jsonwebtoken";
+import { verifyLoginToken } from "./loginToken.js";
 import { isOriginAllowed } from "../config/network.js";
 import { getPool } from "../db.js";
 import { notificationService } from "./notificationService.js";
@@ -8,12 +8,6 @@ import { validateCredentialSession } from './credentialSessions.js';
 import { signSocketPayloads } from './uploadLinks.js';
 
 export const ADMIN_ROOM = 'admins';
-
-function getJwtSecret() {
-  const secret = String(process.env.JWT_SECRET || '').trim();
-  if (!secret) throw new SocketAuthError('JWT_SECRET is not configured.');
-  return secret;
-}
 
 function resolveSocketToken(handshake = {}) {
   const authToken = handshake?.auth?.token;
@@ -35,10 +29,9 @@ export function authenticateSocketToken(token) {
   if (!token || typeof token !== 'string') throw new SocketAuthError();
 
   try {
-    const payload = jwt.verify(token, getJwtSecret());
-    const role = String(payload?.role || payload?.type || 'user').trim().toLowerCase();
+    const { payload, role } = verifyLoginToken(token);
     const id = payload?.id ?? payload?.userId ?? payload?.technicianId ?? payload?.email;
-    if (!id || !['user', 'technician', 'admin'].includes(role)) throw new SocketAuthError();
+    if (!id) throw new SocketAuthError();
     // A temporary-password login cannot receive jobs: it may only choose a new password.
     if (payload?.pwc) throw new SocketAuthError();
     return {
@@ -95,7 +88,9 @@ export class SocketService {
     onTrackingAccepted = null,
     isReady = () => true,
     validateSession = validateCredentialSession,
-    sessionCheckIntervalMs = 5000,
+    // Access that is taken away closes the connection at once (revokeSessions); this check is the safety net,
+    // so an app that is only open costs one small query a minute (LOAD-009).
+    sessionCheckIntervalMs = 60_000,
   } = {}) {
     this.accessControl = accessControl;
     this.trackingIngestion = trackingIngestion;
@@ -133,7 +128,11 @@ export class SocketService {
       socket.join(`session_${identity.role}_${identity.id}`);
       const checkSession = async () => {
         try { await validateSession(identity); return true; }
-        catch { socket.disconnect(true); return false; }
+        catch (error) {
+          // A database that is busy for a moment must not disconnect everybody.
+          if (error?.statusCode !== 503) socket.disconnect(true);
+          return false;
+        }
       };
       socket.use(async (_packet, next) => {
         if (await checkSession()) next();
@@ -283,6 +282,12 @@ export class SocketService {
     });
   }
 
+  /** An event for this technician's open apps only; no push alert. */
+  tellTechnician(technicianId, event, data) {
+    if (!this.io || !technicianId) return;
+    this.io.to(`technician_${String(technicianId)}`).emit(event, data);
+  }
+
   notifyUser(userId, event, data) {
     if (!this.io || !userId) return;
     const room = `user_${String(userId)}`;
@@ -295,11 +300,6 @@ export class SocketService {
     notificationService.sendPushNotification(userId, 'user', event, data).catch(err => {
       console.error("[SocketService] Push notification error:", err);
     });
-  }
-
-  notifyAllTechnicians(event, data) {
-    if (!this.io) return;
-    this.io.emit(event, data);
   }
 
   publishTechnicianLocation(data = {}, event = "location_update") {

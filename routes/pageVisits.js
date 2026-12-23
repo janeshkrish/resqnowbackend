@@ -1,5 +1,5 @@
 import express, { Router } from 'express';
-import rateLimit from 'express-rate-limit';
+import { limiter } from "../middleware/limiter.js";
 import jwt from 'jsonwebtoken';
 import { verifyAdmin } from '../middleware/auth.js';
 import { extractClientIp } from '../utils/clientIp.js';
@@ -39,11 +39,10 @@ export function createPublicPageVisitsRouter() {
   router.use(express.json({ limit: '64kb' }));
   router.use(express.text({ type: ['text/plain', 'application/json', '*/*'], limit: '64kb' }));
 
-  const visitLimiter = rateLimit({
+  const visitLimiter = limiter({
+    name: "page-visits",
     windowMs: 60 * 1000,
     max: 200, // 200 requests per IP per minute
-    standardHeaders: true,
-    legacyHeaders: false,
     message: { error: 'Rate limit exceeded' },
   });
 

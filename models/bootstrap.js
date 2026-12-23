@@ -124,6 +124,18 @@ async function ensureVarcharColumnDefinition(poolLike, tableName, columnName, le
   );
 }
 
+/** FLOAT to DOUBLE keeps every stored value and, unlike DECIMAL, still arrives in the code as a number. */
+async function widenFloatColumn(poolLike, tableName, columnName) {
+  const metadata = await getColumnMetadata(poolLike, tableName, columnName);
+  if (String(metadata?.data_type ?? metadata?.DATA_TYPE ?? "").toLowerCase() !== "float") return;
+  try {
+    await runDdlWithRetry(poolLike, `modify ${tableName}.${columnName}`, () =>
+      poolLike.query(`ALTER TABLE ${normalizeIdentifier(tableName)} MODIFY COLUMN ${normalizeIdentifier(columnName)} DOUBLE NULL`));
+  } catch (error) {
+    console.warn(`[DB DDL] could not widen ${tableName}.${columnName}:`, error?.message || error);
+  }
+}
+
 async function ensureLargeReasonColumn(poolLike, tableName, columnName, minimumLength) {
   const metadata = await getColumnMetadata(poolLike, tableName, columnName);
   if (!metadata) return;
@@ -287,6 +299,8 @@ export async function ensureTechnicianLocationHistoryTable() {
   await addColumnIfNotExists(p, 'technician_location_history', 'accuracy_m DECIMAL(8, 2) NULL');
   await addColumnIfNotExists(p, 'technician_location_history', 'speed_mps DECIMAL(8, 3) NULL');
   await addColumnIfNotExists(p, 'technician_location_history', 'heading_degrees DECIMAL(7, 3) NULL');
+  // For the clean-up of old points (services/locationHistoryMaintenance.js).
+  await addIndexIfNotExists(p, 'technician_location_history', 'idx_tech_location_history_captured', 'captured_at');
   await addIndexIfNotExists(
     p,
     'technician_location_history',
@@ -350,6 +364,7 @@ export async function ensureEmailTemplatesTable() {
 export async function ensureReviewsTable() {
   const p = await getPool();
   await p.execute(TABLES.reviews);
+  await addUniqueIndexIfNotExists(p, 'reviews', 'uniq_reviews_service_request', 'service_request_id');
 }
 
 // Helper to add columns if they don't exist
@@ -513,6 +528,7 @@ export async function updateTechniciansTableSchema() {
   await addIndexIfNotExists(p, "technicians", "idx_technicians_is_logged_in", "is_logged_in");
   await addIndexIfNotExists(p, "technicians", "idx_technicians_last_seen_at", "last_seen_at");
   await addIndexIfNotExists(p, "technicians", "idx_technicians_login_reminder", "login_reminder_sent_at");
+  await addIndexIfNotExists(p, "technicians", "idx_technicians_nearby", "status, is_active, latitude, longitude");
 
   // New column for user phone
   await addColumnIfNotExists(p, 'users', 'phone VARCHAR(50)');
@@ -588,6 +604,14 @@ export async function ensureDeviceTokensTable() {
 export async function ensureAccountPaymentOrdersTable() {
   const p = await getPool();
   await p.execute(TABLES.account_payment_orders);
+  // Older databases: dues payments are saved here too, with the dues each one covers.
+  await addColumnIfNotExists(p, 'account_payment_orders', 'covered_items JSON NULL');
+  const [columns] = await p.query(`SELECT column_type AS column_type FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, ['account_payment_orders', 'purpose']);
+  if (columns.length && !String(columns[0].column_type).includes("'dues'")) {
+    await runDdlWithRetry(p, 'extend account_payment_orders.purpose', () => p.query(
+      "ALTER TABLE account_payment_orders MODIFY COLUMN purpose ENUM('registration', 'subscription', 'dues') NOT NULL"));
+  }
 }
 
 export async function ensureServicePaymentSettlementSchema(p) {
@@ -888,6 +912,7 @@ export async function updateServiceRequestsTableSchema() {
   await addColumnIfNotExists(p, 'service_requests', 'vehicle_type VARCHAR(100)');
   await addColumnIfNotExists(p, 'service_requests', 'description TEXT');
   await addColumnIfNotExists(p, 'service_requests', 'service_charge DECIMAL(10,2) DEFAULT 0.00');
+  await addColumnIfNotExists(p, 'service_requests', 'price DECIMAL(10,2) NULL');
   await addColumnIfNotExists(p, 'service_requests', 'applied_coupon_code VARCHAR(64)');
   await addColumnIfNotExists(p, 'service_requests', 'applied_discount_percent DECIMAL(8,6) DEFAULT 0.000000');
   await addColumnIfNotExists(p, 'service_requests', 'applied_discount_amount DECIMAL(10,2) DEFAULT 0.00');
@@ -896,8 +921,11 @@ export async function updateServiceRequestsTableSchema() {
   await addColumnIfNotExists(p, 'service_requests', 'contact_email VARCHAR(255)');
   await addColumnIfNotExists(p, 'service_requests', 'contact_phone VARCHAR(50)');
   await addColumnIfNotExists(p, 'service_requests', 'address VARCHAR(512)');
-  await addColumnIfNotExists(p, 'service_requests', 'location_lat FLOAT');
-  await addColumnIfNotExists(p, 'service_requests', 'location_lng FLOAT');
+  await addColumnIfNotExists(p, 'service_requests', 'location_lat DOUBLE');
+  await addColumnIfNotExists(p, 'service_requests', 'location_lng DOUBLE');
+  // They were FLOAT, which keeps about 6 digits: up to 7 metres off, enough for the wrong side of a highway.
+  await widenFloatColumn(p, 'service_requests', 'location_lat');
+  await widenFloatColumn(p, 'service_requests', 'location_lng');
   await addColumnIfNotExists(p, 'service_requests', 'drop_address VARCHAR(512)');
   await addColumnIfNotExists(p, 'service_requests', 'drop_latitude DECIMAL(10, 8)');
   await addColumnIfNotExists(p, 'service_requests', 'drop_longitude DECIMAL(11, 8)');

@@ -1,5 +1,6 @@
 import { getPool } from "../db.js";
 import { toPositiveInt } from "./utils.js";
+import { istDayKey, istDaySql, istDayStart, istDayStartSql, istHourSql, istMonthSql } from "../services/istTime.js";
 
 const DISTRIBUTION_COLORS = [
   "#ef4444",
@@ -12,55 +13,39 @@ const DISTRIBUTION_COLORS = [
   "#8b5cf6",
 ];
 
-function toDayKey(value) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  return date.toISOString().slice(0, 10);
-}
-
-function buildDailySeries(rows, daysBack) {
-  const countMap = new Map();
-  rows.forEach((row) => {
-    const day = toDayKey(row.day);
-    if (day) {
-      countMap.set(day, Number(row.request_count || 0));
-    }
-  });
-
+/** One entry for each day in India, also for days without a request. */
+export function buildDailySeries(rows, daysBack, now = Date.now()) {
+  const countMap = new Map(rows.map((row) => [String(row.day), Number(row.request_count || 0)]));
   const result = [];
   for (let index = daysBack - 1; index >= 0; index -= 1) {
-    const date = new Date();
-    date.setHours(0, 0, 0, 0);
-    date.setDate(date.getDate() - index);
-    const day = date.toISOString().slice(0, 10);
+    const day = istDayKey(now, index);
     result.push({ day, requestCount: countMap.get(day) || 0 });
   }
 
   return result;
 }
 
+/** The last six months in India, oldest first, as YYYY-MM. */
+function lastSixMonths(now = Date.now()) {
+  const [year, month] = istDayKey(now).split("-").map(Number);
+  return Array.from({ length: 6 }, (_, index) => new Date(Date.UTC(year, month - 6 + index, 1)).toISOString().slice(0, 7));
+}
+const monthStartSql = (monthKey, now = Date.now()) =>
+  istDayStartSql(Math.round((istDayStart(now) - istDayStart(Date.parse(`${monthKey}-01T00:00:00+05:30`))) / 86_400_000), now);
+
 function buildLastSixMonthsSeries(requestRows, technicianRows) {
   const requestMap = new Map(
-    (requestRows || []).map((row) => [row.year_month, Number(row.request_count || 0)])
+    (requestRows || []).map((row) => [row.month_key, Number(row.request_count || 0)])
   );
   const technicianMap = new Map(
-    (technicianRows || []).map((row) => [row.year_month, Number(row.technician_count || 0)])
+    (technicianRows || []).map((row) => [row.month_key, Number(row.technician_count || 0)])
   );
 
-  const output = [];
-  const now = new Date();
-  for (let i = 5; i >= 0; i -= 1) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const yearMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-    const label = d.toLocaleString("en-US", { month: "short" });
-    output.push({
-      name: label,
-      requests: requestMap.get(yearMonth) || 0,
-      technicians: technicianMap.get(yearMonth) || 0,
-    });
-  }
-
-  return output;
+  return lastSixMonths().map((monthKey) => ({
+    name: new Date(`${monthKey}-01T00:00:00Z`).toLocaleString("en-US", { month: "short", timeZone: "UTC" }),
+    requests: requestMap.get(monthKey) || 0,
+    technicians: technicianMap.get(monthKey) || 0,
+  }));
 }
 
 async function safeQuery(pool, label, sql, params = []) {
@@ -96,19 +81,18 @@ export async function getAnalytics(req, res) {
       safeQuery(
         pool,
         "requestsOverTime",
-        `SELECT DATE(created_at) AS day, COUNT(*) AS request_count
+        `SELECT ${istDaySql("created_at")} AS day, COUNT(*) AS request_count
          FROM service_requests
-         WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-         GROUP BY DATE(created_at)
-         ORDER BY DATE(created_at) ASC`,
-        [daysBack - 1]
+         WHERE created_at >= ${istDayStartSql(daysBack - 1)}
+         GROUP BY day
+         ORDER BY day ASC`
       ),
       safeQuery(
         pool,
         "peakHours",
-        `SELECT HOUR(created_at) AS hour_of_day, COUNT(*) AS request_count
+        `SELECT ${istHourSql("created_at")} AS hour_of_day, COUNT(*) AS request_count
          FROM service_requests
-         GROUP BY HOUR(created_at)
+         GROUP BY hour_of_day
          ORDER BY request_count DESC, hour_of_day ASC
          LIMIT ?`,
         [peakLimit]
@@ -164,25 +148,26 @@ export async function getAnalytics(req, res) {
       safeQuery(
         pool,
         "monthlyRequests",
-        `SELECT DATE_FORMAT(created_at, '%Y-%m') AS year_month, COUNT(*) AS request_count
+        // Not "year_month": that is a reserved word, and the query failed on every database.
+        `SELECT ${istMonthSql("created_at")} AS month_key, COUNT(*) AS request_count
          FROM service_requests
-         WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
-         GROUP BY DATE_FORMAT(created_at, '%Y-%m')
-         ORDER BY year_month ASC`
+         WHERE created_at >= ${monthStartSql(lastSixMonths()[0])}
+         GROUP BY month_key
+         ORDER BY month_key ASC`
       ),
       safeQuery(
         pool,
         "monthlyTechnicians",
-        `SELECT DATE_FORMAT(created_at, '%Y-%m') AS year_month, COUNT(*) AS technician_count
+        `SELECT ${istMonthSql("created_at")} AS month_key, COUNT(*) AS technician_count
          FROM technicians
-         WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
-         GROUP BY DATE_FORMAT(created_at, '%Y-%m')
-         ORDER BY year_month ASC`
+         WHERE created_at >= ${monthStartSql(lastSixMonths()[0])}
+         GROUP BY month_key
+         ORDER BY month_key ASC`
       ),
     ]);
 
     const requestsOverTime = (requestsOverTimeRows || []).map((row) => ({
-      date: toDayKey(row.day),
+      date: row.day,
       count: Number(row.request_count || 0),
     })).filter((row) => row.date);
 

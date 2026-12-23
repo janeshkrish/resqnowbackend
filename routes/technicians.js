@@ -1,7 +1,8 @@
 import { adminActorId } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
-import { compactPaymentReceipt } from "../utils/paymentReference.js";
-import { describeGatewayError, gatewayErrorResponse, isGatewayError } from "../services/razorpayGateway.js";
+import { gatewayErrorResponse, isGatewayError } from "../services/razorpayGateway.js";
+import { createAccountPaymentService } from "../services/accountPaymentService.js";
+import { loadPendingDues } from "../services/technicianDues.js";
 import { recordApprovalAudit, listApprovalAudit } from "../models/audit.js";
 
 import { Router } from "express";
@@ -11,7 +12,6 @@ import { passwordMatches } from "../services/passwordCheck.js";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
 import Razorpay from "razorpay";
-import crypto from "crypto";
 import { verifyTechnician, verifyTechnicianChoosingPassword, verifyAdmin, signTechnicianToken } from "../middleware/auth.js";
 import { loginThrottle } from "../services/loginThrottle.js";
 import { technicianPasswordHelp } from "../services/passwordHelpDefault.js";
@@ -28,17 +28,12 @@ import {
 import { canonicalUploadPath } from "../services/uploadLinks.js";
 import {
   canonicalizeServiceDomain,
-  canonicalizeVehicleFamily,
   normalizeSpecialties,
   normalizeVehicleTypes,
   normalizeServiceCosts,
   resolveTechnicianSignupCredentials,
 } from "../services/serviceNormalization.js";
 import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.js";
-import {
-  indexTechnicianPricingRows,
-  resolveTechnicianDisplayPrice,
-} from "../services/technicianPriceDisplay.js";
 import { getPlatformPricingConfig } from "../services/platformPricing.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing, readDispatchPricingSnapshot } from "../services/dispatchPricingService.js";
 import { ADMIN_NOTIFICATION_TYPES } from "../services/adminNotificationTypes.js";
@@ -60,7 +55,8 @@ import { isLiveTrackingStatus } from "../services/liveTrackingIngestion.js";
 import { resolveLiveTrackingDestination } from "../services/liveTrackingRouteMetrics.js";
 import { buildEtaLocationFields, isEtaTrackedStatus } from "../services/trafficEtaService.js";
 import { normalizeRouteVehicleMode } from "../services/routeService.js";
-import { toPublicNearbyTechnician } from "../services/publicTechnician.js";
+import { findNearbyTechnicians } from "../services/nearbyTechnicians.js";
+import { istDayKey, istDaySql, istDayStartSql } from "../services/istTime.js";
 import {
   markTechnicianHeartbeat,
   markTechnicianLogin,
@@ -71,8 +67,13 @@ import { technicianJoinRequests } from "../services/joinRequestsDefault.js";
 import { ensureCoverageSchema } from "../models/coverageSchema.js";
 import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
-import { getVehicleServicePolicy, evaluateVehicleServiceSupport } from '../services/vehicleServiceCompatibility.js';
 import { parseServicePoint } from "../utils/coordinates.js";
+import { limiter } from "../middleware/limiter.js";
+import { bookingAnswer, bookingPage } from "../services/bookingList.js";
+import { technicianListPage } from "../services/technicianListPage.js";
+import { textProblem } from "../utils/textInput.js";
+import { toPublicNearbyTechnician } from "../services/publicTechnician.js";
+import { isActiveJobStatus } from "../services/technicianStateService.js";
 import { joinRunningRounds } from "../services/dispatchQueueService.js";
 
 function joinNowOnDuty(technicianId) {
@@ -80,6 +81,35 @@ function joinNowOnDuty(technicianId) {
     console.error(`[Dispatch] Running rounds not joined technicianId=${technicianId}:`, error?.message || error));
 }
 import { DEFAULT_TECHNICIAN_RANGE_KM, MAX_TECHNICIAN_RANGE_KM, MIN_TECHNICIAN_RANGE_KM, parseTechnicianRangeKm } from "../services/technicianRange.js";
+
+/** Puts a technician on or off duty. Only an approved technician can go on duty; anyone can go off. */
+async function changeDuty(req, active) {
+  const pool = await db.getPool();
+  const [result] = await pool.execute(
+    `UPDATE technicians
+     SET is_active = ?,
+         is_available = CASE
+           WHEN ? = TRUE AND current_job_id IS NULL THEN TRUE
+           ELSE FALSE
+         END
+     WHERE id = ?${active ? " AND LOWER(COALESCE(status, '')) = 'approved'" : ""}`,
+    [active ? 1 : 0, active ? 1 : 0, req.technicianId]
+  );
+  // mysql2 counts matched rows, so 0 means that the account is not approved.
+  if (active && !result.affectedRows) return false;
+  // On duty: join any booking being offered right now (#45), instead of waiting for the next round.
+  if (active) joinNowOnDuty(req.technicianId);
+  void markTechnicianHeartbeat({
+    technicianId: req.technicianId,
+    source: req.get("x-client-platform") || "web",
+    metadata: { active },
+    createSessionIfMissing: false,
+  }).catch((trackingError) => {
+    console.error("[Technician status heartbeat] failed:", trackingError?.message || trackingError);
+  });
+  return true;
+}
+const NOT_APPROVED = { code: "not_approved", error: "You can go online after ResQNow approves your application." };
 
 /** Logs the real error on the server; the client gets only the plain message (#33). */
 function serverError(res, err, message) {
@@ -108,22 +138,46 @@ const razorpay = hasRazorpayConfig
 // Razorpay takes orders of ₹1 or more.
 const RAZORPAY_MIN_ORDER_PAISE = 100;
 
-/** A dues order from Razorpay, or the reason there is none, with the key the app must open checkout with. */
-async function sendDuesOrder(res, { total, currency, receipt, label }) {
-  const amount = Math.round(Number(total) * 100);
-  if (amount < RAZORPAY_MIN_ORDER_PAISE) {
-    return res.status(400).json({ code: "DUES_BELOW_MINIMUM", error: "Dues under ₹1 can't be paid online. They are added to your next dues." });
-  }
+const accountPayments = async () => createAccountPaymentService({ pool: await db.getPool(), gateway: razorpay, keySecret: RAZORPAY_KEY_SECRET });
+
+/** A saved checkout for everything this technician owes now, with the key the app must open it with. */
+async function sendDuesOrder(req, res) {
+  if (!ensureRazorpayConfigured(res)) return;
   try {
-    const order = await razorpay.orders.create({ amount, currency: currency || "INR", receipt, payment_capture: 1 });
+    const { total, covers } = await loadPendingDues(await db.getPool(), req.technicianId);
+    if (total <= 0) return res.status(400).json({ error: "No pending dues" });
+    const amountPaise = Math.round(total * 100);
+    if (amountPaise < RAZORPAY_MIN_ORDER_PAISE) {
+      return res.status(400).json({ code: "DUES_BELOW_MINIMUM", error: "Dues under ₹1 can't be paid online. They are added to your next dues." });
+    }
+    const { currency } = await getPlatformPricingConfig();
+    const order = await (await accountPayments()).createOrder({ purpose: "dues", ownerId: req.technicianId, amountPaise, currency: currency || "INR", covers });
     return res.json({ ...order, key_id: RAZORPAY_KEY_ID });
   } catch (err) {
-    console.error(`${label}: ${describeGatewayError(err)}`, isGatewayError(err) ? "" : err);
     if (isGatewayError(err)) {
       const failure = gatewayErrorResponse(err, { action: "start the dues payment" });
       return res.status(failure.status).json(failure.body);
     }
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    console.error("Pay dues order error:", err);
     return res.status(500).json({ error: "Failed to create order" });
+  }
+}
+
+/** Clears the dues a checkout covers, once, after Razorpay confirms this technician paid it. */
+async function confirmDuesPayment(req, res) {
+  if (!ensureRazorpayConfigured(res)) return;
+  try {
+    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body || {};
+    await (await accountPayments()).verifyPayment({ purpose: "dues", ownerId: req.technicianId,
+      orderId: razorpay_order_id, paymentId: razorpay_payment_id, signature: razorpay_signature });
+    const snapshot = await fetchTechnicianFinancialSnapshot(await db.getPool(), req.technicianId);
+    socketService.notifyTechnician(req.technicianId, "technician:financials_update", snapshot);
+    return res.json({ success: true, financials: snapshot });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    console.error("Pay dues verify error:", err);
+    return res.status(500).json({ error: "Failed to verify payment" });
   }
 }
 
@@ -1085,15 +1139,16 @@ router.get("/requests", verifyTechnician, async (req, res) => {
     const technicianId = req.technicianId;
     const pool = await db.getPool();
 
-    // Fetch requests assigned to this technician, include user contact details for dashboard
-    const [rows] = await pool.query(
+    // Every open job and the newest others, with the customer's contact details for the dashboard.
+    const { ids } = await bookingPage(pool, { column: "technician_id", owner: technicianId, query: { limit: req.query?.limit } });
+    const [rows] = ids.length ? await pool.query(
       `SELECT sr.*, u.full_name as user_full_name, u.phone as user_phone
        FROM service_requests sr
        LEFT JOIN users u ON sr.user_id = u.id
-       WHERE sr.technician_id = ?
-       ORDER BY sr.created_at DESC`,
-      [technicianId]
-    );
+       WHERE sr.technician_id = ? AND sr.id IN (${ids.map(() => "?").join(", ")})
+       ORDER BY sr.created_at DESC, sr.id DESC`,
+      [technicianId, ...ids]
+    ) : [[]];
 
     // Map to cleaner shape for frontend
     const mapped = await Promise.all(rows.map(async (r) => {
@@ -1117,7 +1172,7 @@ router.get("/requests", verifyTechnician, async (req, res) => {
         cancelled_at: r.cancelled_at,
         user_id: r.user_id,
         contact_name: r.contact_name || r.user_full_name || 'Not Available',
-        contact_phone: r.contact_phone || r.user_phone || null,
+        contact_phone: isActiveJobStatus(r.status) ? r.contact_phone || r.user_phone || null : null,
         description: r.description,
         location_lat: r.location_lat,
         location_lng: r.location_lng,
@@ -1181,6 +1236,21 @@ function technicianSignupColumns(body, credentials, passwordHash) {
     latitude: body.latitude || null,
     longitude: body.longitude || null,
   };
+}
+
+// Where a column's value comes from, when that is not a field of the same name.
+const COLUMN_SOURCES = {
+  email: null, password_hash: null,
+  upi_id: ["payment_details", "upi_id"], upi_name: ["payment_details", "upi_name"],
+  service_type: ["specialties"], location: ["locality", "address"], service_area_range: ["serviceAreaRange"],
+};
+
+/** An edit changes only what was sent: a missing price list must never empty the saved one. */
+function onlySentColumns(record, body) {
+  return Object.fromEntries(Object.entries(record).filter(([column]) => {
+    const sources = column in COLUMN_SOURCES ? COLUMN_SOURCES[column] : [column];
+    return !sources || sources.some((field) => body[field] !== undefined);
+  }));
 }
 
 async function syncTechnicianSignupPricing(connection, technicianId, body) {
@@ -1254,7 +1324,17 @@ async function approveTechnicianRecord(pool, id, { reason, adminEmail, adminId }
   return { approved: true };
 }
 
-router.post("/register", async (req, res) => {
+// Counts only applications that were accepted, so a typing mistake never uses one up. Mobile networks
+// share addresses between customers, so the limit is higher than one person needs.
+const signupLimiter = limiter({
+  name: "technician-signup",
+  windowMs: 60 * 60 * 1000,
+  max: Number(process.env.TECHNICIAN_SIGNUP_LIMIT_PER_HOUR || 5),
+  skipFailedRequests: true,
+  message: { error: "Too many applications were sent from this network. Please try again in an hour, or call us." },
+});
+
+router.post("/register", signupLimiter, async (req, res) => {
   let registrationConnection;
   let registrationCommitted = false;
   try {
@@ -1580,6 +1660,13 @@ router.patch("/me/profile", verifyTechnician, async (req, res) => {
       profile_photo,
       documents
     } = req.body;
+    const problem = textProblem(req.body, {
+      name: { label: "The name", max: 255 }, phone: { label: "The phone number", max: 32 }, address: { label: "The address", max: 512 },
+    });
+    if (problem) return res.status(400).json(problem);
+    if (experience !== undefined && !(Number(experience) >= 0 && Number(experience) <= 80)) {
+      return res.status(400).json({ field: "experience", error: "Enter your experience in years, from 0 to 80." });
+    }
 
     const pool = await db.getPool();
     const [existingRows] = await pool.query(
@@ -2115,38 +2202,16 @@ router.patch("/me/status", verifyTechnician, async (req, res) => {
       return res.status(400).json({ error: "Active status must be a boolean." });
     }
 
-    const pool = await db.getPool();
-    await pool.execute(
-      `UPDATE technicians
-       SET is_active = ?,
-           is_available = CASE
-             WHEN ? = TRUE AND current_job_id IS NULL THEN TRUE
-             ELSE FALSE
-           END
-       WHERE id = ?`,
-      [active, active, req.technicianId]
-    );
-
-    // On duty: join any booking being offered right now (#45), instead of waiting for the next round.
-    if (active) joinNowOnDuty(req.technicianId);
+    if (!(await changeDuty(req, active))) return res.status(403).json(NOT_APPROVED);
     // We could use socketService to handle this event if we were receiving it from client socket,
     // but here we are doing it via REST, so we can emit it to the system.
     // However, clients (technician UI) might emit 'technician:online' directly to socket too.
     // Doing it here ensures backend state is consistent for other queries.
 
     // Explicitly notify that this technician's status changed
-    socketService.broadcast("technician:status_update", {
+    socketService.notifyAdmins("technician:status_update", {
       technicianId: req.technicianId,
       active
-    });
-
-    void markTechnicianHeartbeat({
-      technicianId: req.technicianId,
-      source: req.get("x-client-platform") || "web",
-      metadata: { active },
-      createSessionIfMissing: false,
-    }).catch((trackingError) => {
-      console.error("[Technician status heartbeat] failed:", trackingError?.message || trackingError);
     });
 
     return res.json({ success: true, active });
@@ -2208,27 +2273,32 @@ router.get('/current-job', verifyTechnician, async (req, res) => {
  * GET /api/technicians/jobs/history
  * Fetch job history
  */
+// The customer's number is for the job. Once the job is over, the technician no longer gets it.
+const withoutCustomerContact = ({ idempotency_key: _key, booking_payload_hash: _hash, booking_dispatch_pending: _pending, ...row }) =>
+  (isActiveJobStatus(row.status) ? row : { ...row, contact_phone: null, contact_email: null });
+
 router.get('/jobs/history', verifyTechnician, async (req, res) => {
   try {
     const technicianId = req.technicianId;
     const pool = await db.getPool();
-    const [rows] = await pool.query(
-      "SELECT * FROM service_requests WHERE technician_id = ? ORDER BY created_at DESC",
-      [technicianId]
-    );
+    const page = await bookingPage(pool, { column: "technician_id", owner: technicianId, query: req.query });
+    const [rows] = page.ids.length ? await pool.query(
+      `SELECT * FROM service_requests WHERE technician_id = ? AND id IN (${page.ids.map(() => "?").join(", ")}) ORDER BY created_at DESC, id DESC`,
+      [technicianId, ...page.ids]
+    ) : [[]];
 
     const enrichedRows = await Promise.all(
       rows.map(async (row) => {
         const pricing = await resolveTechnicianJobPricing(row, { technicianId, connection: pool });
         return {
-          ...row,
+          ...withoutCustomerContact(row),
           ...buildTechnicianRouteFields(row),
           ...technicianJobPricingFields(row, pricing)
         };
       })
     );
 
-    res.json(enrichedRows);
+    res.json(bookingAnswer(page, enrichedRows));
   } catch (err) {
     console.error("Fetch job history error:", err);
     res.status(500).json({ error: "Failed to fetch job history" });
@@ -2254,273 +2324,48 @@ router.get('/me/dues', verifyTechnician, async (req, res) => {
  * POST /api/technicians/me/pay-dues/order
  * Create order to clear all pending dues
  */
-router.post('/me/pay-dues/order', verifyTechnician, async (req, res) => {
-  try {
-    if (!ensureRazorpayConfigured(res)) return;
-    const technicianId = req.technicianId;
-    const pool = await db.getPool();
-    const pricingConfig = await getPlatformPricingConfig();
-    const snapshot = await fetchTechnicianFinancialSnapshot(pool, technicianId);
-    const total = snapshot.pending_dues;
-
-    if (total <= 0) return res.status(400).json({ error: "No pending dues" });
-
-    return await sendDuesOrder(res, { total, currency: pricingConfig.currency,
-      receipt: compactPaymentReceipt(`dues_${technicianId}_${Date.now()}`), label: "Pay dues order error" });
-  } catch (err) {
-    console.error("Pay dues order error:", err);
-    res.status(500).json({ error: "Failed to create order" });
-  }
-});
+router.post('/me/pay-dues/order', verifyTechnician, sendDuesOrder);
 
 /**
  * POST /api/technicians/me/pay-dues/verify
  * Verify payment and clear dues
  */
-router.post('/me/pay-dues/verify', verifyTechnician, async (req, res) => {
-  try {
-    if (!ensureRazorpayConfigured(res)) return;
-    const technicianId = req.technicianId;
-    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body;
+router.post('/me/pay-dues/verify', verifyTechnician, confirmDuesPayment);
 
-    const body = razorpay_order_id + "|" + razorpay_payment_id;
-    const expectedSignature = crypto
-      .createHmac("sha256", RAZORPAY_KEY_SECRET)
-      .update(body.toString())
-      .digest("hex");
-
-    if (expectedSignature !== razorpay_signature) {
-      return res.status(400).json({ error: "Invalid payment signature" });
-    }
-
-    const pool = await db.getPool();
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      // Mark all pending platform dues as settled in payments ledger.
-      await conn.execute(
-        `
-        UPDATE payments p
-        JOIN service_requests sr ON p.service_request_id = sr.id
-        SET p.is_settled = TRUE
-        WHERE sr.technician_id = ? AND p.status = 'completed' AND p.is_settled = FALSE
-        `,
-        [technicianId]
-      );
-
-      // Keep legacy dues table in sync when rows exist.
-      await conn.execute(
-        "UPDATE technician_dues SET status = 'paid' WHERE technician_id = ? AND status = 'pending'",
-        [technicianId]
-      );
-
-      await conn.commit();
-      const snapshot = await fetchTechnicianFinancialSnapshot(pool, technicianId);
-      socketService.notifyTechnician(technicianId, "technician:financials_update", snapshot);
-      res.json({ success: true, financials: snapshot });
-    } catch (txErr) {
-      await conn.rollback();
-      throw txErr;
-    } finally {
-      conn.release();
-    }
-  } catch (err) {
-    console.error("Pay dues verify error:", err);
-    res.status(500).json({ error: "Failed to verify payment" });
-  }
-});
-
-
-// Haversine Formula for distance in km
-function getDistanceFromLatLonInKm(lat1, lon1, lat2, lon2) {
-  const R = 6371; // Radius of the earth in km
-  const dLat = deg2rad(lat2 - lat1);
-  const dLon = deg2rad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(deg2rad(lat1)) * Math.cos(deg2rad(lat2)) *
-    Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  const d = R * c; // Distance in km
-  return d;
-}
-
-function deg2rad(deg) {
-  return deg * (Math.PI / 180);
-}
 
 /**
  * GET /api/technicians/nearby
- * Returns approved technicians within service range, sorted by score.
+ * Approved technicians whose range reaches the customer, best match first.
  */
 router.get("/nearby", async (req, res) => {
   try {
-    const { lat, lng, service_type } = req.query;
-    const vehicle_type = (req.query.vehicle_type || req.query.vehicleType || "").toLowerCase();
-    const clientIp = req.ip || req.connection.remoteAddress;
-
-    const userLat = lat ? parseFloat(lat) : null;
-    const userLng = lng ? parseFloat(lng) : null;
-    const serviceType = canonicalizeServiceDomain((service_type || "").toLowerCase().replace(/^(car|bike|ev|commercial)-/i, ""));
-    const requestedVehicleType = canonicalizeVehicleFamily(vehicle_type);
-    const nearbyRequest = { service_type: serviceType, vehicle_type,
-      vehicle_subtype: req.query.vehicle_subtype ?? req.query.vehicleSubtype,
-      vehicle_brand: req.query.vehicle_brand ?? req.query.vehicleBrand,
-      request_details_json: req.query.details ?? req.query.request_details_json };
-    const vehiclePolicy = getVehicleServicePolicy(nearbyRequest);
-    nearbyRequest.vehicle_subtype = vehiclePolicy.subtype ?? nearbyRequest.vehicle_subtype;
-    const pricingConfig = await getPlatformPricingConfig();
-    const currency = pricingConfig.currency || "INR";
-
-    console.log(`[API NEARBY] Request from ${clientIp} - lat=${userLat}, lng=${userLng}, service=${serviceType}, vehicle=${vehicle_type}`);
-
-    // Fetch all approved and active technicians
-    const rows = (await db.query("SELECT * FROM technicians WHERE status = 'approved' AND is_active = TRUE"))
-      .filter((row) => !(row.admin_hidden != null && Boolean(Number(row.admin_hidden))));
-    const technicianIds = rows
-      .map((row) => recordId(row.id))
-      .filter((id) => isRecordId(id));
-    const normalizedPricingRows = technicianIds.length > 0
-      ? await db.query(
-          `SELECT
-             technician_id,
-             service_domain,
-             vehicle_type,
-             visit_charge,
-             service_charge,
-             extra_km_charge,
-             labour_min,
-             labour_max,
-             delivery_charge,
-             price_2w_min,
-             price_2w_max,
-             price_4w_min,
-             price_4w_max,
-             base_price,
-             free_km,
-             per_km_price,
-             night_charge,
-             night_type,
-             metadata
-           FROM technician_services
-           WHERE technician_id IN (${technicianIds.map(() => "?").join(", ")})`,
-          technicianIds
-        )
-      : [];
-    const pricingRowsByTechnician = indexTechnicianPricingRows(normalizedPricingRows);
-
-    const technicians = rows
-      .map(row => {
-        const tech = rowToTechnician(row);
-
-        const tLat = row.latitude ? parseFloat(row.latitude) : null;
-        const tLng = row.longitude ? parseFloat(row.longitude) : null;
-
-        let distance = 0;
-        let isWithinRange = true; // Default to true if location unknown (user or tech)
-
-        if (userLat && userLng && tLat && tLng) {
-          distance = getDistanceFromLatLonInKm(userLat, userLng, tLat, tLng);
-          // Filter by service range
-          if (distance > (row.service_area_range || 20)) {
-            isWithinRange = false;
-          }
-        }
-
-        // If technician has no location, we put them at valid distance 0 to show them (fallback)
-
-        return {
-          ...tech,
-          distance: parseFloat(distance.toFixed(2)),
-          isWithinRange,
-        };
-      })
-      .filter(t => t.isWithinRange)
-      .map(t => {
-        const storedRows = pricingRowsByTechnician.get(recordId(t.id)) || [];
-        const candidateRows = storedRows.length > 0
-          ? storedRows
-          : normalizeTechnicianPricingEntries(t.service_costs, { preserveInvalid: true });
-        const resolvedPrice = resolveTechnicianDisplayPrice(candidateRows, {
-          serviceType,
-          vehicleType: requestedVehicleType,
-          vehicleSubtype: nearbyRequest.vehicle_subtype,
-          requestDetails: nearbyRequest.request_details_json,
-          vehicleBrand: nearbyRequest.vehicle_brand,
-        });
-
-        return {
-          ...t,
-          service_pricing_rows: candidateRows,
-          price: resolvedPrice?.price ?? null,
-          base_price: resolvedPrice?.price ?? null,
-          price_breakdown: resolvedPrice?.breakdown ?? null,
-          currency,
-        };
-      });
-
-    // Apply Service Type Filter
-    const filtered = technicians.filter(t => {
-      if ((vehiclePolicy.family === 'ev' || vehiclePolicy.invalidCode) &&
-          (!evaluateVehicleServiceSupport(nearbyRequest, t).eligible || t.price == null)) return false;
-      // If no service type requested, show all
-      if (requestedVehicleType && t.vehicle_types && typeof t.vehicle_types === "object") {
-        const supported = Object.entries(t.vehicle_types)
-          .filter(([, enabled]) => !!enabled)
-          .map(([k]) => canonicalizeVehicleFamily(k));
-        if (supported.length > 0 && !supported.some(family => vehiclePolicy.allowedFamilies.includes(family))) {
-          return false;
-        }
-      }
-
-      if (!serviceType || serviceType === "all") return true;
-
-      const type = canonicalizeServiceDomain(t.service_type || "");
-      // Check specialty list
-      const specs = (t.specialties || []).map(s => canonicalizeServiceDomain(String(s)));
-
-      // Fuzzy match: if any specialty includes the requested type OR requested type includes specialty
-      // Also match against main service_type
-      return specs.some(s => s.includes(serviceType) || serviceType.includes(s)) || type.includes(serviceType);
-    });
-
-    // AI Recommendation Logic (Ranking)
-    const ranked = filtered.map(t => {
-      // Prioritize rating, closer distance, and completed jobs
-      // If distance is 0 (unknown), give slight penalty compared to very close known?
-      // Actually, 0 distance is good score.
-      const score = (t.rating * 20)
-        - (t.distance * 2)
-        + (t.jobs_completed * 0.5);
-
-      return { ...t, score };
-    });
-
-    // Sort by Score DESC
-    ranked.sort((a, b) => b.score - a.score);
-
-    // AI Recommended tag for top 2
-    // Customers only get the public profile; the rest of the record stays server-side.
-    const results = ranked.map((t, index) => toPublicNearbyTechnician({
-      ...t,
-      aiRecommended: index < 2
-    }));
-
-    res.json(results);
+    // Without a real place there is nobody "nearby".
+    const point = parseServicePoint(req.query.lat, req.query.lng);
+    if (!point) return res.json([]);
+    return res.json(await findNearbyTechnicians(await db.getPool(), point, req.query));
   } catch (err) {
     console.error("Nearby error:", err);
-    res.status(500).json({ error: "Failed to fetch nearby technicians." });
+    return res.status(500).json({ error: "Failed to fetch nearby technicians." });
   }
 });
 
-router.get("/public-list", async (req, res) => {
+const publicListLimiter = limiter({
+  name: "technician-list",
+  windowMs: 60 * 1000,
+  max: Number(process.env.TECHNICIAN_LIST_LIMIT_PER_MINUTE || 20),
+  message: { error: "Too many requests. Please try again in a minute." },
+});
+
+router.get("/public-list", publicListLimiter, async (req, res) => {
   try {
-    // Public endpoint for map: only approved and active technicians
+    // Anyone can open this, so it has the public fields only and positions to about 1 km.
     const rows = await db.query(
-      "SELECT id, name, service_type, location, latitude, longitude, service_area_range, experience, specialties, pricing, rating FROM technicians WHERE status = 'approved' AND is_active = TRUE"
+      `SELECT id, name, status, service_type, latitude, longitude, experience, specialties, vehicle_types, jobs_completed, is_available, documents,
+              rating, (SELECT COUNT(*) FROM reviews r WHERE r.technician_id = technicians.id) AS reviews_count
+       FROM technicians WHERE status = 'approved' AND is_active = TRUE AND COALESCE(admin_hidden, 0) = 0
+       ORDER BY rating DESC, id LIMIT 500`
     );
-    return res.json(rows.map(rowToTechnician));
+    return res.json(rows.map((row) => toPublicNearbyTechnician({ ...rowToTechnician(row), reviews_count: row.reviews_count })));
   } catch (err) {
     console.error("Public list error:", err);
     return serverError(res, err, "Failed to fetch technicians.");
@@ -2538,14 +2383,9 @@ router.get("/pending", verifyAdmin, async (req, res) => {
 
 router.get("/list", verifyAdmin, async (req, res) => {
   try {
-    const status = (req.query.status || "").toLowerCase();
-    let rows;
-    if (status === "pending" || status === "approved" || status === "rejected") {
-      rows = await db.query("SELECT * FROM technicians WHERE status = ? ORDER BY created_at DESC", [status]);
-    } else {
-      rows = await db.query("SELECT * FROM technicians ORDER BY created_at DESC");
-    }
-    return res.json(rows.map(rowToTechnician));
+    const page = await technicianListPage(await db.getPool(), req.query);
+    const items = page.rows.map(rowToTechnician);
+    return res.json(page.paged ? { items, total: page.total, page: page.page, counts: page.counts } : items);
   } catch (err) {
     return serverError(res, err, "Failed to fetch technicians.");
   }
@@ -2564,27 +2404,7 @@ router.patch("/status", verifyTechnician, async (req, res) => {
     if (typeof active !== "boolean") {
       return res.status(400).json({ error: "Active status must be a boolean." });
     }
-    const pool = await db.getPool();
-    await pool.execute(
-      `UPDATE technicians
-       SET is_active = ?,
-           is_available = CASE
-             WHEN ? = TRUE AND current_job_id IS NULL THEN TRUE
-             ELSE FALSE
-           END
-       WHERE id = ?`,
-      [active ? 1 : 0, active ? 1 : 0, req.technicianId]
-    );
-    // On duty: join any booking being offered right now (#45), instead of waiting for the next round.
-    if (active) joinNowOnDuty(req.technicianId);
-    void markTechnicianHeartbeat({
-      technicianId: req.technicianId,
-      source: req.get("x-client-platform") || "web",
-      metadata: { active },
-      createSessionIfMissing: false,
-    }).catch((trackingError) => {
-      console.error("[Technician status heartbeat] failed:", trackingError?.message || trackingError);
-    });
+    if (!(await changeDuty(req, active))) return res.status(403).json(NOT_APPROVED);
     res.json({ success: true, is_active: active, is_available: active });
   } catch (err) {
     console.error("Update status error:", err);
@@ -2704,7 +2524,7 @@ router.get("/dashboard-stats", verifyTechnician, async (req, res) => {
       FROM wallet_transactions wt
       WHERE wt.technician_id = ?
         AND wt.entry_type = 'payment_credit'
-        AND DATE(wt.created_at) = CURDATE()
+        AND wt.created_at >= ${istDayStartSql()}
       `,
       [technicianId]
     );
@@ -2758,31 +2578,25 @@ router.get("/earnings-history", verifyTechnician, async (req, res) => {
     const pool = await db.getPool();
 
     const [rows] = await pool.execute(
-      `SELECT DATE(wt.created_at) as date, SUM(wt.amount) as amount
+      `SELECT ${istDaySql("wt.created_at")} as day, SUM(wt.amount) as amount
        FROM wallet_transactions wt
        WHERE wt.technician_id = ?
          AND wt.entry_type = 'payment_credit'
-         AND wt.created_at >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)
-       GROUP BY DATE(wt.created_at)
-       ORDER BY DATE(wt.created_at) ASC`,
+         AND wt.created_at >= ${istDayStartSql(6)}
+       GROUP BY day
+       ORDER BY day ASC`,
       [technicianId]
     );
 
-    // Fill in missing dates with 0
+    // One entry for each of the last 7 days in India, 0 when nothing was earned.
+    const amounts = new Map(rows.map((row) => [String(row.day), row.amount]));
     const history = [];
     for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
-      const match = rows.find((r) => {
-        if (r.date instanceof Date) {
-          return r.date.toISOString().split('T')[0] === dateStr;
-        }
-        return String(r.date || "").split('T')[0] === dateStr;
-      });
+      const day = istDayKey(Date.now(), i);
       history.push({
-        date: d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric' }),
-        amount: match ? roundMoney(match.amount || 0) : 0
+        day,
+        date: new Date(`${day}T00:00:00Z`).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", timeZone: "UTC" }),
+        amount: roundMoney(amounts.get(day) || 0),
       });
     }
 
@@ -2913,7 +2727,7 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     }
     const credentials = { storageEmail: email || current.email };
     const passwordHash = password ? await bcrypt.hash(password, 10) : null;
-    const record = technicianSignupColumns(body, credentials, passwordHash);
+    const record = onlySentColumns(technicianSignupColumns(body, credentials, passwordHash), body);
     if (!passwordHash) delete record.password_hash;
     const columns = Object.keys(record);
 
@@ -2931,6 +2745,7 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     );
     await connection.commit();
     committed = true;
+    if (passwordHash) socketService.revokeSessions("technician", id);
     // The shop on the map was set in this form. Coverage is planning data: it never holds up the save.
     if (body.latitude != null && body.longitude != null) {
       void ensureCoverageSchema().then(() => setBase(pool, id, body.latitude, body.longitude, { by: req.adminEmail || null }))
@@ -3078,14 +2893,14 @@ router.post("/me/withdrawals", verifyTechnician, async (req, res) => {
       idempotencyKey: String(req.body?.idempotencyKey || req.headers["x-idempotency-key"] || "").trim(),
     });
 
-    req.io?.emit?.("admin:payout_update", {
+    socketService.notifyAdmins("admin:payout_update", {
       withdrawalRequestId: result.request?.id || null,
       technicianId,
       amount: result.request?.amount || 0,
       status: result.request?.status || "pending",
       at: new Date().toISOString(),
     });
-    req.io?.emit?.("technician:financials_update", {
+    socketService.tellTechnician(technicianId, "technician:financials_update", {
       technicianId,
       at: new Date().toISOString(),
     });
@@ -3113,78 +2928,13 @@ router.post("/me/withdrawals", verifyTechnician, async (req, res) => {
  * POST /api/technicians/me/pay-dues
  * Pay pending platform fees
  */
-router.post("/me/pay-dues", verifyTechnician, async (req, res) => {
-  try {
-    if (!ensureRazorpayConfigured(res)) return;
-    const technicianId = req.technicianId;
-    const pool = await db.getPool();
-    const pricingConfig = await getPlatformPricingConfig();
-    const snapshot = await fetchTechnicianFinancialSnapshot(pool, technicianId);
-    const amount = snapshot.pending_dues;
-    if (amount <= 0) return res.status(400).json({ error: "No pending dues" });
-
-    return await sendDuesOrder(res, { total: amount, currency: pricingConfig.currency,
-      receipt: compactPaymentReceipt(`tech_dues_${technicianId}_${Date.now()}`), label: "Create dues order error" });
-  } catch (err) {
-    console.error("Create dues order error:", err);
-    res.status(500).json({ error: "Failed to create payment order" });
-  }
-});
+router.post("/me/pay-dues", verifyTechnician, sendDuesOrder);
 
 /**
  * POST /api/technicians/me/verify-dues
  * Verify and settle dues
  */
-router.post("/me/verify-dues", verifyTechnician, async (req, res) => {
-  try {
-    if (!ensureRazorpayConfigured(res)) return;
-    const technicianId = req.technicianId;
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
-
-    const body = razorpay_order_id + "|" + razorpay_payment_id;
-    const expectedSignature = crypto
-      .createHmac("sha256", RAZORPAY_KEY_SECRET)
-      .update(body.toString())
-      .digest("hex");
-
-    if (expectedSignature !== razorpay_signature) {
-      return res.status(400).json({ error: "Invalid signature" });
-    }
-
-    const pool = await db.getPool();
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      await conn.execute(`
-        UPDATE payments p
-        JOIN service_requests sr ON p.service_request_id = sr.id
-        SET p.is_settled = TRUE
-        WHERE sr.technician_id = ? AND p.status = 'completed' AND p.is_settled = FALSE
-        `, [technicianId]);
-
-      // Keep legacy dues rows consistent if present.
-      await conn.execute(
-        "UPDATE technician_dues SET status = 'paid' WHERE technician_id = ? AND status = 'pending'",
-        [technicianId]
-      );
-
-      await conn.commit();
-    } catch (txErr) {
-      await conn.rollback();
-      throw txErr;
-    } finally {
-      conn.release();
-    }
-
-    const snapshot = await fetchTechnicianFinancialSnapshot(pool, technicianId);
-    socketService.notifyTechnician(technicianId, "technician:financials_update", snapshot);
-    res.json({ success: true, financials: snapshot });
-  } catch (err) {
-    console.error("Verify dues error:", err);
-    res.status(500).json({ error: "Verification failed" });
-  }
-});
+router.post("/me/verify-dues", verifyTechnician, confirmDuesPayment);
 
 
 // --- Technician Service Pricing ---
@@ -3304,9 +3054,11 @@ router.patch("/:id/reject", verifyAdmin, async (req, res) => {
     }
     const previousStatus = String(existing[0].status || "pending");
     await pool.execute(
-      "UPDATE technicians SET status = 'rejected', is_active = FALSE, is_available = FALSE WHERE id = ?",
+      "UPDATE technicians SET status = 'rejected', is_active = FALSE, is_available = FALSE, auth_version = auth_version + 1 WHERE id = ?",
       [id]
     );
+    // Signed out at once: the new auth_version ends their logins, this ends their open live connections.
+    socketService.revokeSessions("technician", id);
     await recordApprovalAudit(pool, { technicianId: id, action: "rejected", previousStatus,
       reason: reason || "Rejected by admin", adminId: adminActorId(req) });
     socketService.notifyAdmins("admin:technician_audit_update", {

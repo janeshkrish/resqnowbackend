@@ -9,7 +9,8 @@ import { socketService } from "../services/socket.js";
 import { getLiveTrackingRuntime } from "../services/liveTrackingRuntime.js";
 import * as mail from "../services/mailer.js";
 import Razorpay from "razorpay";
-import { generateInvoicePDF } from "../services/invoiceService.js";
+import { invoicePdf } from "../services/invoicePdf.js";
+import { bookingAnswer, bookingPage } from "../services/bookingList.js";
 import {
     canonicalizeServiceDomain,
     canonicalizeVehicleFamily,
@@ -17,14 +18,17 @@ import {
     serviceDomainsFromCosts
 } from "../services/serviceNormalization.js";
 import { estimateRequestAmount, estimateRequestAmountAsync, estimateTechnicianPayoutAsync } from "../services/pricingEstimator.js";
-import { computePaymentAmounts, getPlatformPricingConfig } from "../services/platformPricing.js";
+import { getPlatformPricingConfig } from "../services/platformPricing.js";
+import { CONTACT_PHONE_ERROR, bookingContactPhone, bookingTextProblem } from "../services/bookingInput.js";
+import { customerBookingFields } from "../services/customerBookingFields.js";
+import { LiveBookingExists, refuseSecondLiveBooking } from "../services/liveBooking.js";
 import { buildMarketplacePricingSnapshot } from "../services/marketplacePaymentService.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { buildTowingQuote, normalizeTowingQuoteError } from "../services/towingQuoteService.js";
 import { isTowingServiceType } from "../services/towingServiceType.js";
 import { buildTowingRouteResponseFields } from "../services/towingRouteResponse.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing, customerPricingView, readDispatchPricingSnapshot, buildDispatchPricingSnapshot } from "../services/dispatchPricingService.js";
-import { createPricedDispatchOffer, dispatchOfferPricingFields } from "../services/dispatchOfferService.js";
+import { createPricedDispatchOffer, dispatchOfferPricingFields, closePendingOffers, tellOffersClosed } from "../services/dispatchOfferService.js";
 import { estimateTechnicianEarningForRequest } from "../services/technicianEarningsService.js";
 import { answerValue, describeRequestDetails, sanitizeRequestDetails } from "../services/requestDetails.js";
 import { defaultTowTruckType, normalizeTowTruckType, normalizeVehicleSubtype } from "../services/vehicleClasses.js";
@@ -170,6 +174,10 @@ const razorpay = hasRazorpayConfig
 
 const router = express.Router();
 
+// A new technician has a starting value of 5.0 stored that nobody gave, so without reviews the rating is 0 ("New").
+const TECHNICIAN_REVIEW_COUNT = "(SELECT COUNT(*) FROM reviews rated WHERE rated.technician_id = sr.technician_id) as technician_reviews_count";
+const shownRating = (row) => (Number(row.technician_reviews_count) > 0 && Number.isFinite(Number(row.technician_rating)) ? Number(row.technician_rating) : 0);
+
 const ensureRazorpayConfigured = (res) => {
     if (hasRazorpayConfig) return true;
     res.status(503).json({
@@ -201,6 +209,8 @@ router.get("/", verifyUser, async (req, res) => {
     try {
         const userId = req.user.userId;
         const pool = await getPool();
+        const page = await bookingPage(pool, { column: "user_id", owner: userId, query: req.query });
+        if (!page.ids.length) return res.json(bookingAnswer(page, []));
 
         const [rows] = await pool.query(`
       SELECT
@@ -212,16 +222,16 @@ router.get("/", verifyUser, async (req, res) => {
         t.latitude as technician_lat,
         t.longitude as technician_lng,
         t.documents as technician_documents,
-        t.pricing as technician_pricing,
+        ${TECHNICIAN_REVIEW_COUNT},
         EXISTS(
           SELECT 1 FROM reviews r
           WHERE r.service_request_id = sr.id AND r.user_id = ?
         ) as has_review
       FROM service_requests sr
       LEFT JOIN technicians t ON sr.technician_id = t.id
-      WHERE sr.user_id = ?
-      ORDER BY sr.created_at DESC
-    `, [userId, userId]);
+      WHERE sr.user_id = ? AND sr.id IN (${page.ids.map(() => "?").join(", ")})
+      ORDER BY sr.created_at DESC, sr.id DESC
+    `, [userId, userId, ...page.ids]);
 
         const requests = rows.map(row => customerPricingView({
             _id: String(row.id),
@@ -250,7 +260,7 @@ router.get("/", verifyUser, async (req, res) => {
                 id: row.technician_id,
                 name: row.technician_name,
                 phone: row.technician_phone,
-                rating: Number.isFinite(Number(row.technician_rating)) ? Number(row.technician_rating) : 0,
+                rating: shownRating(row),
                 avatar_url: resolveTechnicianAvatar(row.technician_documents) || null,
                 completedJobs: Number.isFinite(Number(row.technician_jobs_completed)) ? Number(row.technician_jobs_completed) : 0,
                 location: {
@@ -261,7 +271,7 @@ router.get("/", verifyUser, async (req, res) => {
             has_review: !!row.has_review
         }));
 
-        res.json(requests);
+        res.json(bookingAnswer(page, requests));
     } catch (err) {
         console.error("[Service Requests] Error fetching requests:", err);
         res.status(500).json({ error: "Failed to fetch service requests." });
@@ -329,6 +339,8 @@ router.post("/", verifyUser, async (req, res) => {
         if (!service_type || !address) {
             return res.status(400).json({ error: "Service type and address are required." });
         }
+        const textProblem = bookingTextProblem(req.body);
+        if (textProblem) return res.status(400).json(textProblem);
         // Checklist #17: a booking needs a real pickup point inside the service area. A missing
         // one used to become 0,0 and search for technicians in the ocean.
         const pickupPoint = parseServicePoint(location_lat, location_lng);
@@ -363,21 +375,12 @@ router.post("/", verifyUser, async (req, res) => {
 
         const pool = await getPool();
 
-        // 1. Prevent Duplicate Bookings
-        const [recentRequests] = await pool.query(
-            "SELECT id FROM service_requests WHERE user_id = ? AND service_type = ? AND status IN ('pending', 'assigned', 'accepted') AND created_at > DATE_SUB(NOW(), INTERVAL 5 MINUTE)",
-            [userId, canonicalServiceType]
-        );
+        const contactPhone = await bookingContactPhone(contact_phone, async () =>
+            (await pool.query("SELECT phone, phone_e164 FROM users WHERE id = ? LIMIT 1", [userId]))[0]?.[0]);
+        if (!contactPhone) return res.status(400).json({ code: "invalid_contact_phone", field: "contact_phone", error: CONTACT_PHONE_ERROR });
 
-        if (recentRequests.length > 0) {
-            if (await respondToReplay(pool)) return;
-            return res.status(409).json({
-                error: "A similar request is already active.",
-                id: recentRequests[0].id
-            });
-        }
-
-        // 2. Validate selection + resolve server-side amount
+        // Validate selection + resolve server-side amount. A second live booking for the same
+        // service is refused inside the transaction that saves this one (services/liveBooking.js).
         const incomingAmount = Number(req.body.amount ?? req.body.price);
         const hasDirectTechnician = technician_id !== undefined && technician_id !== null && String(technician_id).trim() !== "";
         let directTechnicianId = hasDirectTechnician ? recordId(technician_id) : null;
@@ -546,7 +549,7 @@ router.post("/", verifyUser, async (req, res) => {
                 pickupAddressForDb,
                 req.body.contact_name || null,
                 req.body.contact_email || null,
-                contact_phone || null,
+                contactPhone,
                 storedDescription,
                 pickupPoint.lat,
                 pickupPoint.lng,
@@ -571,7 +574,8 @@ router.post("/", verifyUser, async (req, res) => {
                 requestDetails ? JSON.stringify(requestDetails) : null
             ],
             directTechnicianId,
-            { afterReserve: async (conn, inserted) => {
+            { beforeInsert: (conn) => refuseSecondLiveBooking(conn, userId, canonicalServiceType),
+              afterReserve: async (conn, inserted) => {
                 if (!directTechnicianId) return;
                 inserted.dispatchOffer = await createPricedDispatchOffer(conn, { id: inserted.insertId }, selectedTechnician,
                     { connection: conn, expiresAt: null });
@@ -580,7 +584,8 @@ router.post("/", verifyUser, async (req, res) => {
         } catch (error) {
             // The unique key serializes competing INSERTs across server instances. The winning
             // transaction owns technician reservation, offer creation and the dispatch below.
-            if ((error.code === "ER_DUP_ENTRY" || error instanceof JobOwnershipError) && await respondToReplay(pool)) return;
+            if ((error.code === "ER_DUP_ENTRY" || error instanceof JobOwnershipError || error instanceof LiveBookingExists) && await respondToReplay(pool)) return;
+            if (error instanceof LiveBookingExists) return res.status(409).json({ code: "live_request_exists", error: error.message, id: error.id });
             if (error instanceof JobOwnershipError || error.code === "pricing_unavailable") return res.status(409).json({ code: error.code, error: error.message });
             throw error;
         }
@@ -908,6 +913,7 @@ router.get("/:id/technician-offer", verifyTechnician, async (req, res) => {
                 d.status AS offer_status,
                 d.expires_at AS offer_expires_at,
                 d.expires_at IS NOT NULL AND d.expires_at <= NOW() AS offer_expired,
+                TIMESTAMPDIFF(SECOND, NOW(), d.expires_at) AS offer_seconds_left,
                 t.latitude AS technician_lat,
                 t.longitude AS technician_lng,
                 t.pricing AS technician_pricing,
@@ -969,6 +975,7 @@ router.get("/:id/technician-offer", verifyTechnician, async (req, res) => {
                 savedPricing = refreshed.pricing_snapshot;
                 row.offer_id = refreshed.id;
                 row.offer_status = "pending";
+                row.offer_seconds_left = null;
             } catch (error) {
                 if (!["pricing_unavailable", "offer_unavailable"].includes(error.code)) throw error;
                 return res.status(409).json({ available: false, reason: "offer_price_unavailable", message: "This job offer needs valid registered pricing." });
@@ -1007,6 +1014,7 @@ router.get("/:id/technician-offer", verifyTechnician, async (req, res) => {
                 offer_status: row.offer_status || null,
                 offerId: recordId(row.offer_id),
                 offer_id: recordId(row.offer_id),
+                expiresIn: row.offer_seconds_left == null ? null : Math.max(0, Number(row.offer_seconds_left)),
                 location: {
                     lat: Number.isFinite(customerLat) ? customerLat : null,
                     lng: Number.isFinite(customerLng) ? customerLng : null,
@@ -1482,6 +1490,7 @@ export async function handleCustomerCancel(req, res, deps = {}) {
                 'UPDATE service_requests SET status = ?, technician_id = NULL, cancelled_at = NOW(), cancellation_reason = ? WHERE id = ?',
                 ['cancelled', reason || null, requestId]
             );
+            const offeredTo = await closePendingOffers(conn, requestId);
 
             // Release Technician
             if (current.technician_id) {
@@ -1496,6 +1505,7 @@ export async function handleCustomerCancel(req, res, deps = {}) {
             if (current.technician_id) {
                 sockets.notifyTechnician(current.technician_id, 'job:status_update', { requestId, status: 'cancelled', reason: reason || "User cancelled" });
             }
+            tellOffersClosed(sockets, offeredTo, requestId, 'The customer cancelled this request.');
             sockets.notifyUser(userId, 'job:status_update', { requestId, status: 'cancelled' });
 
             const [updatedRows] = await pool.query('SELECT * FROM service_requests WHERE id = ?', [requestId]);
@@ -1555,16 +1565,12 @@ router.get("/:id", verifyUser, async (req, res) => {
         t.rating as technician_rating,
         t.jobs_completed as technician_jobs_completed,
         t.documents as technician_documents,
-        t.pricing as technician_pricing,
-        t.service_costs as technician_service_costs,
+        ${TECHNICIAN_REVIEW_COUNT},
         t.latitude as technician_lat,
         t.longitude as technician_lng,
-        t.fleet_dispatch as technician_fleet_dispatch,
-        u.full_name as customer_name,
-        u.phone as customer_phone
+        t.fleet_dispatch as technician_fleet_dispatch
       FROM service_requests sr
       LEFT JOIN technicians t ON sr.technician_id = t.id
-      LEFT JOIN users u ON sr.user_id = u.id
       WHERE sr.id = ? AND sr.user_id = ?
     `, [requestId, userId]);
 
@@ -1590,7 +1596,7 @@ router.get("/:id", verifyUser, async (req, res) => {
             currency: pricingConfig?.currency || "INR",
         });
         const request = {
-            ...row,
+            ...customerBookingFields(row),
             _id: String(row.id),
             serviceStatus: row.status,
             paymentStatus: ["completed", "paid"].includes(String(row.payment_status || "").toLowerCase()) ? "paid" : (row.payment_status || null),
@@ -1598,7 +1604,7 @@ router.get("/:id", verifyUser, async (req, res) => {
                 id: row.technician_id,
                 name: row.technician_name,
                 phone: row.technician_phone,
-                rating: Number.isFinite(Number(row.technician_rating)) ? Number(row.technician_rating) : 0,
+                rating: shownRating(row),
                 avatar_url: resolveTechnicianAvatar(row.technician_documents) || null,
                 completedJobs: Number.isFinite(Number(row.technician_jobs_completed)) ? Number(row.technician_jobs_completed) : 0,
                 location: {
@@ -1722,7 +1728,6 @@ router.get("/:id/invoice", verifyUser, async (req, res) => {
             `SELECT
                 id, service_request_id, user_id, order_id, razorpay_payment_id,
                 amount, platform_fee, technician_amount, gst, total_amount, status,
-                (invoice_pdf IS NOT NULL) AS has_invoice_pdf,
                 created_at
              FROM invoices
              WHERE service_request_id = ? AND user_id = ?
@@ -1744,8 +1749,9 @@ router.get("/:id/invoice", verifyUser, async (req, res) => {
             gst: parseFloat(inv.gst || 0),
             total_amount: parseFloat(inv.total_amount || 0),
             status: inv.status || "GENERATED",
-            pdf_available: !!inv.has_invoice_pdf,
-            pdf_url: inv.has_invoice_pdf ? `/api/service-requests/${requestId}/invoice/pdf` : null,
+            // A PDF that is not made yet is made when it is opened.
+            pdf_available: true,
+            pdf_url: `/api/service-requests/${requestId}/invoice/pdf`,
             created_at: inv.created_at
         });
     } catch (err) {
@@ -1761,7 +1767,7 @@ router.get("/:id/invoice/pdf", verifyUser, async (req, res) => {
         const pool = await getPool();
 
         const [rows] = await pool.query(
-            `SELECT id, order_id, invoice_pdf
+            `SELECT id
              FROM invoices
              WHERE service_request_id = ? AND user_id = ?
              ORDER BY created_at DESC
@@ -1772,15 +1778,13 @@ router.get("/:id/invoice/pdf", verifyUser, async (req, res) => {
             return res.status(404).json({ error: "Invoice not found" });
         }
 
-        const invoice = rows[0];
-        if (!invoice.invoice_pdf) {
-            return res.status(404).json({ error: "Invoice PDF not available" });
-        }
+        const pdf = await invoicePdf(pool, rows[0].id);
+        if (!pdf) return res.status(404).json({ error: "Invoice PDF not available" });
 
         const fileName = `invoice_${shortId(requestId)}.pdf`;
         res.setHeader("Content-Type", "application/pdf");
         res.setHeader("Content-Disposition", `inline; filename=\"${fileName}\"`);
-        return res.send(invoice.invoice_pdf);
+        return res.send(pdf);
     } catch (err) {
         console.error("[Invoices] Error fetching invoice PDF:", err);
         return res.status(500).json({ error: "Failed to fetch invoice PDF" });

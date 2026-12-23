@@ -1,5 +1,5 @@
 const OTP_MAX_REQUESTS_PER_HOUR = 3;
-const OTP_COOLDOWN_SECONDS = 60;
+export const OTP_COOLDOWN_SECONDS = 60;
 const OTP_HOUR_WINDOW_SECONDS = 60 * 60;
 
 function toEpochMs(value) {

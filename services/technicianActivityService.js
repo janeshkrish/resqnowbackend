@@ -420,7 +420,7 @@ export async function markTechnicianLogout({ technicianId, reason = "logout", so
     conn.release();
   }
 
-  socketService.broadcast("technician:status_update", {
+  socketService.notifyAdmins("technician:status_update", {
     technicianId: parsedTechnicianId,
     active: false,
   });
@@ -735,7 +735,7 @@ async function executeMonitorCycle({ trigger = "scheduler" } = {}) {
   const remindersSent = await sendInactivityLoginReminders(pool);
 
   for (const technicianId of expiredResult.technicianIds) {
-    socketService.broadcast("technician:status_update", {
+    socketService.notifyAdmins("technician:status_update", {
       technicianId,
       active: false,
     });

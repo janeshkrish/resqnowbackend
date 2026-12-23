@@ -1,5 +1,5 @@
-import jwt from "jsonwebtoken";
 import { getPool as defaultGetPool } from "../db.js";
+import { verifyLoginToken } from "./loginToken.js";
 import { canonicalUploadPath, UPLOAD_PREFIX } from "./uploadLinks.js";
 
 // Who owns each uploaded file (launch checklist #36).
@@ -23,8 +23,7 @@ export function requestIdentity(req) {
   const header = String(req?.headers?.authorization || "");
   if (!header.startsWith("Bearer ")) return null;
   try {
-    const payload = jwt.verify(header.slice(7), String(process.env.JWT_SECRET || "").trim());
-    const role = String(payload.role || payload.type || "user").toLowerCase();
+    const { payload, role } = verifyLoginToken(header.slice(7));
     const id = payload.userId || payload.id || payload.technicianId;
     return id ? { role, id: String(id) } : null;
   } catch {

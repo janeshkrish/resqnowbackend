@@ -16,8 +16,8 @@ CREATE TABLE IF NOT EXISTS service_requests (
   vehicle_model VARCHAR(100),
   address VARCHAR(512),
   description TEXT,
-  location_lat FLOAT,
-  location_lng FLOAT,
+  location_lat DOUBLE,
+  location_lng DOUBLE,
   drop_address VARCHAR(512),
   drop_latitude DECIMAL(10, 8),
   drop_longitude DECIMAL(11, 8),
@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS service_requests (
   vehicle_loaded_time DATETIME NULL,
   drop_arrival_time DATETIME NULL,
   amount DECIMAL(10, 2) DEFAULT 0.00,
+  price DECIMAL(10, 2) NULL,
   applied_coupon_code VARCHAR(64),
   applied_discount_percent DECIMAL(8,6) DEFAULT 0.000000,
   applied_discount_amount DECIMAL(10,2) DEFAULT 0.00,
@@ -110,7 +111,8 @@ CREATE TABLE IF NOT EXISTS technician_location_history (
   captured_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_tech_location_history_tech_time (technician_id, captured_at),
   INDEX idx_tech_location_history_request_time (service_request_id, captured_at),
-  INDEX idx_tech_location_history_request_recorded (service_request_id, recorded_at)
+  INDEX idx_tech_location_history_request_recorded (service_request_id, recorded_at),
+  INDEX idx_tech_location_history_captured (captured_at)
 )
 `.trim();
 
@@ -151,6 +153,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   rating DECIMAL(2, 1) NOT NULL,
   comment TEXT,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uniq_reviews_service_request (service_request_id),
   FOREIGN KEY (technician_id) REFERENCES technicians(id),
   FOREIGN KEY (user_id) REFERENCES users(id),
   FOREIGN KEY (service_request_id) REFERENCES service_requests(id)

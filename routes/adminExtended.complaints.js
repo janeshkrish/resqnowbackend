@@ -1,4 +1,4 @@
-import { adminActorId } from "../models/userIdentity.js";
+import { adminActorId, findAdmin } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { Router } from "express";
 import { getPool } from "../db.js";
@@ -87,6 +87,7 @@ router.get("/complaints", async (req, res) => {
          c.severity,
          c.status,
          c.assigned_admin_id,
+         (SELECT a.email FROM users a WHERE a.id = c.assigned_admin_id) AS assigned_admin_email,
          c.created_by,
          c.created_at,
          c.updated_at,
@@ -133,7 +134,9 @@ router.get("/complaints/:complaintId", async (req, res) => {
 
     const pool = await getPool();
     const [complaintRows] = await pool.query(
-      "SELECT * FROM admin_complaints WHERE id = ? LIMIT 1",
+      `SELECT c.*, (SELECT a.email FROM users a WHERE a.id = c.assigned_admin_id) AS assigned_admin_email,
+         (SELECT a.email FROM users a WHERE a.id = c.created_by) AS created_by_email
+       FROM admin_complaints c WHERE c.id = ? LIMIT 1`,
       [complaintId]
     );
     if (complaintRows.length === 0) {
@@ -141,10 +144,11 @@ router.get("/complaints/:complaintId", async (req, res) => {
     }
 
     const [updateRows] = await pool.query(
-      `SELECT id, complaint_id, update_type, note_text, metadata, created_by, created_at
-       FROM admin_complaint_updates
-       WHERE complaint_id = ?
-       ORDER BY created_at ASC, id ASC`,
+      `SELECT cu.id, cu.complaint_id, cu.update_type, cu.note_text, cu.metadata, cu.created_by, cu.created_at,
+         (SELECT a.email FROM users a WHERE a.id = cu.created_by) AS created_by_email
+       FROM admin_complaint_updates cu
+       WHERE cu.complaint_id = ?
+       ORDER BY cu.created_at ASC, cu.id ASC`,
       [complaintId]
     );
 
@@ -214,18 +218,22 @@ router.post("/complaints/:complaintId/assign", async (req, res) => {
   req.adminExtendedActionType = "adminExtended.complaints.assignComplaint";
   try {
     const complaintId = recordId(req.params.complaintId);
-    const assignedAdminId = String(req.body?.assignedAdminId || "").trim();
+    // An id, or the email address the admin types on the screen.
+    const wantedAdmin = String(req.body?.assignedAdminId || "").trim();
     const note = String(req.body?.note || "").trim();
     const adminId = adminExtendedResolveAdminId(req);
 
     if (!isRecordId(complaintId)) {
       return res.status(400).json({ error: "Invalid complaintId." });
     }
-    if (!assignedAdminId) {
+    if (!wantedAdmin) {
       return res.status(400).json({ error: "assignedAdminId is required." });
     }
 
     const pool = await getPool();
+    const assignedAdmin = await findAdmin(pool, wantedAdmin);
+    if (!assignedAdmin) return res.status(400).json({ error: "There is no admin with that email address." });
+    const assignedAdminId = assignedAdmin.id;
     const [updateResult] = await pool.execute(
       `UPDATE admin_complaints
        SET status = 'assigned',
@@ -243,7 +251,7 @@ router.post("/complaints/:complaintId/assign", async (req, res) => {
       complaintId,
       updateType: "assign",
       noteText: note || "Complaint assigned",
-      metadata: { assignedAdminId },
+      metadata: { assignedAdminId, assignedAdminEmail: assignedAdmin.email },
       createdBy: adminId,
     });
 
@@ -259,6 +267,7 @@ router.post("/complaints/:complaintId/assign", async (req, res) => {
       success: true,
       complaintId,
       assignedAdminId,
+      assignedAdminEmail: assignedAdmin.email,
       status: "assigned",
     });
   } catch (error) {

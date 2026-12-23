@@ -220,13 +220,22 @@ export async function search({ pool, q }) {
   };
 }
 
+const quoted = (list) => list.map((value) => `'${value}'`).join(", ");
+const REQUEST_STATUS = "LOWER(TRIM(COALESCE(sr.status, '')))";
+const REQUEST_METHOD = "LOWER(TRIM(COALESCE(NULLIF(p.payment_method, ''), sr.payment_method, '')))";
+/** The tabs and the payment filter of the request list, as conditions the database checks (LOAD-025). */
 const REQUEST_TABS = {
-  all: () => true,
-  live: (row) => isLive(row.status),
-  completed: (row) => isDone(row.status),
-  cancelled: (row) => isCancelled(row.status),
-  payment_due: (row) => ["service_completed", "awaiting_payment", "payment_pending"].includes(lower(row.status)),
-  refunded: (row) => num(row.refunded_amount) > 0,
+  all: "1 = 1",
+  live: `${REQUEST_STATUS} IN (${quoted(ACTIVE_STATUSES)})`,
+  completed: `${REQUEST_STATUS} IN (${quoted(DONE_STATUSES)})`,
+  cancelled: `${REQUEST_STATUS} IN (${quoted(CANCELLED)})`,
+  payment_due: `${REQUEST_STATUS} IN ('service_completed', 'awaiting_payment', 'payment_pending')`,
+  refunded: "COALESCE(p.refunded_amount, 0) > 0",
+};
+const REQUEST_PAYMENTS = {
+  cash: `${REQUEST_METHOD} = 'cash'`,
+  online: `${REQUEST_METHOD} NOT IN ('', 'cash')`,
+  unpaid: `LOWER(TRIM(COALESCE(p.status, ''))) NOT IN (${quoted(PAID_PAYMENT)})`,
 };
 
 function arrivalOf(events) {
@@ -248,7 +257,7 @@ export async function listRequests({ pool, query = {}, now = Date.now() }) {
   const to = query.to ? toMs(query.to) + DAY : now + 60_000;
   const page = clampInt(query.page, 1, 1, 10_000);
   const limit = clampInt(query.limit, 20, 5, 100);
-  const tab = REQUEST_TABS[query.tab] ? query.tab : "all";
+  const tab = Object.hasOwn(REQUEST_TABS, String(query.tab)) ? query.tab : "all";
   const where = ["sr.created_at >= ?", "sr.created_at < ?"];
   const params = [new Date(from), new Date(to)];
   if (query.service) { where.push("LOWER(COALESCE(sr.service_type, '')) LIKE ?"); params.push(`%${lower(query.service)}%`); }
@@ -262,37 +271,40 @@ export async function listRequests({ pool, query = {}, now = Date.now() }) {
                  OR LOWER(COALESCE(sr.address, '')) LIKE ? OR (? <> '' AND REPLACE(COALESCE(sr.contact_phone, u.phone, ''), ' ', '') LIKE ?))`);
     params.push(idSearch(text), like, like, like, digits, `%${digits}%`);
   }
-  const base = await rows(pool, `SELECT sr.id, sr.status, sr.service_type, sr.vehicle_type, sr.vehicle_model, sr.vehicle_brand, sr.address, sr.drop_address,
-         sr.created_at, sr.completed_at, sr.payment_status, sr.payment_method AS request_payment_method,
-         COALESCE(sr.final_price, sr.amount, sr.estimated_price) AS fare,
-         sr.user_id, u.full_name AS customer_name, sr.technician_id, t.name AS technician_name, t.rating AS technician_rating,
-         p.payment_method, p.status AS payment_state, p.amount AS paid_amount, p.technician_amount, p.refunded_amount
-       FROM service_requests sr
+  const priorityRows = await rows(pool, "SELECT DISTINCT target_id AS id FROM admin_actions_log WHERE source = 'action' AND target_type = 'service_request' AND action_type IN ('markHighPriority', 'mark_high_priority')");
+  const high = new Set(priorityRows.map((row) => recordId(row.id)).filter(Boolean));
+  if (query.priority === "high" || query.priority === "normal") {
+    const marked = [...high];
+    if (marked.length) { where.push(`sr.id ${query.priority === "high" ? "IN" : "NOT IN"} (${placeholders(marked)})`); params.push(...marked); }
+    else if (query.priority === "high") where.push("1 = 0");
+  }
+  if (Object.hasOwn(REQUEST_PAYMENTS, String(query.payment))) where.push(REQUEST_PAYMENTS[query.payment]);
+  const tables = `FROM service_requests sr
        LEFT JOIN users u ON u.id = sr.user_id
        LEFT JOIN technicians t ON t.id = sr.technician_id
        LEFT JOIN (SELECT service_request_id, id FROM (SELECT service_request_id, id, ROW_NUMBER() OVER (PARTITION BY service_request_id ORDER BY created_at DESC, id DESC) AS uuid_rank FROM payments) ranked_payments WHERE uuid_rank = 1) lp ON lp.service_request_id = sr.id
        LEFT JOIN payments p ON p.id = lp.id
-       WHERE ${where.join(" AND ")}
-       ORDER BY sr.created_at DESC
-       LIMIT 5000`, params);
-  const priorityRows = await rows(pool, "SELECT DISTINCT target_id AS id FROM admin_actions_log WHERE source = 'action' AND target_type = 'service_request' AND action_type IN ('markHighPriority', 'mark_high_priority')");
-  const high = new Set(priorityRows.map((row) => recordId(row.id)));
-  let filtered = base;
-  if (query.priority === "high") filtered = filtered.filter((row) => high.has(recordId(row.id)));
-  if (query.priority === "normal") filtered = filtered.filter((row) => !high.has(recordId(row.id)));
-  if (query.payment === "cash") filtered = filtered.filter((row) => lower(row.payment_method || row.request_payment_method) === "cash");
-  if (query.payment === "online") filtered = filtered.filter((row) => (row.payment_method || row.request_payment_method) && lower(row.payment_method || row.request_payment_method) !== "cash");
-  if (query.payment === "unpaid") filtered = filtered.filter((row) => !PAID_PAYMENT.includes(lower(row.payment_state)));
-  const counts = Object.fromEntries(Object.entries(REQUEST_TABS).map(([key, test]) => [key, filtered.filter(test).length]));
-  const inTab = filtered.filter(REQUEST_TABS[tab]);
-  const pageRows = inTab.slice((page - 1) * limit, page * limit);
+       WHERE ${where.join(" AND ")}`;
+  const [[counted], pageRows] = await Promise.all([
+    rows(pool, `SELECT ${Object.entries(REQUEST_TABS).map(([key, test]) => `SUM(${test}) AS n_${key}`).join(", ")} ${tables}`, params),
+    rows(pool, `SELECT sr.id, sr.status, sr.service_type, sr.vehicle_type, sr.vehicle_model, sr.vehicle_brand, sr.address, sr.drop_address,
+         sr.created_at, sr.completed_at, sr.payment_status, sr.payment_method AS request_payment_method,
+         COALESCE(sr.final_price, sr.amount, sr.estimated_price) AS fare,
+         sr.user_id, u.full_name AS customer_name, sr.technician_id, t.name AS technician_name, t.rating AS technician_rating,
+         p.payment_method, p.status AS payment_state, p.amount AS paid_amount, p.technician_amount, p.refunded_amount
+       ${tables} AND ${REQUEST_TABS[tab]}
+       ORDER BY sr.created_at DESC, sr.id DESC
+       LIMIT ${limit} OFFSET ${(page - 1) * limit}`, params),
+  ]);
+  const counts = Object.fromEntries(Object.keys(REQUEST_TABS).map((key) => [key, num(counted?.[`n_${key}`])]));
+  const total = counts[tab];
   const ids = pageRows.map((row) => row.id);
   const events = ids.length
     ? await rows(pool, `SELECT request_id, event_type, metadata, created_at FROM request_timeline WHERE request_id IN (${placeholders(ids)}) ORDER BY created_at ASC`, ids)
     : [];
   return {
     from: new Date(from).toISOString(), to: new Date(Math.min(to, now)).toISOString(),
-    counts, total: inTab.length, page, limit, totalPages: Math.max(1, Math.ceil(inTab.length / limit)),
+    counts, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)),
     rows: pageRows.map((row) => {
       const timeline = arrivalOf(events.filter((event) => recordId(event.request_id) === recordId(row.id)));
       const fare = numOrNull(row.fare);

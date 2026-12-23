@@ -3,6 +3,7 @@ import { after, beforeEach, mock, test } from "node:test";
 import mysql from "mysql2/promise";
 import * as db from "../db.js";
 import * as technicianRoutes from "../routes/technicians.js";
+import { istDayKey } from "../services/istTime.js";
 
 process.env.DB_HOST = "simulated.invalid";
 process.env.DB_MIGRATION_MODE = "off";
@@ -26,7 +27,7 @@ const query = async (sql) => {
   if (/FROM technician_wallets/.test(sql)) return [[{ id: 50, technician_id: 7, total_earned: 1000,
     withdrawable_balance: 800, total_paid_out: 200, on_hold_balance: 0, currency: "INR" }]];
   if (/FROM wallet_transactions/.test(sql)) {
-    return [/DATE\(wt.created_at\) as date/.test(sql) ? [{ date: new Date().toISOString().slice(0, 10), amount: 1000 }]
+    return [/ as day, SUM\(wt.amount\)/.test(sql) ? [{ day: istDayKey(Date.now()), amount: 1000 }]
       : [{ today: 1000 }]];
   }
   if (/FROM technician_dues/.test(sql)) return [[{ total: 0 }]];

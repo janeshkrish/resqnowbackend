@@ -58,7 +58,8 @@ test("every failed customer sign-in gets the same answer, after the same passwor
 
 test("only someone with the right password learns the account isn't verified", async () => {
   const answer = await customer("unverified@example.invalid", PASSWORD);
-  assert.deepEqual([answer.status, answer.body], [403, { error: "Account not verified." }]);
+  assert.deepEqual([answer.status, answer.body.code], [403, "EMAIL_NOT_CONFIRMED"]);
+  assert.match(answer.body.error, /confirm your email/i);
 });
 
 test("the right password still signs in", async () => {

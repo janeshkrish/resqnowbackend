@@ -1,5 +1,5 @@
 import { Router } from "express";
-import rateLimit from "express-rate-limit";
+import { limiter, personOrAddress } from "../middleware/limiter.js";
 import { calculateFinalPrice } from "../services/pricing.service.js";
 import { getPlatformPricingConfig } from "../services/platformPricing.js";
 import { fetchTechnicianPricingDefinition } from "../services/technicianPricingStore.js";
@@ -9,11 +9,11 @@ import { customerPricingView } from "../services/dispatchPricingService.js";
 
 const router = Router();
 
-const towingEstimateLimiter = rateLimit({
+const towingEstimateLimiter = limiter({
+  name: "towing-estimate",
+  keyGenerator: personOrAddress,
   windowMs: 60 * 1000,
   max: 40,
-  standardHeaders: true,
-  legacyHeaders: false,
   message: { error: "Too many towing estimate requests. Please try again shortly." },
 });
 

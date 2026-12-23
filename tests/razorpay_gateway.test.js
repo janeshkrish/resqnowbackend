@@ -69,5 +69,5 @@ test("technician dues orders: under ₹1 is refused before Razorpay, and the ord
   const source = readFileSync(new URL("../routes/technicians.js", import.meta.url), "utf8");
   assert.match(source, /RAZORPAY_MIN_ORDER_PAISE = 100/);
   assert.match(source, /res\.json\(\{ \.\.\.order, key_id: RAZORPAY_KEY_ID \}\)/);
-  assert.equal((source.match(/await sendDuesOrder\(res,/g) || []).length, 2, "both dues routes use it");
+  assert.equal((source.match(/router\.post\(["'][^"']+["'], verifyTechnician, sendDuesOrder\)/g) || []).length, 2, "both dues routes use it");
 });

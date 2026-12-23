@@ -1,5 +1,5 @@
 import { recordId, shortId } from "../models/identifiers.js";
-import { istDayStart } from "./istTime.js";
+import { istDaySql, istDayStart } from "./istTime.js";
 import { normalizeRequestStatus } from "./requestStatusWorkflow.js";
 import { titleForEvent } from "./requestEvents.js";
 
@@ -619,7 +619,7 @@ export async function getTechnicianRecord({ pool, technicianId, now = Date.now()
     pool.query(`SELECT reason_code, COUNT(DISTINCT service_request_id) AS n FROM job_monitoring_alerts WHERE technician_id = ? AND first_detected_at >= ? GROUP BY reason_code`, [id, since90]),
     pool.query(`SELECT request_id, metadata, created_at FROM request_timeline WHERE event_type = 'technician_assigned' AND created_at >= ? AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.previousTechnicianId')) = ?`, [since365, String(id)]),
     pool.query(`SELECT t.request_id, t.description, t.metadata, t.created_at, sr.service_type FROM request_timeline t LEFT JOIN service_requests sr ON sr.id = t.request_id WHERE t.event_type = 'cancelled' AND t.actor_type = 'user' AND t.created_at >= ? AND JSON_UNQUOTE(JSON_EXTRACT(t.metadata, '$.technicianId')) = ? ORDER BY t.created_at DESC`, [since365, String(id)]),
-    pool.query(`SELECT DATE(sent_at) AS day, COUNT(*) AS n FROM dispatch_offers WHERE technician_id = ? AND status = 'expired' AND sent_at >= ? GROUP BY DATE(sent_at) HAVING COUNT(*) >= 3 ORDER BY day DESC LIMIT 3`, [id, new Date(now - 14 * 86_400_000)]),
+    pool.query(`SELECT ${istDaySql("sent_at")} AS day, COUNT(*) AS n FROM dispatch_offers WHERE technician_id = ? AND status = 'expired' AND sent_at >= ? GROUP BY day HAVING COUNT(*) >= 3 ORDER BY day DESC LIMIT 3`, [id, new Date(now - 14 * 86_400_000)]),
   ]);
 
   const offers = { sent: 0, accepted: 0, declined: 0, expired: 0, pending: 0 };

@@ -25,7 +25,7 @@ export async function generateInvoicePDF(data) {
 
             doc.fontSize(16).font("Helvetica-Bold").fillColor("#0F172A").text("TAX INVOICE", 400, 45, { align: "right" });
             doc.fontSize(10).font("Helvetica").fillColor("#64748B").text(`Invoice #: ${invoiceNumber(data.invoiceId)}`, 400, 70, { align: "right" });
-            doc.text(`Date: ${new Date().toLocaleDateString()}`, 400, 85, { align: "right" });
+            doc.text(`Date: ${(data.issuedAt ? new Date(data.issuedAt) : new Date()).toLocaleDateString()}`, 400, 85, { align: "right" });
 
             doc.moveDown(2);
 

@@ -109,7 +109,26 @@ const aliasMatch = (normalizedInput, normalizedAlias) => {
   return false;
 };
 
-export function canonicalizeServiceDomain(input) {
+// The two functions below give the same answer for the same words every time, and one search asks them about the same
+// few words thousands of times (nine tenths of its work), so the answers are remembered. The memory is limited: some
+// of the words come from outside.
+const REMEMBER = 2000;
+const LONGEST = 80;
+function remembered(work) {
+  const known = new Map();
+  return (input) => {
+    if (typeof input !== "string" || input.length > LONGEST) return work(input);
+    let answer = known.get(input);
+    if (answer === undefined) {
+      answer = work(input);
+      if (known.size >= REMEMBER) known.clear();
+      known.set(input, answer);
+    }
+    return answer;
+  };
+}
+
+export const canonicalizeServiceDomain = remembered((input) => {
   const n = normalizeText(input);
   if (!n) return "";
   for (const [canonical, aliases] of Object.entries(SERVICE_DOMAIN_ALIASES)) {
@@ -123,9 +142,9 @@ export function canonicalizeServiceDomain(input) {
     }
   }
   return n.replace(/\s+/g, "-");
-}
+});
 
-export function canonicalizeVehicleFamily(input) {
+export const canonicalizeVehicleFamily = remembered((input) => {
   const n = normalizeText(input);
   if (!n) return "";
   // Exact EV identities and explicit electric words take precedence over generic
@@ -142,7 +161,7 @@ export function canonicalizeVehicleFamily(input) {
     }
   }
   return n;
-}
+});
 
 export function normalizeSpecialties(specialties) {
   if (!Array.isArray(specialties)) return [];

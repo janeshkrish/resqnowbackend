@@ -24,6 +24,17 @@ test('reset revokes connected socket rooms, rejects old reconnection and accepts
   version=2;await event(fresh,'disconnect');assert.equal(fresh.connected,false);
 });
 
+test('a database that is busy for a moment does not disconnect the apps',async t=>{
+  let broken=false,asked=0;const server=createServer(),service=new SocketService();
+  service.init(server,{sessionCheckIntervalMs:20,validateSession:createCredentialSessionValidator({getPool:async()=>{asked++;if(broken)throw Error('busy');return{query:async()=>[[{auth_version:0}]]};}})});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const client=io(`http://127.0.0.1:${server.address().port}`,{autoConnect:false,reconnection:false,transports:['websocket'],auth:{token:jwt.sign({id:ID,role:'user',sv:0},process.env.JWT_SECRET)}});
+  t.after(async()=>{client.disconnect();await new Promise(resolve=>service.io.close(resolve));});
+  const connected=event(client,'connect');client.connect();await connected;
+  broken=true;const before=asked;while(asked<before+3)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(client.connected,true);
+});
+
 test('an incoming tracking/room packet is checked against the current version before handling',async t=>{
   let version=0;const server=createServer(),service=new SocketService();
   service.init(server,{sessionCheckIntervalMs:60000,validateSession:createCredentialSessionValidator({getPool:async()=>({query:async()=>[[{auth_version:version}]]})})});

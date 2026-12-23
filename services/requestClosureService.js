@@ -1,6 +1,7 @@
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { releaseTechnicianAvailability } from "./technicianStateService.js";
+import { closePendingOffers } from "./dispatchOfferService.js";
 
 function createHttpError(message, statusCode) {
   const error = new Error(message);
@@ -151,11 +152,12 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
       );
     }
 
+    const closedOfferTechnicianIds = await closePendingOffers(conn, parsedRequestId);
     const [offerUpdateResult] = await conn.execute(
       `UPDATE dispatch_offers
        SET status = 'expired'
        WHERE service_request_id = ?
-         AND LOWER(COALESCE(status, '')) IN ('pending', 'accepted')`,
+         AND LOWER(COALESCE(status, '')) = 'accepted'`,
       [parsedRequestId]
     );
 
@@ -184,7 +186,8 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
       userId: existing.user_id || null,
       technicianId: existing.technician_id || null,
       paymentRowsUpdated,
-      dispatchOffersUpdated: Number(offerUpdateResult?.affectedRows || 0),
+      dispatchOffersUpdated: Number(offerUpdateResult?.affectedRows || 0) + closedOfferTechnicianIds.length,
+      closedOfferTechnicianIds,
       alreadyTerminal: false,
     };
   } catch (error) {

@@ -11,7 +11,7 @@ import crypto from "crypto";
 import { getPool } from "../db.js";
 import { verifyAdmin, verifyTechnician, verifyUser } from "../middleware/auth.js";
 import { socketService } from "../services/socket.js";
-import { generateInvoicePDF } from "../services/invoiceService.js";
+import { invoicePdf } from "../services/invoicePdf.js";
 import { sendInvoiceEmail } from "../services/mailer.js";
 import {
     getPlatformPricingConfig,
@@ -524,15 +524,10 @@ function buildInvoiceData({ invoiceId, request, breakdown, paymentId, orderId })
 async function sendInvoiceEmailFromDatabase({ pool, invoiceId, toEmail, invoiceData }) {
     if (!toEmail) return false;
 
-    const [invoiceRows] = await pool.query(
-        "SELECT invoice_pdf FROM invoices WHERE id = ? LIMIT 1",
-        [invoiceId]
-    );
-    if (invoiceRows.length === 0 || !invoiceRows[0].invoice_pdf) {
-        throw new Error(`Invoice PDF not found in DB for invoice id ${invoiceId}`);
-    }
+    const pdf = await invoicePdf(pool, invoiceId, { data: invoiceData });
+    if (!pdf) throw new Error(`Invoice ${invoiceId} was not found`);
 
-    await sendInvoiceEmail(toEmail, invoiceData, invoiceRows[0].invoice_pdf);
+    await sendInvoiceEmail(toEmail, invoiceData, pdf);
     await pool.execute("UPDATE invoices SET status = ? WHERE id = ?", ["EMAILED", invoiceId]);
     return true;
 }
@@ -746,15 +741,7 @@ async function finalizeCapturedServicePayment({ orderId, paymentId, gatewayPayme
                 ]
             );
         } else {
-            const provisionalInvoiceData = buildInvoiceData({
-                invoiceId: 0,
-                request,
-                breakdown,
-                paymentId,
-                orderId
-            });
-            const invoicePdfBuffer = await generateInvoicePDF(provisionalInvoiceData);
-
+            // Its PDF is made after the payment is saved (services/invoicePdf.js).
             const [insertInvoiceResult] = await conn.execute(
                 `INSERT INTO invoices (
                     user_id,
@@ -776,7 +763,7 @@ async function finalizeCapturedServicePayment({ orderId, paymentId, gatewayPayme
                     orderId,
                     paymentId,
                     breakdown.totalAmount,
-                    invoicePdfBuffer,
+                    null,
                     "GENERATED",
                     requestId,
                     request.technician_id || null,
@@ -864,16 +851,13 @@ async function processFinalizedServicePaymentNotifications(finalized, { paymentM
     const status = finalized.status || "completed";
 
     if (finalized.invoiceId && finalized.customerEmail && finalized.invoiceStatus !== "EMAILED") {
-        try {
-            await sendInvoiceEmailFromDatabase({
-                pool,
-                invoiceId: finalized.invoiceId,
-                toEmail: finalized.customerEmail,
-                invoiceData: finalized.invoiceData
-            });
-        } catch (emailErr) {
-            console.error("[Payments] Invoice email send failed:", emailErr);
-        }
+        // The payment is saved: nobody waits for the PDF and the email (LOAD-022).
+        void sendInvoiceEmailFromDatabase({
+            pool,
+            invoiceId: finalized.invoiceId,
+            toEmail: finalized.customerEmail,
+            invoiceData: finalized.invoiceData
+        }).catch((emailErr) => console.error("[Payments] Invoice email send failed:", emailErr));
     }
 
     void recordRequestEvent({ requestId: finalized.requestId, eventType: "paid", status, actorType: "user", actorId: null, metadata: { paymentMethod } });
@@ -1695,40 +1679,12 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
             );
 
             const invoiceId = invResult.insertId;
-            // generate PDF invoice and store bytes in DB (best effort)
-            try {
-                const invoiceData = {
-                    invoiceId,
-                    requestId,
-                    customerName: "Customer",
-                    customerPhone: "N/A",
-                    customerAddress: reqRows[0].address || "N/A",
-                    pickupAddress: reqRows[0].address || "N/A",
-                    dropAddress: reqRows[0].drop_address || null,
-                    routeDistanceKm: reqRows[0].route_distance_km == null ? null : Number(reqRows[0].route_distance_km),
-                    estimatedDuration: reqRows[0].estimated_duration == null ? null : Number(reqRows[0].estimated_duration),
-                    pricingBreakdown: safeParseObject(reqRows[0].pricing_breakdown_json),
-                    serviceType: reqRows[0].service_type || "Roadside Assistance",
-                    vehicleType: reqRows[0].vehicle_type || "Vehicle",
-                    technicianName: "Assigned Technician",
-                    amount: breakdown.baseAmount,
-                    platformFee: breakdown.platformFee,
-                    paymentFee: breakdown.paymentFee,
-                    totalAmount: breakdown.totalAmount,
-                    paymentMethod: "cash",
-                    transactionId: `CASH_${requestId}`
-                };
-                const pdfBuffer = await generateInvoicePDF(invoiceData);
-                await conn.execute('UPDATE invoices SET invoice_pdf = ? WHERE id = ?', [pdfBuffer, invoiceId]);
-            } catch (pdfErr) {
-                console.error('Invoice generation failed for cash:', pdfErr);
-            }
-
             if (technicianId) {
                 await conn.execute('UPDATE technicians SET jobs_completed = jobs_completed + 1 WHERE id = ?', [technicianId]);
             }
 
             await conn.commit();
+            void invoicePdf(pool, invoiceId).catch((pdfErr) => console.error('Invoice generation failed for cash:', pdfErr));
             paymentDiag("cash_payment_success", {
                 requestId,
                 userId,

@@ -5,7 +5,7 @@ import { socketService } from "../services/socket.js";
 import { closeRequestWithFinanceSync } from "../services/requestClosureService.js";
 import { sendEventEmail } from "../utils/eventEmail.js";
 import { markTechnicianReserved, releaseTechnicianAvailability, JobOwnershipError, isTerminalJobStatus } from "../services/technicianStateService.js";
-import { createPricedDispatchOffer, dispatchOfferPricingFields } from "../services/dispatchOfferService.js";
+import { createPricedDispatchOffer, dispatchOfferPricingFields, tellOffersClosed } from "../services/dispatchOfferService.js";
 import { acceptedPricingSnapshot, customerPricingView, hasAcceptedRequestPricing } from "../services/dispatchPricingService.js";
 
 const ACTIVE_REQUEST_STATES = [
@@ -694,6 +694,7 @@ export async function closeRequest(req, res) {
       });
     }
 
+    tellOffersClosed(socketService, closureResult.closedOfferTechnicianIds, requestId, "This request was closed by ResQNow.");
     if (closureResult.technicianId) {
       socketService.notifyTechnician(closureResult.technicianId, "job:status_update", {
         requestId,
