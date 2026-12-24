@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import express from 'express';
 
+import { isUuid } from '../models/identifiers.js';
+import { withUuidPersistence } from '../models/persistence.js';
 import { resetFleetTripsSchema } from '../models/fleetTripsSchema.js';
 import { createFleetDriverRouter } from '../routes/fleetTrips.js';
 import {
@@ -10,6 +12,7 @@ import {
   newTripToken,
   nextDriverStep,
   readTripToken,
+  releaseFromFleetJobs,
   resolveFleetTrip,
   setFleetDispatch,
   sweepFleetTrips,
@@ -122,7 +125,7 @@ function assignDb({ trips = [], member = {}, vehicle = {}, job = {}, fleet = 1 }
     [/^SELECT \* FROM technician_fleet_vehicles WHERE id = \?/, [[{ id: TRUCK, vehicle_number: 'TN 37 AB 1234', vehicle_type: 'flatbed', status: 'available', ...vehicle }]]],
     [/FROM fleet_trips ft JOIN service_requests sr/, [trips]],
     [/^UPDATE fleet_trips SET status = 'replaced'/, [{ affectedRows: 0 }]],
-    [/^INSERT INTO fleet_trips/, [{ affectedRows: 1 }]],
+    [/^INSERT INTO fleet_trips/, [{ affectedRows: 1, insertId: 0 }]],
     [/^UPDATE service_requests SET assigned_employee_id/, [{ affectedRows: 1 }]],
   ]);
 }
@@ -131,12 +134,49 @@ test('sending a job stores only the hash of the link, and marks the driver and t
   const { pool, calls } = assignDb();
   const result = await assignFleetTrip(pool, { technicianId: OWNER, requestId: JOB, memberId: DRIVER, vehicleId: TRUCK, now: () => new Date('2026-12-09T10:00:00Z') });
   const insert = calls.find((call) => call.sql.startsWith('INSERT INTO fleet_trips'));
-  assert.equal(insert.params[5], hashTripToken(result.token));
+  assert.equal(insert.params[4], hashTripToken(result.token));
   assert.ok(!insert.params.includes(result.token), 'the link itself is never stored');
   assert.equal(result.trip.expiresAt, '2026-12-09T22:00:00.000Z');
   assert.deepEqual(result.driver, { id: DRIVER, name: 'Ravi', phone: '+919800000001' });
   assert.equal(result.vehicle.number, 'TN 37 AB 1234');
   assert.deepEqual(calls.find((call) => call.sql.startsWith('UPDATE service_requests SET assigned_employee_id')).params, [DRIVER, TRUCK, JOB]);
+});
+
+test('sending a job works through the layer that gives every new row its ID', async () => {
+  // As on the real server (T-14): that layer refused the link because it named its own ID.
+  const { pool, calls } = assignDb();
+  const result = await assignFleetTrip(withUuidPersistence(pool), { technicianId: OWNER, requestId: JOB, memberId: DRIVER, vehicleId: TRUCK });
+  const insert = calls.find((call) => call.sql.startsWith('INSERT INTO fleet_trips'));
+  assert.ok(isUuid(insert.params[0]));
+  assert.equal(result.trip.id, insert.params[0], 'the answer carries the ID that was saved');
+  assert.equal(insert.sql.match(/\?/g).length, insert.params.length);
+});
+
+test('driver links keep no hold on the driver, truck or job, which can be removed later', async () => {
+  const { ensureModelRelationships } = await import('../models/constraints.js');
+  const columns = (table, names) => names.map((column_name) => ({ table_name: table, column_name }));
+  const { pool, calls } = fakeDb([
+    [/information_schema\.columns/, [[...columns('fleet_trips', ['id', 'request_id', 'technician_id', 'member_id', 'vehicle_id']),
+      ...columns('service_requests', ['id', 'technician_id']), ...columns('technicians', ['id']),
+      ...columns('technician_team_members', ['id']), ...columns('technician_fleet_vehicles', ['id'])]]],
+    [/information_schema\.key_column_usage/, [[]]],
+    [/^ALTER TABLE/, [{}]],
+  ]);
+  await ensureModelRelationships(pool);
+  const altered = calls.filter((call) => call.sql.startsWith('ALTER TABLE')).map((call) => call.sql);
+  assert.equal(altered.length, 1);
+  assert.match(altered[0], /`service_requests`/);
+});
+
+test('a driver or truck out on a job cannot be removed; one who is back can', async () => {
+  const running = [{ id: 't1', request_id: JOB, member_id: DRIVER, vehicle_id: TRUCK }];
+  const db = (trips) => fakeDb([[/FROM fleet_trips ft JOIN service_requests sr/, [trips]], [/^UPDATE service_requests SET assigned_/, [{ affectedRows: 1 }]]]);
+  for (const [who, word] of [[{ memberId: DRIVER }, 'driver'], [{ vehicleId: TRUCK }, 'truck']]) {
+    await assert.rejects(releaseFromFleetJobs(db(running).pool, { technicianId: OWNER, ...who }), (error) => error.statusCode === 409 && error.message.includes(word));
+  }
+  const { pool, calls } = db([]);
+  await releaseFromFleetJobs(pool, { technicianId: OWNER, memberId: DRIVER });
+  assert.deepEqual(calls.at(-1), { sql: 'UPDATE service_requests SET assigned_employee_id = NULL WHERE assigned_employee_id = ?', params: [DRIVER] });
 });
 
 test('a driver or truck already on a job, a wrong truck, or fleet mode off is refused', async () => {

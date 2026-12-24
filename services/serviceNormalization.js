@@ -144,6 +144,15 @@ export const canonicalizeServiceDomain = remembered((input) => {
   return n.replace(/\s+/g, "-");
 });
 
+const VEHICLE_PREFIX = /^(car|bike|ev|commercial)-/i;
+// Nobody signs up for "SOS" or "Something else", so these go to every technician nearby.
+const OPEN_TO_ALL = new Set(["emergency", "other"]);
+
+/** "car-flat-tire" -> "flat-tire" */
+export const requestServiceDomain = (serviceType) => canonicalizeServiceDomain(String(serviceType || "").replace(VEHICLE_PREFIX, ""));
+export const isEmergencyService = (serviceType) => requestServiceDomain(serviceType) === "emergency";
+export const isOpenToAllService = (serviceType) => OPEN_TO_ALL.has(requestServiceDomain(serviceType));
+
 export const canonicalizeVehicleFamily = remembered((input) => {
   const n = normalizeText(input);
   if (!n) return "";

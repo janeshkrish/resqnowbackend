@@ -161,8 +161,14 @@ test("reassignment selects the nearest compatible truck after excluding the prev
 function registrationStore() {
   const fleet = [];
   const pricing = [];
-  const conn = { execute: async (sql, params) => {
-    if (/DELETE FROM technician_fleet_vehicles/.test(sql)) { fleet.length = 0; return [{ affectedRows: 1 }]; }
+  const running = [];
+  const conn = { query: async (sql, params) => {
+    if (/FROM technician_fleet_vehicles/.test(sql)) return [fleet.filter(row => row.technician_id === params.at(-1) && (params.length === 1 || row.id === params[0]))];
+    if (/FROM fleet_trips/.test(sql)) return [running];
+    throw new Error(`Unexpected SQL: ${sql}`);
+  }, execute: async (sql, params) => {
+    if (/DELETE FROM technician_fleet_vehicles/.test(sql)) { fleet.splice(fleet.findIndex(row => row.id === params[0]), 1); return [{ affectedRows: 1 }]; }
+    if (/UPDATE (technician_team_members|service_requests) SET assigned_vehicle_id = NULL/.test(sql)) return [{ affectedRows: 1 }];
     if (/DELETE FROM technician_services/.test(sql)) { pricing.length = 0; return [{ affectedRows: 1 }]; }
     if (/INSERT INTO technician_fleet_vehicles/.test(sql)) {
       const rows = [];
@@ -183,7 +189,7 @@ function registrationStore() {
     }
     throw new Error(`Unexpected SQL: ${sql}`);
   } };
-  return { conn, fleet, pricing };
+  return { conn, fleet, pricing, running };
 }
 
 const signup = [{ service_domain: "towing", vehicle_categories: ["car"],
@@ -198,6 +204,20 @@ test("registration stores all three selected tow-truck categories without a dupl
   assert.deepEqual(db.fleet.map(row => row.vehicle_type), ["flatbed", "wheel-lift", "heavy-duty-wrecker"]);
   assert.equal(new Set(db.fleet.map(row => row.vehicle_number)).size, 3);
   assert.equal(db.fleet.every(row => row.status === "available"), true);
+});
+
+test("saving a technician's profile again keeps their own trucks, and removes only a placeholder of a type that was unticked", async () => {
+  const db = registrationStore();
+  db.fleet.push({ id: "truck-1", technician_id: 7, vehicle_type: "flatbed", vehicle_number: "TN 37 AB 1234", status: "available" },
+    { id: "truck-2", technician_id: 7, vehicle_type: "flatbed", vehicle_number: "TN 37 AB 5678", status: "maintenance" },
+    { id: "truck-3", technician_id: 7, vehicle_type: "wheel-lift", vehicle_number: "TN 37 CD 1111", status: "available" },
+    { id: "truck-4", technician_id: 7, vehicle_type: "wheel-lift", vehicle_number: "TBD-WHEEL-LIFT", status: "available" });
+  await replaceTechnicianFleetVehicles(db.conn, 7, [{ service_domain: "towing", towing_fleet_types: ["flatbed", "heavy-duty-wrecker"] }]);
+  assert.deepEqual(db.fleet.map(row => row.vehicle_number), ["TN 37 AB 1234", "TN 37 AB 5678", "TN 37 CD 1111", "TBD-HEAVY-DUTY-WRECKER"]);
+
+  db.fleet.at(-1).id = "truck-5";
+  db.running.push({ vehicle_id: "truck-5", member_id: "driver-1" });
+  await assert.rejects(replaceTechnicianFleetVehicles(db.conn, 7, []), /This truck is on a job/);
 });
 
 test("registration's pricing save/read round trip retains the selected truck types", async () => {

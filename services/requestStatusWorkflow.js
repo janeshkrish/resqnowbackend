@@ -148,6 +148,16 @@ function isPaymentMarkedPaid(paymentStatus) {
   return ["paid", "completed"].includes(String(paymentStatus || "").trim().toLowerCase());
 }
 
+/**
+ * A job's status once it is paid. A towing job closes if its work is done (T-48); an old app could pay for it
+ * earlier, and then it stays on its stage and closes when the technician finishes.
+ */
+export function statusAfterPayment({ status, serviceType }) {
+  if (!isTowingServiceType(serviceType)) return "completed";
+  const current = normalizeStatusForWorkflow(status, { towing: true });
+  return ["service_completed", "payment_pending", "closed"].includes(current) ? "closed" : status;
+}
+
 function validateTowingTransition({ currentStatus, nextStatus, paymentStatus }) {
   const current = normalizeStatusForWorkflow(currentStatus, { towing: true }) || "assigned";
   const next = normalizeStatusForWorkflow(nextStatus, { towing: true });

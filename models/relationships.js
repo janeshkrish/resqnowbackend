@@ -17,6 +17,7 @@ export const COLUMN_TARGETS = Object.freeze({
   user_id: "users", customer_id: "users", technician_id: "technicians",
   service_request_id: "service_requests", request_id: "service_requests", current_job_id: "service_requests",
   assigned_vehicle_id: "technician_fleet_vehicles", assigned_employee_id: "technician_team_members",
+  vehicle_id: "technician_fleet_vehicles", member_id: "technician_team_members",
   wallet_id: "technician_wallets", wallet_transaction_id: "wallet_transactions", payment_id: "payments",
   payout_id: "payouts", withdrawal_request_id: "withdrawal_requests", complaint_id: "admin_complaints",
   service_id: "service_master", vehicle_category_id: "vehicle_category_master",
@@ -79,6 +80,10 @@ export const JSON_ID_TARGETS = Object.freeze({
 });
 
 export const MODEL_TABLES = Object.freeze(Object.keys(TABLES));
+
+// Driver links are a log: the driver, the truck or the account may be removed later, so the database
+// must not hold on to them with foreign keys.
+export const UNLINKED_TABLES = Object.freeze(["fleet_trips"]);
 
 // Source schemas accepted during the v1 -> v2 deployment transfer only.
 export const RETIRED_TABLES = Object.freeze([

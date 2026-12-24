@@ -3,8 +3,8 @@ import { getPool } from "../db.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { parseJson, toPositiveInt } from "./utils.js";
 
-const COMPLETED_STATUSES = new Set(["completed", "paid"]);
-const CANCELLED_STATUSES = new Set(["cancelled", "closed", "rejected"]);
+const COMPLETED_STATUSES = new Set(["completed", "paid", "closed"]);
+const CANCELLED_STATUSES = new Set(["cancelled", "rejected"]);
 
 const asNumber = (value) => {
   const parsed = Number(value);
@@ -141,8 +141,8 @@ async function fetchTechnicianAggregate(pool, technicianId) {
       .query(
         `SELECT
            COUNT(*) AS total_jobs,
-           SUM(CASE WHEN LOWER(COALESCE(status, '')) IN ('completed', 'paid') THEN 1 ELSE 0 END) AS completed_jobs,
-           SUM(CASE WHEN LOWER(COALESCE(status, '')) IN ('cancelled', 'closed', 'rejected') THEN 1 ELSE 0 END) AS cancelled_jobs
+           SUM(CASE WHEN LOWER(COALESCE(status, '')) IN ('completed', 'paid', 'closed') THEN 1 ELSE 0 END) AS completed_jobs,
+           SUM(CASE WHEN LOWER(COALESCE(status, '')) IN ('cancelled', 'rejected') THEN 1 ELSE 0 END) AS cancelled_jobs
          FROM service_requests
          WHERE technician_id = ?`,
         [technicianId]
@@ -379,7 +379,7 @@ export async function getAdminRequestDetails(req, res) {
 
     const [paymentRows, invoiceRows, timelineRows, attachmentRows, actionRows] = await Promise.all([
       pool
-        .query("SELECT * FROM payments WHERE service_request_id = ? ORDER BY created_at DESC, id DESC LIMIT 1", [requestId])
+        .query("SELECT * FROM payments WHERE service_request_id = ? ORDER BY settlement_key IS NULL, created_at DESC, id DESC LIMIT 1", [requestId])
         .then(([result]) => result),
       pool
         .query("SELECT * FROM invoices WHERE service_request_id = ? ORDER BY created_at DESC, id DESC LIMIT 1", [requestId])

@@ -36,7 +36,7 @@ const publicTotals = keepFor(5 * 60 * 1000, async () => {
         pool.query("SELECT COUNT(*) AS count FROM technicians WHERE LOWER(COALESCE(status, '')) = 'approved'"),
         pool.query("SELECT COUNT(*) AS count FROM service_requests"),
         pool.query(
-            "SELECT COUNT(*) AS count FROM service_requests WHERE LOWER(COALESCE(status, '')) IN ('completed', 'paid')"
+            "SELECT COUNT(*) AS count FROM service_requests WHERE LOWER(COALESCE(status, '')) IN ('completed', 'paid', 'closed')"
         ),
     ]);
     return {

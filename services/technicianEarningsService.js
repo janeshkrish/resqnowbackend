@@ -2,7 +2,7 @@ import { recordId } from "../models/identifiers.js";
 import { calculateFinalPrice } from "./pricing.service.js";
 import { getPlatformPricingConfig, getServiceMatrixAmount, normalizeTowingPricingRules } from "./platformPricing.js";
 import { calculateTechnicianServiceRowPayout, estimateTechnicianPayoutAsync } from "./pricingEstimator.js";
-import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceNormalization.js";
+import { canonicalizeVehicleFamily, isOpenToAllService, requestServiceDomain } from "./serviceNormalization.js";
 import { fetchTechnicianPricingDefinition } from "./technicianPricingStore.js";
 import { isTowingServiceType } from "./towingServiceType.js";
 import { fleetPricingFor } from "./towingQuoteService.js";
@@ -246,7 +246,7 @@ async function estimateRegisteredTowingEarning({ request, technicianId, connecti
 async function estimateRegisteredStandardEarning({ request, technician, technicianId, connection }) {
   if (!technicianId) return null;
   const vehicle = resolveVehicleType(request);
-  const domain = canonicalizeServiceDomain(String(request.service_type ?? request.serviceType ?? "").replace(/^(car|bike|ev|commercial)-/i, ""));
+  const domain = requestServiceDomain(request.service_type ?? request.serviceType);
   if (!domain || !vehicle) return null;
   const policy = getVehicleServicePolicy(request);
   if (policy.invalidCode) return null;
@@ -278,6 +278,16 @@ async function estimateRegisteredStandardEarning({ request, technician, technici
   } };
 }
 
+/** SOS and "Something else": nobody has a price for them, so the price set in Admin > Pricing is used. */
+async function estimateOpenToAllEarning({ request, technicianId }) {
+  if (!technicianId) return null;
+  const serviceType = request.service_type ?? request.serviceType;
+  const vehicle = resolveVehicleType(request);
+  const amount = toPositiveMoney(getServiceMatrixAmount(serviceType, vehicle, await getPlatformPricingConfig()));
+  return amount == null ? null : { amount, currency: "INR", source: "platform_base",
+    breakdown: { service_type: requestServiceDomain(serviceType), vehicle_type: vehicle, subtotal: amount } };
+}
+
 export async function estimateTechnicianEarningForRequest({
   request,
   technician = null,
@@ -287,9 +297,10 @@ export async function estimateTechnicianEarningForRequest({
 }) {
   const normalizedTechnicianId = toTechnicianId(technicianId ?? technician?.id ?? technician?.technician_id ?? request?.technician_id);
   if (requireRegisteredPricing) {
-    return isTowingServiceType(request?.service_type ?? request?.serviceType)
-      ? estimateRegisteredTowingEarning({ request, technicianId: normalizedTechnicianId, connection })
-      : estimateRegisteredStandardEarning({ request, technician, technicianId: normalizedTechnicianId, connection });
+    const serviceType = request?.service_type ?? request?.serviceType;
+    if (isTowingServiceType(serviceType)) return estimateRegisteredTowingEarning({ request, technicianId: normalizedTechnicianId, connection });
+    const own = await estimateRegisteredStandardEarning({ request, technician, technicianId: normalizedTechnicianId, connection });
+    return own ?? (isOpenToAllService(serviceType) ? estimateOpenToAllEarning({ request, technicianId: normalizedTechnicianId }) : null);
   }
   const assignedTechnicianId = toTechnicianId(request?.technician_id ?? request?.technicianId);
   const stored = toPositiveMoney(request?.technician_estimated_earning ?? request?.technicianEstimatedEarning);

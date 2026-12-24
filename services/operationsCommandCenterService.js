@@ -8,6 +8,7 @@ import { MonitoringWorkerQueue } from "./monitoringWorkerQueue.js";
 import { getRoute } from "./routeService.js";
 import { loadTechnicianFleetVehicles } from "./towTruckCapability.js";
 import { isTowingServiceType } from "./towingServiceType.js";
+import { isEmergencyService } from "./serviceNormalization.js";
 
 const ACTIVE_MONITORING_STATUSES = new Set([
   "assigned",
@@ -74,6 +75,8 @@ const SCHEDULE_GRACE_MINUTES = 15;
 const GPS_INACTIVITY_MINUTES = 8;
 const SLA_WARNING_MINUTES = 20;
 const PROGRESS_STALE_MINUTES = 20;
+// A request nobody took is an alarm for a day; after that it is an old request, not an emergency.
+const WAITING_ALERT_HOURS = 24;
 
 const etaCache = new Map();
 let activeMonitorCyclePromise = null;
@@ -123,6 +126,8 @@ export function getMonitoringRules() {
   return {
     intervalSeconds: Math.round(getMonitorIntervalMs() / 1000),
     rules: [
+      { code: "sos_waiting", label: "SOS without a technician", threshold: "at once, until a technician is found" },
+      { code: "no_technician", label: "No technician found", threshold: "when the search gives up, until a technician is found" },
       { code: "start_delay", label: "Not moving after accepting", threshold: "3 min after accepting" },
       { code: "movement_stationary", label: "Stopped on the way", threshold: "under 80 m in 8 min, more than 300 m from the customer" },
       { code: "gps_inactive", label: "GPS stopped updating", threshold: `${GPS_INACTIVITY_MINUTES} min without a position` },
@@ -301,6 +306,58 @@ async function fetchActiveJobs(pool) {
     statuses
   );
   return rows || [];
+}
+
+/** Requests still without a technician that an admin must know about: every SOS, and any search that gave up. */
+async function fetchWaitingRequests(pool) {
+  const [rows] = await pool.query(
+    `SELECT
+       sr.id AS request_id,
+       sr.user_id,
+       sr.technician_id,
+       sr.service_type,
+       sr.status,
+       sr.created_at,
+       sr.dispatch_exhausted_at,
+       sr.created_at >= DATE_SUB(NOW(), INTERVAL ${WAITING_ALERT_HOURS} HOUR) AS is_recent,
+       TIMESTAMPDIFF(MINUTE, sr.created_at, NOW()) AS waiting_minutes,
+       COALESCE(sr.customer_location_lat, sr.location_lat) AS customer_lat,
+       COALESCE(sr.customer_location_lng, sr.location_lng) AS customer_lng
+     FROM service_requests sr
+     WHERE sr.technician_id IS NULL
+       AND sr.status = 'pending'
+       AND (sr.dispatch_exhausted_at IS NOT NULL
+         OR sr.service_type LIKE '%emergency%'
+         OR EXISTS (SELECT 1 FROM job_monitoring_alerts a WHERE a.service_request_id = sr.id AND a.is_active = 1))`
+  );
+  return rows || [];
+}
+
+/** The alert for a request nobody has taken yet; none once a technician has it. */
+export function evaluateWaitingRequest(job) {
+  if (!Number(job.is_recent)) return [];
+  const sos = isEmergencyService(job.service_type);
+  if (!sos && job.dispatch_exhausted_at == null) return [];
+  const gaveUp = job.dispatch_exhausted_at != null;
+  const reasonText = sos
+    ? `SOS request: ${gaveUp ? "no technician could be found" : "no technician has accepted yet"}. Call the customer now.`
+    : "No technician accepted this request. Assign one or call the customer.";
+  return [{
+    reasonCode: sos ? "sos_waiting" : "no_technician",
+    reasonText,
+    riskLevel: "red",
+    etaMinutes: null,
+    etaArrival: null,
+    slaDeadline: null,
+    metadata: { waitingMinutes: toNumber(job.waiting_minutes) },
+    message: `${sos ? "SOS without a technician" : "No technician found"} - Job #${shortId(job.request_id)}`,
+    requestId: recordId(job.request_id),
+    technicianId: null,
+    customerLat: toNumber(job.customer_lat),
+    customerLng: toNumber(job.customer_lng),
+    technicianLat: null,
+    technicianLng: null,
+  }];
 }
 
 async function fetchExistingAlerts(pool, requestIds) {
@@ -751,7 +808,7 @@ async function persistAlertsForJob(pool, job, alerts, existingAlerts, resolveQue
       riskLevel: alert.riskLevel,
       etaMinutes: alert.etaMinutes != null ? round(alert.etaMinutes, 2) : null,
       at: new Date().toISOString(),
-      message: `Potential Delay Detected - Job #${shortId(job.request_id)}`,
+      message: alert.message || `Potential Delay Detected - Job #${shortId(job.request_id)}`,
     });
   }
 
@@ -798,8 +855,8 @@ async function executeOperationsCommandCenterCycle({ trigger = "scheduler" } = {
   const context = buildMonitoringContext();
   await resolveTerminalJobAlerts(pool);
 
-  const jobs = await fetchActiveJobs(pool);
-  if (jobs.length === 0) {
+  const [jobs, waiting] = await Promise.all([fetchActiveJobs(pool), fetchWaitingRequests(pool)]);
+  if (jobs.length === 0 && waiting.length === 0) {
     monitorState.lastRunAt = new Date().toISOString();
     return {
       trigger,
@@ -815,7 +872,7 @@ async function executeOperationsCommandCenterCycle({ trigger = "scheduler" } = {
   const fleetRequestIds = jobs.filter((job) => Number(job.technician_fleet_dispatch) === 1).map((job) => recordId(job.request_id));
   const [historyByRequest, existingAlertsByRequest, fleetTripsByRequest] = await Promise.all([
     fetchRecentLocationHistory(pool, requestIds),
-    fetchExistingAlerts(pool, requestIds),
+    fetchExistingAlerts(pool, [...requestIds, ...waiting.map((job) => recordId(job.request_id))]),
     fetchFleetTripsByRequest(pool, fleetRequestIds),
   ]);
 
@@ -834,13 +891,18 @@ async function executeOperationsCommandCenterCycle({ trigger = "scheduler" } = {
     }
     await persistAlertsForJob(pool, job, alerts, existingAlerts, resolveQueue);
   });
+  for (const job of waiting) {
+    const alerts = evaluateWaitingRequest(job);
+    alertsDetected += alerts.length;
+    await persistAlertsForJob(pool, job, alerts, existingAlertsByRequest.get(recordId(job.request_id)) || [], resolveQueue);
+  }
 
   const alertsResolved = await resolveAlertsById(pool, resolveQueue);
 
   monitorState.lastRunAt = new Date().toISOString();
   socketService.notifyAdmins("admin:command_center_cycle", {
     at: monitorState.lastRunAt,
-    jobsScanned: jobs.length,
+    jobsScanned: jobs.length + waiting.length,
     alertsDetected,
     alertsResolved,
     trigger,
@@ -848,7 +910,7 @@ async function executeOperationsCommandCenterCycle({ trigger = "scheduler" } = {
 
   return {
     trigger,
-    jobsScanned: jobs.length,
+    jobsScanned: jobs.length + waiting.length,
     alertsDetected,
     alertsResolved,
     workerFailures: processingResult.failed,
@@ -965,7 +1027,7 @@ export async function getActiveMonitoringAlerts() {
         },
         technician: {
           id: recordId(row.technician_id),
-          name: row.technician_name || `Technician #${shortId(row.technician_id)}`,
+          name: row.technician_name || (row.technician_id ? `Technician #${shortId(row.technician_id)}` : "No technician yet"),
           phone: row.technician_phone || "",
           rating: toNumber(row.technician_rating),
           acceptanceRate: toNumber(row.acceptance_rate),

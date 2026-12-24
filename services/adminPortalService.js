@@ -282,7 +282,7 @@ export async function listRequests({ pool, query = {}, now = Date.now() }) {
   const tables = `FROM service_requests sr
        LEFT JOIN users u ON u.id = sr.user_id
        LEFT JOIN technicians t ON t.id = sr.technician_id
-       LEFT JOIN (SELECT service_request_id, id FROM (SELECT service_request_id, id, ROW_NUMBER() OVER (PARTITION BY service_request_id ORDER BY created_at DESC, id DESC) AS uuid_rank FROM payments) ranked_payments WHERE uuid_rank = 1) lp ON lp.service_request_id = sr.id
+       LEFT JOIN (SELECT service_request_id, id FROM (SELECT service_request_id, id, ROW_NUMBER() OVER (PARTITION BY service_request_id ORDER BY settlement_key IS NULL, created_at DESC, id DESC) AS uuid_rank FROM payments) ranked_payments WHERE uuid_rank = 1) lp ON lp.service_request_id = sr.id
        LEFT JOIN payments p ON p.id = lp.id
        WHERE ${where.join(" AND ")}`;
   const [[counted], pageRows] = await Promise.all([
