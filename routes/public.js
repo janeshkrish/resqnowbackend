@@ -19,6 +19,7 @@ import {
 import { getRoute, normalizeRouteServiceError } from "../services/routeService.js";
 import { FuelPriceError, getFuelPriceService } from "../services/fuelPriceService.js";
 import { getServicePrices } from "../services/servicePrices.js";
+import { website } from "../services/website.js";
 import { EvChargingError, getEvChargingService, getFuelStationService } from "../services/evChargingService.js";
 import { getVehiclePhotoService } from "../services/vehiclePhotoService.js";
 import { getMapTileService, MapTileError } from "../services/mapTiles.js";
@@ -262,6 +263,22 @@ router.get("/stats", async (req, res) => {
     } catch (error) {
         console.error("[Public Stats] Error:", error);
         res.status(500).json({ error: "Failed to fetch stats" });
+    }
+});
+
+/**
+ * GET /api/public/site
+ * What the company website shows besides counts and prices: the cities served now, the next ones, how to write
+ * or visit, and the public pages (services/website.js).
+ */
+router.get("/site", async (_req, res) => {
+    try {
+        const site = await website.site();
+        res.set("Cache-Control", "public, max-age=60");
+        return res.json(site);
+    } catch (error) {
+        console.error("[Website] Error:", error?.message || error);
+        return res.status(500).json({ error: "Could not load this. Try again.", code: "site_failed" });
     }
 });
 

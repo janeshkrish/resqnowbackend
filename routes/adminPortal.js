@@ -11,6 +11,7 @@ import { coverage as defaultCoverage } from "../services/coverage/index.js";
 import { createAppAnalyticsAdminRouter } from './appAnalytics.js';
 import { technicianPasswordHelp } from "../services/passwordHelpDefault.js";
 import { technicianJoinRequests } from "../services/joinRequestsDefault.js";
+import { website as defaultWebsite } from "../services/website.js";
 
 // Reads for the redesigned admin portal. Every action (assign, refund, approve, pay out…) keeps
 // using the existing admin endpoints; this router only adds the views those endpoints lacked.
@@ -22,6 +23,7 @@ export function createAdminPortalRouter({
   coverage = defaultCoverage,
   passwordHelp = technicianPasswordHelp,
   joinRequests = technicianJoinRequests,
+  website = defaultWebsite,
 } = {}) {
   const router = Router();
   router.use(guard);
@@ -99,6 +101,8 @@ export function createAdminPortalRouter({
   router.get("/alerts/rules", read("alertRules", async () => getMonitoringRules()));
   router.get("/audit", read("audit", (pool, req) => portal.listAudit({ pool, query: req.query, now: now() })));
   router.post("/notifications/read-all", read("notificationsReadAll", (pool) => portal.markAllNotificationsRead({ pool })));
+  router.get("/website", read("website", () => website.settings()));
+  router.put("/website", read("websiteSave", (_pool, req) => website.save(req.body, adminActorId(req))));
   router.get("/settings", read("settings", async (_pool, req) => ({
     admin: { email: req.adminEmail || null },
     dispatch: getDispatchSettings(),

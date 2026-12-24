@@ -14,6 +14,7 @@ import * as passwordHelp from "./passwordHelp.js";
 import * as joinRequests from "./joinRequests.js";
 import * as voiceLearning from "./voiceLearning.js";
 import * as fleetTrips from "./fleetTrips.js";
+import * as website from "./website.js";
 
 export const TABLES = Object.freeze({
   ...identity,
@@ -32,4 +33,5 @@ export const TABLES = Object.freeze({
   ...joinRequests,
   ...voiceLearning,
   ...fleetTrips,
+  ...website,
 });
