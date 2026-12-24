@@ -2,6 +2,7 @@ import { recordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { truckNumber } from "../services/truckNumber.js";
+import { toPoint } from "../services/coverage/geo.js";
 import { parseJson, toPositiveInt } from "./utils.js";
 
 const COMPLETED_STATUSES = new Set(["completed", "paid", "closed"]);
@@ -32,9 +33,11 @@ function verificationStatus(value, fallback = "pending") {
 }
 
 function calculateDistanceKm(lat1, lng1, lat2, lng2) {
-  const points = [lat1, lng1, lat2, lng2].map(Number);
-  if (!points.every(Number.isFinite)) return null;
-  const [aLat, aLng, bLat, bLng] = points;
+  const from = toPoint(lat1, lng1);
+  const to = toPoint(lat2, lng2);
+  if (!from || !to) return null;
+  const { lat: aLat, lng: aLng } = from;
+  const { lat: bLat, lng: bLng } = to;
   const earthRadiusKm = 6371;
   const toRadians = (degrees) => (degrees * Math.PI) / 180;
   const dLat = toRadians(bLat - aLat);

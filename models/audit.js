@@ -11,7 +11,8 @@ export async function recordApprovalAudit(pool, { technicianId, action, previous
 
 export async function listApprovalAudit(pool, technicianId) {
   const [rows] = await pool.query(
-    `SELECT id, technician_id, action_type AS action, previous_status, new_status, reason, admin_id, created_at
+    `SELECT id, technician_id, action_type AS action, previous_status, new_status, reason, admin_id,
+            (SELECT a.email FROM users a WHERE a.id = admin_actions_log.admin_id) AS admin_email, created_at
      FROM admin_actions_log WHERE source = 'approval' AND technician_id = ? ORDER BY created_at DESC, id DESC`,
     [technicianId]
   );

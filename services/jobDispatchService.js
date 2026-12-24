@@ -21,6 +21,7 @@ import { createPricedDispatchOffer, dispatchOfferPricingFields } from "./dispatc
 import { buildDispatchPricingSnapshot, readDispatchPricingSnapshot, customerPricingView } from "./dispatchPricingService.js";
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport, loadChargingServiceProfiles } from "./vehicleServiceCompatibility.js";
 import { parseServicePoint } from "../utils/coordinates.js";
+import { toPoint } from "./coverage/geo.js";
 import { technicianRangeKm } from "./technicianRange.js";
 import { nearbyTechnicianSql } from "./technicianSearch.js";
 
@@ -138,9 +139,9 @@ export const jobDispatchService = {
         else if (tech.fleet_spare_units != null && Number(tech.fleet_spare_units) <= 0) reasons.push("busy");
         if (tech.admin_hidden != null && Boolean(Number(tech.admin_hidden))) reasons.push("hidden_by_admin");
 
-        const tLat = Number(tech.latitude);
-        const tLng = Number(tech.longitude);
-        if (!Number.isFinite(tLat) || !Number.isFinite(tLng)) reasons.push("missing_location");
+        // An empty location is no location: as a number it would be 0,0, in the sea 8,500 km away (T-55).
+        const place = toPoint(tech.latitude, tech.longitude);
+        if (!place) reasons.push("missing_location");
 
         const type = canonicalizeDomain(tech.service_type);
         const specialties = safeParse(tech.specialties);
@@ -168,8 +169,8 @@ export const jobDispatchService = {
         }
 
         let distKm = null;
-        if (Number.isFinite(tLat) && Number.isFinite(tLng)) {
-            distKm = getDistanceFromLatLonInKm(userLat, userLng, tLat, tLng);
+        if (place) {
+            distKm = getDistanceFromLatLonInKm(userLat, userLng, place.lat, place.lng);
             // A missing or 0 range is the 10 km default, never "anywhere".
             const allowedByTechRange = distKm <= technicianRangeKm(tech);
             const allowedByGlobalRadius = globalRadius ? distKm <= globalRadius : true;

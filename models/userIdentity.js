@@ -29,6 +29,31 @@ export async function findAdmin(pool, idOrEmail) {
   return rows[0] || null;
 }
 
+/** What people call an admin: their name, or the first part of their email while the name is still the automatic "Admin". */
+export function adminDisplayName({ full_name: fullName, email } = {}) {
+  const name = String(fullName || "").trim();
+  if (name && name.toLowerCase() !== "admin") return name;
+  return String(email || "").split("@")[0].trim() || "Admin";
+}
+
+/**
+ * Turns the admin ids of a list into names with one read: `(id) => name`, or null for no id (T-53).
+ * An id nobody has any more is "Admin". Records from before the ids hold the email address.
+ */
+export async function adminNamer(pool, ids) {
+  const wanted = [...new Set((ids || []).filter(isUuid).map((id) => id.toLowerCase()))];
+  const names = new Map();
+  if (wanted.length) {
+    const [rows] = await pool.query(`SELECT id, full_name, email FROM users WHERE id IN (${wanted.map(() => "?").join(", ")})`, wanted);
+    for (const row of rows) names.set(String(row.id).toLowerCase(), adminDisplayName(row));
+  }
+  return (id) => {
+    const value = String(id ?? "").trim();
+    if (!value) return null;
+    return names.get(value.toLowerCase()) || adminDisplayName({ email: value.includes("@") ? value : "" });
+  };
+}
+
 export function adminActorId(req) {
   return req.adminExtended?.adminId || req.admin?.userId || req.admin?.id || null;
 }

@@ -1,4 +1,5 @@
 import { recordId, idSearch, shortId } from "../models/identifiers.js";
+import { adminNamer } from "../models/userIdentity.js";
 import { ACTIVE_STATUSES, DONE_STATUSES, maskPhone, phaseOf } from "./adminMonitorService.js";
 import { ADMIN_NOTIFICATION_TYPE_FILTER_VALUES } from "./adminNotificationTypes.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceNormalization.js";
@@ -659,6 +660,7 @@ export async function getCustomer({ pool, customerId }) {
     rows(pool, "SELECT id, admin_id, note_text AS note, created_at FROM account_notes WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 50", [customerId]),
     rows(pool, "SELECT service_request_id, rating FROM reviews WHERE user_id = ?", [customerId]),
   ]);
+  const nameOf = await adminNamer(pool, notes.map((row) => row.admin_id));
   const ratingMap = new Map(reviews.map((row) => [String(row.service_request_id), num(row.rating)]));
   const paid = payments.filter((row) => PAID_PAYMENT.includes(lower(row.status)));
   const live = requests.find((row) => isLive(row.status));
@@ -679,7 +681,7 @@ export async function getCustomer({ pool, customerId }) {
     })),
     payments: payments.map((row) => ({ id: row.id, requestId: row.service_request_id, method: row.payment_method, status: row.status, amount: numOrNull(row.amount), refunded: numOrNull(row.refunded_amount) || 0, reference: row.razorpay_payment_id || null, at: iso(row.created_at) })),
     vehicles: vehicles.map((row) => ({ id: row.id, type: canonicalizeVehicleFamily(row.type) || lower(row.type), make: row.make || null, model: row.model || null, plate: row.license_plate || null })),
-    notes: notes.map((row) => ({ id: row.id, by: row.admin_id || "admin", text: row.note, at: iso(row.created_at) })),
+    notes: notes.map((row) => ({ id: row.id, by: nameOf(row.admin_id) || "Admin", text: row.note, at: iso(row.created_at) })),
   };
 }
 
@@ -854,13 +856,14 @@ export async function getHandledAlerts({ pool, now = Date.now() }) {
     ? await rows(pool, `SELECT admin_id, action_type, target_id, metadata, created_at FROM admin_actions_log
                         WHERE source = 'action' AND target_type IN ('service_request', 'request') AND target_id IN (${placeholders(ids)}) AND created_at >= ? ORDER BY created_at ASC`, [...ids, new Date(dayStart)])
     : [];
+  const nameOf = await adminNamer(pool, actions.map((action) => action.admin_id));
   return resolved.map((row) => {
     const mine = actions.filter((action) => String(action.target_id) === String(row.service_request_id)
       && (toMs(action.created_at) ?? 0) >= (toMs(row.first_detected_at) ?? 0) && (toMs(action.created_at) ?? 0) <= (toMs(row.resolved_at) ?? now) + 60_000);
     return {
       id: row.id, requestId: row.service_request_id, code: row.reason_code, text: row.reason_text, technician: row.technician_name || null,
       flaggedAt: iso(row.first_detected_at), resolvedAt: iso(row.resolved_at),
-      actions: mine.map((action) => ({ type: action.action_type, by: action.admin_id, at: iso(action.created_at) })),
+      actions: mine.map((action) => ({ type: action.action_type, by: nameOf(action.admin_id) || "Admin", at: iso(action.created_at) })),
     };
   });
 }
@@ -881,9 +884,10 @@ export async function listAudit({ pool, query = {}, now = Date.now() }) {
     const plain = String(type || "").replace(/^adminExtended\.[a-z]+\./i, "");
     return Object.entries(AUDIT_GROUPS).find(([, types]) => types.includes(plain))?.[0] || "other";
   };
+  const nameOf = await adminNamer(pool, list.map((row) => row.admin_id));
   const text = lower(query.search).replace(/^#/, "");
   const enriched = list.map((row) => ({
-    id: row.id, by: row.admin_id || "admin", type: String(row.action_type || "").replace(/^adminExtended\.[a-z]+\./i, ""), group: groupOf(row.action_type),
+    id: row.id, by: nameOf(row.admin_id) || "Admin", type: String(row.action_type || "").replace(/^adminExtended\.[a-z]+\./i, ""), group: groupOf(row.action_type),
     targetType: row.target_type || null, targetId: row.target_id ?? null, metadata: parseJson(row.metadata, null), at: iso(row.created_at),
   }));
   const searched = text ? enriched.filter((row) => [row.type, row.targetId, JSON.stringify(row.metadata || {}), row.by].some((value) => lower(value).includes(text))) : enriched;

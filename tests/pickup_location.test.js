@@ -70,6 +70,17 @@ test("dispatch treats a missing job location as invalid, not as 0,0", () => {
   assert.equal(good.userLng, CHENNAI.lng);
 });
 
+test("a technician without a location is 'no location', not 8,500 km away (T-55)", () => {
+  const technician = { status: "approved", is_active: 1, is_available: 1, service_area_range: 50, service_type: "battery", specialties: '["battery"]', vehicle_types: '{"car":true}' };
+  const criteria = jobDispatchService.buildRequestCriteria({ location_lat: CHENNAI.lat, location_lng: CHENNAI.lng, service_type: "car-battery", vehicle_type: "car" });
+  for (const [latitude, longitude] of [[null, null], [undefined, undefined], ["", ""], [0, 0], ["0.00000000", "0.00000000"], [CHENNAI.lat, null]]) {
+    const result = jobDispatchService.evaluateTechnicianForRequest({ ...technician, latitude, longitude }, criteria);
+    assert.deepEqual([result.eligible, result.reasons, result.distanceKm], [false, ["missing_location"], null], `${latitude}, ${longitude}`);
+  }
+  const near = jobDispatchService.evaluateTechnicianForRequest({ ...technician, latitude: "13.08270000", longitude: "80.27070000" }, criteria);
+  assert.deepEqual([near.eligible, near.reasons, near.distanceKm], [true, [], 0]);
+});
+
 async function sendTechnicianLocation(body) {
   const handler = technicianRoutes.stack.find((layer) => layer.route?.path === "/location" && layer.route.methods.patch).route.stack.at(-1).handle;
   const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(payload) { this.body = payload; return this; } };

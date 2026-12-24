@@ -373,7 +373,7 @@ test("Customers: plan, live request, spend and tabs; one customer's totals and h
   assert.equal(customer.live.id, 5502);
   assert.deepEqual(customer.totals, { requests: 2, cancelled: 0, spent: 450, paidJobs: 1, ratingGiven: 5, ratings: 1 });
   assert.equal(customer.requests.find((row) => row.id === 5318).rating, 5);
-  assert.equal(customer.notes[0].by, "ops@resqnow.org");
+  assert.equal(customer.notes[0].by, "ops", "a note from before the ids holds an email address");
   assert.equal(await getCustomer({ pool: fakePool([[/./, []]]), customerId: 9 }), null);
 });
 

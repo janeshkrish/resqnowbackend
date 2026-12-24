@@ -1311,10 +1311,18 @@ async function insertTechnicianSignup(connection, body, credentials, passwordHas
 
 const signupAgreementsAccepted = (body) => !body.dynamic_pricing_config || (body.consent?.agreed === true && body.technician_agreement_accepted === true);
 
+// Jobs go to the garages near the customer, so one without a place on the map would never get any (T-55).
+// Sign-up lets people skip the pin; an admin sets it before approving.
+const SHOP_LOCATION_MISSING = Object.freeze({
+  code: "SHOP_LOCATION_MISSING",
+  error: "This garage has no place on the map yet, so jobs could not reach it. Find it with the search box at the top, open it, press Edit, place the shop's pin and save. Then approve it here.",
+});
+
 // The approval itself: used by Applications and by an admin who adds and approves in one go.
 async function approveTechnicianRecord(pool, id, { reason, adminEmail, adminId }) {
-  const [existing] = await pool.query("SELECT id, name, email, status FROM technicians WHERE id = ? LIMIT 1", [id]);
+  const [existing] = await pool.query("SELECT id, name, email, status, latitude, longitude FROM technicians WHERE id = ? LIMIT 1", [id]);
   if (existing.length === 0) return { notFound: true };
+  if (!parseServicePoint(existing[0].latitude, existing[0].longitude)) return { noLocation: true };
   const previousStatus = String(existing[0].status || "pending");
   await pool.execute(
     "UPDATE technicians SET status = 'approved', is_active = TRUE, is_available = CASE WHEN current_job_id IS NULL THEN TRUE ELSE FALSE END WHERE id = ?",
@@ -2658,6 +2666,10 @@ router.post("/create", verifyAdmin, async (req, res) => {
     if (!signupAgreementsAccepted(req.body)) {
       return res.status(400).json({ error: "Confirm both agreements before adding the technician." });
     }
+    const approveNow = String(req.body.status || "").toLowerCase() === "approved";
+    if (approveNow && !parseServicePoint(req.body.latitude, req.body.longitude)) {
+      return res.status(400).json({ code: SHOP_LOCATION_MISSING.code, error: "Place the shop's pin on the map first. Jobs cannot reach a garage without it." });
+    }
     const pool = await db.getPool();
     const [existing] = credentials.email ? await pool.query("SELECT id FROM technicians WHERE email = ?", [credentials.email]) : [[]];
     if (existing.length > 0) {
@@ -2671,7 +2683,6 @@ router.post("/create", verifyAdmin, async (req, res) => {
     void technicianJoinRequests.applied(phone);
 
     const trimmedName = String(name || "").trim();
-    const approveNow = String(req.body.status || "").toLowerCase() === "approved";
     if (approveNow) {
       await approveTechnicianRecord(pool, id, {
         reason: String(req.body.approval_reason || "").trim() || "Added and approved by admin",
@@ -3041,6 +3052,7 @@ router.patch("/:id/approve", verifyAdmin, async (req, res) => {
     if (outcome.notFound) {
       return res.status(404).json({ error: "Technician not found." });
     }
+    if (outcome.noLocation) return res.status(409).json(SHOP_LOCATION_MISSING);
     return res.json({ success: true });
   } catch (err) {
     return serverError(res, err, "Failed to approve.");

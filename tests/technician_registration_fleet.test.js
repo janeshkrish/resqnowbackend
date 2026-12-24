@@ -177,6 +177,12 @@ test("the per-request admin audit evaluates the actual truck requirement and cur
   const priced = await audit();
   assert.equal(priced.summary.eligible_count, 1);
   assert.equal(priced.summary.rejection_reason_counts.no_price, undefined);
+
+  // Nobody knows where they are: the page says so, never "0 km", and lists them last (T-55).
+  Object.assign(state.technicians[1], { latitude: null, longitude: null });
+  const lost = (await audit()).technicians;
+  assert.equal(String(lost.at(-1).technician_id), "9");
+  assert.deepEqual([lost.at(-1).distance_km, lost.at(-1).reject_reasons], [null, ["missing_location"]]);
 });
 
 test("operations reassignment retains a compatible candidate", async t => {

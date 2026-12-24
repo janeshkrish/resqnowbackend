@@ -1,5 +1,6 @@
 import * as db from "../db.js";
 import { jobDispatchService } from "./jobDispatchService.js";
+import { toPoint } from "./coverage/geo.js";
 import { loadTechnicianFleetVehicles } from "./towTruckCapability.js";
 import { getVehicleServicePolicy, loadChargingServiceProfiles, readPricingMetadata } from './vehicleServiceCompatibility.js';
 import { normalizeTechnicianPricingEntries } from '../models/technicianPricing.js';
@@ -34,8 +35,7 @@ const safeParse = (value) => {
   }
 };
 
-const hasValidCoords = (tech) =>
-  Number.isFinite(Number(tech?.latitude)) && Number.isFinite(Number(tech?.longitude));
+const hasValidCoords = (tech) => Boolean(toPoint(tech?.latitude, tech?.longitude));
 
 const toBool = (value) => value === true || value === 1 || value === "1";
 

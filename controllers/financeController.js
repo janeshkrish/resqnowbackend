@@ -1,5 +1,5 @@
 import { SHOWN_PAYMENT_STATUS } from "../services/shownPaymentStatus.js";
-import { adminActorId } from "../models/userIdentity.js";
+import { adminActorId, adminNamer } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { socketService } from "../services/socket.js";
@@ -738,6 +738,7 @@ export async function getRefundHistory(req, res) {
     const totalAmount = roundMoney(paymentRow.amount || 0);
     const refundedAmount = roundMoney(paymentRow.refunded_amount || 0);
     const remainingRefundable = Math.max(0, roundMoney(totalAmount - refundedAmount));
+    const nameOf = await adminNamer(pool, (refundRows || []).map((row) => row.requested_by));
 
     return res.json({
       paymentId: transactionId,
@@ -761,7 +762,7 @@ export async function getRefundHistory(req, res) {
         status: row.status || "processed",
         reason: row.reason || null,
         externalReference: row.external_reference || null,
-        requestedBy: row.requested_by || null,
+        requestedBy: nameOf(row.requested_by),
         processedAt: row.processed_at || null,
         createdAt: row.created_at || null,
         metadata: safeJsonParse(row.metadata, null),

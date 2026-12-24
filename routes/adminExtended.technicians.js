@@ -1,4 +1,4 @@
-import { adminActorId } from "../models/userIdentity.js";
+import { adminActorId, adminNamer } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { Router } from "express";
 import { getPool } from "../db.js";
@@ -253,6 +253,7 @@ router.get("/technicians/:technicianId/admin-notes", async (req, res) => {
        LIMIT ?`,
       [technicianId, limit]
     );
+    const nameOf = await adminNamer(pool, rows.map((row) => row.admin_id));
 
     return res.json({
       technicianId,
@@ -260,6 +261,7 @@ router.get("/technicians/:technicianId/admin-notes", async (req, res) => {
         id: row.id,
         technicianId: row.technician_id,
         adminId: row.admin_id,
+        by: nameOf(row.admin_id) || "Admin",
         noteType: row.note_type,
         note: row.note_text,
         metadata: adminExtendedParseMetadata(row.metadata),

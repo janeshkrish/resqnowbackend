@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { redisUrl, startLiveServer } from "./helpers/liveServer.mjs";
 
-// Batch 3 on the real server and a real database: deleting accounts, closing jobs, messages to technicians.
+// Batches 3 and 4 on the real server and a real database: deleting accounts, closing jobs, messages to
+// technicians, approving a garage, and the admin's name on everything they do.
 
 test("accounts, closed jobs and messages on a real database",
   { skip: !redisUrl && "needs DISPATCH_TEST_REDIS_URL", timeout: 180_000 }, async (t) => {
@@ -138,6 +139,49 @@ test("accounts, closed jobs and messages on a real database",
         assert.equal(await count("technician_messages", "technician_id = ?", [waiting.id]), 0);
         assert.deepEqual((await server.call("POST", "/api/technicians/me/notifications/read", { token, body: { ids: [message.id] } })).body, { success: true, marked: 1 });
         assert.equal((await mine())[0].is_read, true);
+      });
+
+      await t.test("a garage is approved only with a place on the map, and everything shows the admin's name", async () => {
+        await pool.query("UPDATE users SET full_name = 'Kavya R' WHERE email = 'admin@example.invalid'");
+        const adminId = (await one("SELECT id FROM users WHERE email = 'admin@example.invalid'")).id;
+        const customer = await server.addCustomer();
+        const technician = await server.addTechnician({ email: `unclaimed-${randomUUID()}@resqnow.invalid`, status: "pending", is_active: 0, is_available: 0, latitude: null, longitude: null });
+        const state = async () => { const row = await one("SELECT status, is_active FROM technicians WHERE id = ?", [technician.id]); return [row.status, Number(row.is_active)]; };
+        const ok = async (method, route, body) => {
+          const answer = await asAdmin(method, route, body);
+          assert.ok(answer.status < 300, `${method} ${route} ${answer.status} ${JSON.stringify(answer.body)} ${server.log().slice(-1500)}`);
+          return answer.body;
+        };
+
+        const refused = await asAdmin("PATCH", `/api/technicians/${technician.id}/approve`, { reason: "Documents checked" });
+        assert.deepEqual([refused.status, refused.body.code], [409, "SHOP_LOCATION_MISSING"], server.log().slice(-1500));
+        assert.deepEqual(await state(), ["pending", 0]);
+        await ok("PUT", `/api/technicians/${technician.id}/profile`, { name: technician.name, phone: technician.phone, latitude: 11.0168, longitude: 76.9558 });
+        await ok("PATCH", `/api/technicians/${technician.id}/approve`, { reason: "Documents checked" });
+        assert.deepEqual(await state(), ["approved", 1]);
+        assert.deepEqual((await ok("GET", `/api/technicians/${technician.id}/approval-audit`)).map((row) => [row.action, row.reason, row.admin_email]), [["approved", "Documents checked", "admin@example.invalid"]]);
+
+        await ok("POST", `/api/admin-extended/technicians/${technician.id}/admin-note`, { note: "Closed on Sundays" });
+        const [note] = (await ok("GET", `/api/admin-extended/technicians/${technician.id}/admin-notes`)).notes;
+        assert.deepEqual([note.by, note.adminId, note.note], ["Kavya R", adminId, "Closed on Sundays"]);
+        await ok("POST", `/api/admin/portal/customers/${customer.id}/notes`, { note: "Prefers a call" });
+        assert.deepEqual((await ok("GET", `/api/admin/portal/customers/${customer.id}`)).notes.map((row) => row.by), ["Kavya R"]);
+
+        const job = await addJob(customer, { technician_id: technician.id });
+        await ok("POST", `/api/admin/monitor/requests/${job}/notes`, { note: "Customer called back" });
+        const told = (await ok("GET", `/api/admin/monitor/requests/${job}`)).timeline.find((item) => item.kind === "admin_note");
+        assert.deepEqual([told.by, told.actorId, told.description], ["Kavya R", adminId, "Customer called back"]);
+
+        const payment = await add("payments", { user_id: customer.id, service_request_id: job, status: "completed", amount: 420 });
+        await add("payment_refunds", { refund_reference: "R-NAME", payment_id: payment, service_request_id: job, technician_id: technician.id, amount: 1, requested_by: adminId });
+        assert.deepEqual((await ok("GET", `/api/admin/finance/refunds/${payment}`)).refunds.map((row) => row.requestedBy), ["Kavya R"]);
+        const wallet = await add("technician_wallets", { technician_id: technician.id });
+        await add("payouts", { technician_id: technician.id, wallet_id: wallet, payout_reference: "P-NAME", amount: 100, processed_by: adminId });
+        assert.equal((await ok("GET", "/api/admin/finance/payouts?limit=50")).data.find((row) => row.payoutReference === "P-NAME").processedBy, "Kavya R");
+
+        const log = (await ok("GET", "/api/admin/portal/audit?limit=100")).rows;
+        assert.ok(log.length >= 2, "the edit and the note are in the log");
+        assert.deepEqual([...new Set(log.map((row) => row.by))], ["Kavya R"]);
       });
 
       await t.test("a service that exists is refused with a clear answer", async () => {

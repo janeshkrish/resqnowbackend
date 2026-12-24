@@ -611,7 +611,8 @@ router.get("/dispatch-audit/:requestId", async (req, res) => {
           service_type: row.service_type,
           vehicle_types: row.vehicle_types,
           service_area_range: row.service_area_range,
-          distance_km: Number.isFinite(Number(row.distanceKm)) ? Number(Number(row.distanceKm).toFixed(2)) : null,
+          // null: this technician has no location. As a number it would read 0 km.
+          distance_km: row.distanceKm == null ? null : Number(Number(row.distanceKm).toFixed(2)),
           eligible: row.eligible,
           reject_reasons: row.reasons,
           matched_domain: row.matchedDomain,
@@ -625,9 +626,8 @@ router.get("/dispatch-audit/:requestId", async (req, res) => {
       })
       .sort((a, b) => {
         if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
-        const da = Number.isFinite(Number(a.distance_km)) ? Number(a.distance_km) : Number.POSITIVE_INFINITY;
-        const dbv = Number.isFinite(Number(b.distance_km)) ? Number(b.distance_km) : Number.POSITIVE_INFINITY;
-        return da - dbv;
+        if (a.distance_km === b.distance_km) return 0;
+        return (a.distance_km ?? Number.POSITIVE_INFINITY) - (b.distance_km ?? Number.POSITIVE_INFINITY);
       });
 
     const summary = {

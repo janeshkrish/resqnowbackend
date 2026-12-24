@@ -138,8 +138,41 @@ test("Approve now runs the real approval: approved, on duty-ready, audited and a
   assert.ok(!state.executed.some((sql) => /New Technician Application/.test(sql)));
 });
 
+test("a garage without a place on the map cannot be approved (T-55)", async () => {
+  // Never set, the "I don't know" of phones, the open sea, and text.
+  for (const [latitude, longitude] of [[null, null], [undefined, undefined], ["0.00000000", "0.00000000"], [15, 72], ["", ""]]) {
+    state.technicians = [{ id: 7, name: "MK Tyre Works", email: "mk@example.com", status: "pending", is_active: false, latitude, longitude }];
+    const res = response();
+    await handler("/:id/approve", "patch")({ params: { id: "7" }, body: { reason: "Checked" }, adminEmail: "ops@resqnow.org" }, res);
+    assert.deepEqual([res.statusCode, res.body.code], [409, "SHOP_LOCATION_MISSING"], `${latitude}, ${longitude}`);
+    assert.match(res.body.error, /Edit.*pin.*approve/s, "it says what to do");
+    assert.deepEqual([state.technicians[0].status, state.technicians[0].is_active], ["pending", false]);
+    assert.equal(state.executed.length, 0, "nothing is saved, nobody is told");
+  }
+  // The admin places the pin with Edit, then approves.
+  const edited = response();
+  await handler("/:id/profile", "put")({ params: { id: "7" }, body: { name: "MK Tyre Works", phone: "9843122760", latitude: 10.9989, longitude: 77.027 } }, edited);
+  assert.equal(edited.statusCode, 200, JSON.stringify(edited.body));
+  assert.equal(state.technicians[0].status, "pending", "an edit alone approves nobody");
+  const approved = response();
+  await handler("/:id/approve", "patch")({ params: { id: "7" }, body: {} }, approved);
+  assert.equal(approved.statusCode, 200, JSON.stringify(approved.body));
+  assert.equal(state.technicians[0].status, "approved");
+});
+
+test("Approve now without the pin saves nothing; the same form can still be sent to Applications", async () => {
+  const refused = response();
+  await handler("/create", "post")({ body: signup({ status: "approved", latitude: null, longitude: null }) }, refused);
+  assert.deepEqual([refused.statusCode, refused.body.code], [400, "SHOP_LOCATION_MISSING"]);
+  assert.equal(state.technicians.length, 0);
+  const waiting = response();
+  await handler("/create", "post")({ body: signup({ latitude: null, longitude: null }) }, waiting);
+  assert.deepEqual([waiting.statusCode, waiting.body.status], [201, "pending"]);
+});
+
 test("Applications approve uses the same approval", async () => {
-  state.technicians.push({ id: 7, name: "MK Tyre Works", email: "mk@example.com", status: "pending" });
+  // The database sends decimals as text.
+  state.technicians.push({ id: 7, name: "MK Tyre Works", email: "mk@example.com", status: "pending", latitude: "10.99890000", longitude: "77.02700000" });
   const res = response();
   await handler("/:id/approve", "patch")({ params: { id: "7" }, body: { reason: "Checked" }, adminEmail: "ops@resqnow.org" }, res);
   assert.equal(res.statusCode, 200, JSON.stringify(res.body));

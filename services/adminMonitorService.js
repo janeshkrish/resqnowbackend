@@ -1,4 +1,5 @@
 import { recordId, shortId } from "../models/identifiers.js";
+import { adminNamer } from "../models/userIdentity.js";
 import { istDaySql, istDayStart } from "./istTime.js";
 import { normalizeRequestStatus } from "./requestStatusWorkflow.js";
 import { titleForEvent } from "./requestEvents.js";
@@ -420,8 +421,10 @@ const ADMIN_ACTION_TITLES = {
   reassign_request: "Admin reassigned the job",
 };
 
-/** The full story of one request, newest first: recorded events, offers, alerts and admin actions. */
-export function buildTimeline({ request, timeline = [], offers = [], alerts = [], actions = [] }) {
+const isAdminEvent = (row) => row.actor_type === "admin";
+
+/** The full story of one request, newest first: recorded events, offers, alerts and admin actions. `by` is the admin's name. */
+export function buildTimeline({ request, timeline = [], offers = [], alerts = [], actions = [], nameOf = () => null }) {
   const items = [];
   const seen = new Set();
   for (const t of timeline) {
@@ -429,7 +432,7 @@ export function buildTimeline({ request, timeline = [], offers = [], alerts = []
     seen.add(t.event_type);
     items.push({
       at: toIso(t.created_at), kind: t.event_type, title: t.title || titleForEvent(t.event_type), description: t.description || null,
-      actorType: t.actor_type || null, actorId: t.actor_id || null, meta, source: "timeline",
+      actorType: t.actor_type || null, actorId: t.actor_id || null, by: isAdminEvent(t) ? nameOf(t.actor_id) || "Admin" : null, meta, source: "timeline",
     });
   }
   // Older requests have no recorded events: their stored times stand in.
@@ -454,7 +457,7 @@ export function buildTimeline({ request, timeline = [], offers = [], alerts = []
     const meta = parseJson(a.metadata, {}) || {};
     const kind = String(a.action_type || "admin_action");
     if (["manualAssignTechnician", "escalateRequest", "markHighPriority", "closeRequest", "overridePricing"].includes(kind) && [...seen].some((s) => timelineAdminKinds.has(s))) continue;
-    items.push({ at: toIso(a.created_at), kind: "admin_action", title: ADMIN_ACTION_TITLES[kind] || kind.replace(/[_-]+/g, " "), description: meta.note || meta.reason || null, actorType: "admin", actorId: a.admin_id || null, meta, source: "actions" });
+    items.push({ at: toIso(a.created_at), kind: "admin_action", title: ADMIN_ACTION_TITLES[kind] || kind.replace(/[_-]+/g, " "), description: meta.note || meta.reason || null, actorType: "admin", actorId: a.admin_id || null, by: nameOf(a.admin_id) || "Admin", meta, source: "actions" });
   }
   return items.filter((i) => i.at).sort((a, b) => new Date(b.at) - new Date(a.at));
 }
@@ -489,6 +492,7 @@ export async function getRequestMonitor({ pool, requestId, runtime = null, now =
     pool.query(`SELECT latitude, longitude, recorded_at FROM technician_location_history WHERE service_request_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 300`, [requestId]),
     row.user_id == null ? Promise.resolve([[{ n: 0 }]]) : pool.query(`SELECT COUNT(*) AS n FROM service_requests WHERE user_id = ? AND (created_at < ? OR (created_at = ? AND id <= ?))`, [row.user_id, row.created_at, row.created_at, requestId]),
   ]);
+  const nameOf = await adminNamer(pool, [...timeline.filter(isAdminEvent).map((event) => event.actor_id), ...actions.map((action) => action.admin_id)]);
   const driverPhone = extras.trips.get(String(row.id))?.driver_phone || null;
   return {
     ...summary,
@@ -499,7 +503,7 @@ export async function getRequestMonitor({ pool, requestId, runtime = null, now =
       : null,
     bill: billFrom(row),
     cancellationReason: row.cancellation_reason || null,
-    timeline: buildTimeline({ request: row, timeline, offers, alerts, actions }),
+    timeline: buildTimeline({ request: row, timeline, offers, alerts, actions, nameOf }),
     offers: offers.map((o) => ({ technicianId: recordId(o.technician_id), name: o.technician_name || `Technician #${shortId(o.technician_id)}`, result: o.status, sentAt: toIso(o.sent_at) })),
     trail: trail.slice().reverse().map((p) => ({ lat: Number(p.latitude), lng: Number(p.longitude), at: toIso(p.recorded_at) })),
   };

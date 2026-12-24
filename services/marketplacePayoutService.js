@@ -1,4 +1,5 @@
 import { recordId } from "../models/identifiers.js";
+import { adminNamer } from "../models/userIdentity.js";
 import { boundedIdempotencyKey } from "../utils/paymentReference.js";
 import crypto from "crypto";
 import { getPool } from "../db.js";
@@ -414,6 +415,7 @@ export async function getPayoutHistory({
      ${whereSql}`,
     params
   );
+  const nameOf = await adminNamer(pool, (rows || []).map((row) => row.processed_by));
 
   return {
     data: (rows || []).map((row) => ({
@@ -433,7 +435,7 @@ export async function getPayoutHistory({
       destinationReference: row.destination_reference || null,
       destinationName: row.destination_name || null,
       notes: row.notes || null,
-      processedBy: row.processed_by || null,
+      processedBy: nameOf(row.processed_by),
       processedAt: row.processed_at || null,
       createdAt: row.created_at,
     })),
