@@ -39,6 +39,14 @@ test("cancelling, tracking and refunds come before what we sell", async () => {
   assert.doesNotMatch(refund, /days/);
 });
 
+test("the chat offers no paid plan while none is on sale", async () => {
+  for (const question of ["plans", "do you have a membership?", "what does the subscription cost"]) {
+    const { text } = await say(question);
+    assert.match(text, /don't need a plan/, question);
+    assert.doesNotMatch(text, /₹|SMART CARE|TOTAL CARE/, question);
+  }
+});
+
 test("a greeting does not hide the question", async () => {
   assert.match((await say("Hello")).text, /Welcome to ResQNow/);
   assert.match((await say("hi, my car broke down")).text, /Towing/);

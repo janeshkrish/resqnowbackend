@@ -17,7 +17,8 @@ import { sendInvoiceEmail } from "../services/mailer.js";
 import {
     getPlatformPricingConfig,
     getSubscriptionPlanById,
-    listSubscriptionPlans
+    listSubscriptionPlans,
+    paidPlansOnSale
 } from "../services/platformPricing.js";
 import { releaseTechnicianAvailability } from "../services/technicianStateService.js";
 import { buildMarketplacePricingSnapshot, findReusablePendingOrder } from "../services/marketplacePaymentService.js";
@@ -2033,9 +2034,13 @@ router.get('/diagnostics/request/:requestId', verifyAdmin, async (req, res) => {
  */
 router.post("/create-subscription-order", verifyUser, async (req, res) => {
     try {
-        if (!ensureRazorpayConfigured(res)) return;
         const { planId } = req.body || {};
         if (typeof planId !== "string" || !planId) return res.status(400).json({ error: "Missing planId" });
+        // Apps that still show the plans get this answer before any money can move.
+        if (!paidPlansOnSale()) {
+            return res.status(409).json({ code: "PLANS_NOT_ON_SALE", error: "Plans are not on sale right now. You have not been charged. You can use ResQNow without a plan." });
+        }
+        if (!ensureRazorpayConfigured(res)) return;
         const pricingConfig = await getPlatformPricingConfig();
         const plan = getSubscriptionPlanById(planId, pricingConfig);
         if (!plan || plan.active === false) return res.status(400).json({ error: "Invalid or inactive planId" });
@@ -2050,7 +2055,7 @@ router.post("/create-subscription-order", verifyUser, async (req, res) => {
     }
 });
 
-/** Verify the saved plan and price, even if the current catalog has changed. */
+/** Verify the saved plan and price, even if the current catalog has changed or plans went off sale: the money is paid. */
 router.post("/verify-subscription-payment", verifyUser, async (req, res) => {
     try {
         if (!ensureRazorpayConfigured(res)) return;

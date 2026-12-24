@@ -134,6 +134,8 @@ beforeEach(async () => {
   await getPlatformPricingConfig({ forceRefresh: true });
 });
 after(async () => { await db.closePool(); driver.mock.restore(); gateway.mock.restore(); });
+// These tests are about paying for a plan safely, so plans are on sale here. In production they are not (T-06).
+beforeEach(() => { process.env.PAID_PLANS_ON_SALE = 'true'; });
 const response = () => ({ statusCode: 200, body: null, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } });
 const request = async (path, body = {}, owner = USER) => {
   const res = response();
@@ -227,6 +229,27 @@ test('confirmation honors the purchased plan/price after the catalog changes', a
   assert.equal((await request('/verify-subscription-payment', body)).body.success, true);
   assert.equal(state.users[USER].subscription, 'basic');
   assert.equal(state.bindings[0].amount_paise, 10000);
+});
+test('while plans are off sale none can be bought, but one that was already started can still be finished', async () => {
+  const id = await create(); const body = { ...capture(id), planId: 'basic' };
+  delete process.env.PAID_PLANS_ON_SALE;
+  for (const planId of ['basic', 'premium', 'free']) {
+    const refused = await request('/create-subscription-order', { planId });
+    assert.equal(refused.statusCode, 409); assert.equal(refused.body.code, 'PLANS_NOT_ON_SALE');
+    assert.match(refused.body.error, /not been charged/);
+  }
+  assert.equal(state.gatewayCreates, 1); assert.equal(state.bindings.length, 1);
+  assert.equal((await request('/verify-subscription-payment', body)).body.success, true);
+  assert.equal(state.users[USER].subscription, 'basic');
+});
+test('the app is told about paid plans only while they are on sale', async () => {
+  const listed = async () => (await request('/config')).body.subscription_plans;
+  assert.ok((await listed()).some(plan => plan.amount > 0));
+  for (const value of ['', 'false', '0', undefined]) {
+    if (value === undefined) delete process.env.PAID_PLANS_ON_SALE; else process.env.PAID_PLANS_ON_SALE = value;
+    const plans = await listed();
+    assert.deepEqual(plans.map(plan => plan.id), ['free'], String(value)); assert.equal(plans[0].amount, 0);
+  }
 });
 test('a legacy/unbound payment never grants an entitlement', async () => {
   const id = await create();

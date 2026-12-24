@@ -110,6 +110,12 @@ export const DEFAULT_TOWING_PRICING_RULES = Object.freeze({
   emergency_multiplier: 1,
 });
 
+/**
+ * Paid plans are off sale (T-06): a member gets nothing for the money yet, because no price and no job
+ * looks at the plan, and it never ends. Set PAID_PLANS_ON_SALE=true only once the benefits work.
+ */
+export const paidPlansOnSale = (env = process.env) => String(env.PAID_PLANS_ON_SALE || "").trim().toLowerCase() === "true";
+
 const DEFAULT_SUBSCRIPTION_PLANS = Object.freeze([
   {
     id: "free",
@@ -479,7 +485,8 @@ export function listSubscriptionPlans(pricingConfig = null, { includeInactive = 
     ? config.subscription_plans
     : DEFAULT_PLATFORM_PRICING_CONFIG.subscription_plans;
 
-  return plans.filter((plan) => includeInactive || plan.active !== false);
+  const onSale = paidPlansOnSale();
+  return plans.filter((plan) => includeInactive || (plan.active !== false && (onSale || !(Number(plan.amount) > 0))));
 }
 
 export function getSubscriptionPlanById(planId, pricingConfig = null) {

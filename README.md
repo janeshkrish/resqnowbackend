@@ -200,6 +200,7 @@ Update `.env` with local, staging, or production values before starting the serv
 | `FILE_STORAGE_REGION` | `auto` | The bucket's region. |
 | `FILE_STORAGE_PATH_STYLE` | `false` | `true` for an older bucket whose name goes in the path instead of in the host name. |
 | `PRICING_CONFIG_CACHE_TTL_MS` | `30000` | Pricing config cache TTL. |
+| `PAID_PLANS_ON_SALE` | off | `true` lists and sells the paid customer plans. Leave it off until their benefits work. |
 | `OTP_TTL_MINUTES` | `5` | OTP expiry. |
 | `OTP_DEBUG_ROUTE_ENABLED` | `false` | Enables debug OTP route. Keep disabled in production. |
 | `CORS_INCLUDE_LOCAL_ORIGINS` | environment-dependent | Include local origins in CORS allowlist. |
