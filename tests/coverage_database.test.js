@@ -25,7 +25,7 @@ async function withDatabase(body) {
   try {
     await database.pool.query("SET FOREIGN_KEY_CHECKS = 0");
     await database.pool.query("DROP TABLE technicians, users");
-    for (const table of ["technicians", "users", "service_requests", "dispatch_offers", "request_timeline", "technician_login_sessions", "technician_fleet_vehicles", "service_master", "reviews", "technician_dues", "job_monitoring_alerts", "account_notes"]) {
+    for (const table of ["technicians", "users", "service_requests", "payments", "dispatch_offers", "request_timeline", "technician_login_sessions", "technician_fleet_vehicles", "service_master", "reviews", "technician_dues", "job_monitoring_alerts", "account_notes"]) {
       await database.pool.query((TABLES[table] || "").replace(/,\s*FOREIGN KEY[^,)]*\([^)]*\)\s*REFERENCES[^,)]*\([^)]*\)(\s*ON DELETE [A-Z ]+)?/gi, "")).catch((error) => { throw new Error(`${table}: ${error.message}`); });
     }
     const columns = async (table, list) => { for (const column of list) await database.pool.query(`ALTER TABLE ${table} ADD COLUMN ${column}`).catch((error) => { if (error.code !== "ER_DUP_FIELDNAME") throw error; }); };
