@@ -7,6 +7,7 @@ import { loadBases } from "./coverage/bases.js";
 import { NOT_SET, baseOf, loadPlaceBook } from "./coverage/places.js";
 import { distanceKm, toPoint } from "./coverage/geo.js";
 import { waitingJoinRequests } from "./technicianJoinRequests.js";
+import { listOpenDues, listTechnicianDues } from "./technicianDues.js";
 
 // What the redesigned admin portal reads: Today, search, the request / technician / customer lists,
 // reports and the smaller lookups. Every number comes from the database; nothing is invented.
@@ -86,7 +87,7 @@ export async function getToday({ pool, now = Date.now() }) {
     rows(pool, "SELECT payment_method, status, amount, technician_amount, created_at FROM payments WHERE created_at >= ?", [new Date(dayStart)]),
     rows(pool, `SELECT w.amount, w.created_at, t.name FROM withdrawal_requests w LEFT JOIN technicians t ON t.id = w.technician_id
                 WHERE LOWER(COALESCE(w.status, 'pending')) IN ('pending', 'processing') ORDER BY w.created_at ASC`),
-    rows(pool, "SELECT technician_id, amount FROM technician_dues WHERE LOWER(COALESCE(status, 'pending')) = 'pending'"),
+    listOpenDues(pool),
     rows(pool, `SELECT id, name, is_active, is_available, current_job_id, current_lat, current_lng, latitude, longitude, last_seen_at
                 FROM technicians WHERE LOWER(COALESCE(status, '')) = 'approved'`),
     rows(pool, `SELECT a.service_request_id, a.reason_code, a.reason_text, a.risk_level, a.first_detected_at,
@@ -342,7 +343,7 @@ export async function listTechnicians({ pool, query = {}, now = Date.now() }) {
     rows(pool, "SELECT technician_id, status FROM dispatch_offers WHERE sent_at >= ?", [new Date(since)]),
     rows(pool, "SELECT technician_id, AVG(rating) AS rating, COUNT(*) AS n FROM reviews GROUP BY technician_id"),
     rows(pool, "SELECT technician_id, login_at, COALESCE(logout_at, last_seen_at) AS ended_at, logout_at FROM technician_login_sessions WHERE COALESCE(logout_at, last_seen_at, login_at) >= ?", [new Date(dayStart)]),
-    rows(pool, "SELECT technician_id, SUM(amount) AS amount FROM technician_dues WHERE LOWER(COALESCE(status, 'pending')) = 'pending' GROUP BY technician_id"),
+    listOpenDues(pool),
     rows(pool, "SELECT technician_id, reason_code, reason_text FROM job_monitoring_alerts WHERE is_active = 1"),
     rows(pool, "SELECT technician_id, metadata FROM account_notes WHERE note_type = 'visibility' ORDER BY created_at ASC, id ASC"),
     loadBases(pool),
@@ -832,11 +833,14 @@ export async function getPriceMedians({ pool }) {
 
 /** GET /cash-dues — ResQNow's share of cash jobs, waiting to be collected, per technician. */
 export async function getCashDues({ pool }) {
-  const list = await rows(pool, `SELECT d.technician_id, t.name, t.phone, COUNT(*) AS jobs, SUM(d.amount) AS amount, MIN(d.created_at) AS oldest
-                                 FROM technician_dues d LEFT JOIN technicians t ON t.id = d.technician_id
-                                 WHERE LOWER(COALESCE(d.status, 'pending')) = 'pending'
-                                 GROUP BY d.technician_id, t.name, t.phone ORDER BY amount DESC`);
-  return list.map((row) => ({ technicianId: row.technician_id, name: row.name || null, phoneMasked: maskPhone(row.phone), jobs: num(row.jobs), amount: num(row.amount), oldest: iso(row.oldest) }));
+  const list = await listOpenDues(pool);
+  if (!list.length) return [];
+  const people = await rows(pool, `SELECT id, name, phone FROM technicians WHERE id IN (${placeholders(list)})`, list.map((row) => row.technician_id));
+  const byId = new Map(people.map((row) => [String(row.id), row]));
+  return list.map((row) => {
+    const person = byId.get(String(row.technician_id)) || {};
+    return { technicianId: row.technician_id, name: person.name || null, phoneMasked: maskPhone(person.phone), jobs: num(row.jobs), amount: num(row.amount), oldest: iso(row.oldest) };
+  });
 }
 
 /** GET /alerts/handled — alerts closed today, and what an admin did about each. */
@@ -904,7 +908,7 @@ export async function getTechnicianPayouts({ pool, technicianId }) {
     rows(pool, "SELECT total_earned, withdrawable_balance, total_paid_out, on_hold_balance, last_transaction_at FROM technician_wallets WHERE technician_id = ? LIMIT 1", [technicianId]),
     rows(pool, "SELECT id, amount, status, upi_id, rejection_reason, external_reference, created_at, paid_at FROM withdrawal_requests WHERE technician_id = ? ORDER BY created_at DESC LIMIT 50", [technicianId]),
     rows(pool, "SELECT id, amount, status, payout_method, external_reference, destination_reference, processed_at, created_at FROM payouts WHERE technician_id = ? ORDER BY created_at DESC LIMIT 50", [technicianId]),
-    rows(pool, "SELECT id, service_request_id, amount, status, created_at FROM technician_dues WHERE technician_id = ? ORDER BY created_at DESC LIMIT 50", [technicianId]),
+    listTechnicianDues(pool, technicianId),
   ]);
   const w = wallet[0] || {};
   return {

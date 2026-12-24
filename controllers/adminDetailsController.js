@@ -1,6 +1,7 @@
 import { recordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
+import { truckNumber } from "../services/truckNumber.js";
 import { parseJson, toPositiveInt } from "./utils.js";
 
 const COMPLETED_STATUSES = new Set(["completed", "paid", "closed"]);
@@ -90,7 +91,7 @@ function mapFleetRow(row) {
   return {
     id: recordId(row.id),
     vehicleType: row.vehicle_type || "",
-    vehicleNumber: row.vehicle_number || "",
+    vehicleNumber: truckNumber(row.vehicle_number),
     capacity: row.capacity || null,
     status: row.status || "available",
     metadata: parseJson(row.metadata, {}) || {},
@@ -453,7 +454,7 @@ export async function getAdminRequestDetails(req, res) {
         notes: row.notes || null,
       },
       vehicle: {
-        number: row.vehicle_number || null,
+        number: truckNumber(row.vehicle_number) || null,
         type: row.vehicle_type || null,
         category: pricingBreakdown.vehicle_category || row.vehicle_category || row.vehicle_type || null,
         model: row.vehicle_model || null,
@@ -545,7 +546,7 @@ export async function getAdminRequestAssignmentCandidates(req, res) {
       const current = fleetByTechnician.get(key) || [];
       current.push({
         vehicleType: fleet.vehicle_type || "",
-        vehicleNumber: fleet.vehicle_number || "",
+        vehicleNumber: truckNumber(fleet.vehicle_number),
         capacity: fleet.capacity || null,
         status: fleet.status || "available",
       });

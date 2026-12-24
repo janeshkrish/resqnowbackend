@@ -76,7 +76,17 @@ test("a new, empty database can take a booking from request to payment and revie
         ok(await asTechnician("POST", "/api/payments/cash/confirm", { requestId: bookingId, received: true, intentId, amountPaise, currency }));
         const [[row]] = await server.pool.query("SELECT status, payment_status FROM service_requests WHERE id = ?", [bookingId]);
         assert.match(`${row.status} ${row.payment_status}`, /paid|completed/);
-        assert.ok(ok(await asTechnician("GET", "/api/technicians/me/dues")).total > 0, "the cash job leaves a platform fee to pay");
+        const { total } = ok(await asTechnician("GET", "/api/technicians/me/dues"));
+        assert.ok(total > 0, "the cash job leaves a platform fee to pay");
+        const owed = ok(await asAdmin("GET", "/api/admin/portal/cash-dues"));
+        assert.deepEqual(owed.map((item) => [item.technicianId, item.amount, item.jobs]), [[technician.id, total, 1]], "the admin sees the same fee (T-19)");
+        const [[paid]] = await server.pool.query("SELECT technician_amount FROM payments WHERE service_request_id = ? AND status = 'completed'", [bookingId]);
+        const share = Number(paid.technician_amount);
+        assert.ok(share > 0);
+        const earned = ok(await asTechnician("GET", "/api/technicians/dashboard-stats"));
+        assert.deepEqual([earned.todayEarnings, earned.todayCash, earned.todayOnline, earned.totalEarnings, earned.completedJobs], [share, share, 0, share, 1], "a cash job counts as earned (T-49)");
+        const history = ok(await asTechnician("GET", "/api/technicians/earnings-history"));
+        assert.deepEqual([history.length, history.at(-1).amount], [7, share]);
         ok(await asCustomer("POST", "/api/users/reviews", { technician_id: technician.id, request_id: bookingId, rating: 4, comment: "Good work" }));
         const [[{ rating }]] = await server.pool.query("SELECT rating FROM technicians WHERE id = ?", [technician.id]);
         assert.equal(Number(rating), 4);
@@ -142,6 +152,64 @@ test("a new, empty database can take a booking from request to payment and revie
         ok(await asOwner("DELETE", `/api/technicians/vehicles/${truck.id}`));
         const [[job]] = await server.pool.query("SELECT assigned_employee_id, assigned_vehicle_id FROM service_requests WHERE id = ?", [requestId]);
         assert.deepEqual([job.assigned_employee_id, job.assigned_vehicle_id], [null, null]);
+      });
+
+      await t.test("a technician on the way gives the job up with a reason, and another one gets it", async () => {
+        const place = { latitude: 15.5, longitude: 78.5 };
+        const [first, second] = [await server.addTechnician({ name: "First", ...place }), await server.addTechnician({ name: "Second", ...place })];
+        const owner = await server.addCustomer();
+        const token = await server.login("/api/users/login", { email: owner.email });
+        const firstToken = await server.login("/api/technicians/login", { email: first.email });
+        const job = ok(await server.call("POST", "/api/service-requests", { token, headers: { "Idempotency-Key": randomUUID() }, body: { service_type: "car-flat-tire", vehicle_type: "car", vehicle_model: "Swift",
+          address: "Test Road", location_lat: place.latitude, location_lng: place.longitude, contact_name: "Test Customer", contact_phone: "9000000001" } })).id;
+        const offerFor = (id, after = "") => until(async () => (await server.pool.query("SELECT id FROM dispatch_offers WHERE service_request_id = ? AND technician_id = ? AND status = 'pending' AND id <> ?", [job, id, after]))[0][0], "the offer");
+        const offer = await offerFor(first.id);
+        await offerFor(second.id);
+        ok(await server.call("POST", `/api/service-requests/${job}/accept`, { token: firstToken, body: { offerId: offer.id } }));
+        const step = (body) => server.call("PATCH", `/api/service-requests/${job}/technician-status`, { token: firstToken, body });
+        ok(await step({ status: "en-route" }));
+        const unexplained = await step({ status: "cancelled" });
+        assert.deepEqual([unexplained.status, unexplained.body.code], [409, "reason_required"]);
+        assert.equal(ok(await step({ status: "cancelled", reason: "My bike broke down" })).redispatched, true);
+        await offerFor(second.id);
+        const [[row]] = await server.pool.query("SELECT status, technician_id FROM service_requests WHERE id = ?", [job]);
+        assert.deepEqual([row.status, row.technician_id], ["pending", null]);
+        const [mine] = await server.pool.query("SELECT status FROM dispatch_offers WHERE service_request_id = ? AND technician_id = ?", [job, first.id]);
+        assert.deepEqual(mine.map((item) => item.status), ["rejected"], "the one who gave it up is not asked again");
+        const [[free]] = await server.pool.query("SELECT is_available, current_job_id FROM technicians WHERE id = ?", [first.id]);
+        assert.deepEqual([Number(free.is_available), free.current_job_id], [1, null]);
+        await until(async () => (await server.pool.query("SELECT id FROM request_timeline WHERE request_id = ? AND event_type = 'gave_up'", [job]))[0][0], "the entry in the job's history");
+      });
+
+      // Six jobs in six towns, so that each is offered to its own technician only.
+      await t.test("many cash payments and many sign-ups at the same moment are all saved", async () => {
+        const jobs = [];
+        for (const i of [0, 1, 2, 3, 4, 5]) {
+          const place = { latitude: 12 + i, longitude: 78 + (i % 2) };
+          const [worker, owner] = await Promise.all([server.addTechnician({ name: `Crowd ${i}`, ...place }), server.addCustomer()]);
+          const token = await server.login("/api/users/login", { email: owner.email });
+          const workerToken = await server.login("/api/technicians/login", { email: worker.email });
+          const id = ok(await server.call("POST", "/api/service-requests", { token, headers: { "Idempotency-Key": randomUUID() }, body: { service_type: "car-flat-tire", vehicle_type: "car", vehicle_model: "Swift",
+            address: "Test Road", location_lat: place.latitude, location_lng: place.longitude, contact_name: "Test Customer", contact_phone: "9000000001" } })).id;
+          const offer = await until(async () => (await server.pool.query("SELECT id FROM dispatch_offers WHERE service_request_id = ? AND technician_id = ? AND status = 'pending'", [id, worker.id]))[0][0], "the offer");
+          ok(await server.call("POST", `/api/service-requests/${id}/accept`, { token: workerToken, body: { offerId: offer.id } }));
+          for (const status of ["en-route", "arrived", "in-progress", "completed"]) ok(await server.call("PATCH", `/api/service-requests/${id}/technician-status`, { token: workerToken, body: { status } }));
+          const { intentId, amountPaise, currency } = ok(await server.call("POST", "/api/payments/cash", { token, body: { requestId: id } })).cash_intent;
+          jobs.push({ id, workerId: worker.id, workerToken, receipt: { requestId: id, received: true, intentId, amountPaise, currency } });
+        }
+        const answers = await Promise.all(jobs.map((job) => server.call("POST", "/api/payments/cash/confirm", { token: job.workerToken, body: job.receipt })));
+        assert.deepEqual(answers.map((answer) => [answer.status, answer.body.success]), jobs.map(() => [200, true]), JSON.stringify(answers.map((answer) => answer.body)));
+        const ids = jobs.map((job) => job.id);
+        const [[saved]] = await server.pool.query("SELECT COUNT(*) AS payments, COUNT(DISTINCT service_request_id) AS jobs FROM payments WHERE status = 'completed' AND service_request_id IN (?)", [ids]);
+        assert.deepEqual([Number(saved.payments), Number(saved.jobs)], [6, 6], "each job is paid once");
+        const [[bills]] = await server.pool.query("SELECT COUNT(*) AS n FROM invoices WHERE service_request_id IN (?)", [ids]);
+        assert.equal(Number(bills.n), 6);
+        const owed = new Set(ok(await asAdmin("GET", "/api/admin/portal/cash-dues")).map((item) => item.technicianId));
+        assert.ok(jobs.every((job) => owed.has(job.workerId)));
+
+        const signups = await Promise.all([0, 1, 2, 3, 4].map((i) => server.call("POST", "/api/technicians/register", { body: { name: `Garage ${i}`, phone: `984311000${i}`, email: `crowd${i}@example.invalid`, password: PASSWORD,
+          service_type: "flat-tire", specialties: ["flat-tire"], terms_accepted: true, partner_agreement_accepted: true, app_readiness: { agreements: { terms: true, partner: true } } } })));
+        assert.deepEqual(signups.map((answer) => answer.status), [201, 201, 201, 201, 201], JSON.stringify(signups.map((answer) => answer.body)));
       });
 
       await t.test("when nothing is open any more, the customer can be deleted", async () => {

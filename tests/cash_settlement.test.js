@@ -21,8 +21,11 @@ const copy = value => structuredClone(value);
 let state, tail, initialReads, releaseReads, readsReady;
 let writeEntered, writeReady, resumeWrite, writePaused;
 
+// How many more times the fake database stops a payment while its invoice is saved. Not part of `state`, which a rollback restores.
+let deadlocks = 0;
 async function query(sql, args = [], tx = null) {
   if (sql === 'SELECT 1') return [[{ result: 1 }]];
+  if (/^SET TRANSACTION ISOLATION LEVEL READ COMMITTED$/.test(sql)) { state.readCommitted = (state.readCommitted || 0) + 1; return [{}]; }
   if (/^SELECT technician_id FROM dispatch_offers/.test(sql)) return [[]];
   if (/^UPDATE technicians SET current_job_id/.test(sql)) { assert.ok(tx?.requestLocked); state.releases++; state.technician.current_job_id = null; return [{ affectedRows: 1 }]; }
   if (/^UPDATE technicians/.test(sql)) { assert.ok(tx?.requestLocked); state.technician.is_available = 1; return [{ affectedRows: 1 }]; }
@@ -79,6 +82,7 @@ async function execute(sql, args = [], tx = null) {
   if (/^\s*INSERT INTO/.test(sql)) {
     const [,table,columns] = sql.match(/INSERT INTO (\w+)\s*\(([^)]+)\)/s);
     if (state.failInsert === table) throw new Error(`Simulated ${table} insert failure`);
+    if (deadlocks > 0 && table === 'invoices') { deadlocks--; throw Object.assign(new Error('Deadlock found when trying to get lock'), { code: 'ER_LOCK_DEADLOCK', errno: 1213 }); }
     const row = Object.fromEntries(columns.split(',').map((col,i) => [col.trim(), args[i]]));
     if (row.settlement_key && state.payments.some(p => p.settlement_key === row.settlement_key)) {
       throw Object.assign(new Error('Duplicate settlement'), { code: 'ER_DUP_ENTRY' });
@@ -147,6 +151,7 @@ const { handleCustomerCancel } = await import('../routes/service_requests.js');
 const { credentialSessions } = await import('../middleware/credentialSessions.js');
 const sessionGuard = credentialSessions({ validateSession: async () => {} });
 beforeEach(async () => {
+  deadlocks = 0;
   state = { request: { id: JOB, user_id: USER, technician_id: TECH, service_type: 'battery', vehicle_type: 'car',
     status: 'awaiting_payment', payment_status: 'pending', payment_method: 'cash', amount: 100, technician_estimated_earning: 100,
     accepted_time: '2026-10-31T00:00:00Z', address: 'Fixture address',
@@ -460,6 +465,27 @@ test('QA-004 a saved intent retains its agreed currency after platform configura
   const intent = (await chooseCash()).body.cash_intent;
   state.pricingCurrency = 'USD'; await getPlatformPricingConfig({ forceRefresh: true });
   assert.equal((await confirmCash(intent)).body.success,true); assert.equal(state.payments[0].currency,'INR');
+});
+
+test('T-25 a cash receipt the database stopped runs again: the technician sees success and it counts once', async () => {
+  const intent = (await chooseCash()).body.cash_intent; deadlocks = 2;
+  const res = await confirmCash(intent);
+  assert.equal(res.statusCode,200); assert.equal(res.body.success,true); assert.notEqual(res.body.alreadyPaid,true);
+  assert.equal(state.payments.length,1); assert.equal(state.invoices.length,1); assert.equal(state.technician.jobs_completed,1);
+  assert.equal(state.readCommitted,2, 'the next tries do not lock the empty places they stopped each other on');
+});
+test('T-25 when the database stays busy the technician is asked to try again and nothing is saved', async () => {
+  const intent = (await chooseCash()).body.cash_intent; deadlocks = 100;
+  const res = await confirmCash(intent);
+  assert.equal(res.statusCode,503); assert.equal(res.body.code,'PAYMENT_BUSY');
+  assert.equal(state.payments.length,0); assert.equal(state.request.payment_status === 'paid',false);
+  deadlocks = 0; assert.equal((await confirmCash(intent)).body.success,true); assert.equal(state.payments.length,1);
+});
+test('T-25 an online payment the database stopped is saved by itself, once', async () => {
+  seedOnline(); deadlocks = 1;
+  assert.equal((await capture()).statusCode,200);
+  assert.equal(state.payments.filter(p => p.status === 'completed').length,1); assert.equal(state.invoices.length,1);
+  assert.equal(state.wallet_transactions.length,1);
 });
 
 test('QA-004 declaration waits for commit before releasing its connection', async () => {

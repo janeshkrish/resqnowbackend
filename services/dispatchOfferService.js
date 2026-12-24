@@ -1,4 +1,5 @@
 import { recordId, isRecordId } from "../models/identifiers.js";
+import { retryOnDeadlock } from "./deadlockRetry.js";
 import { buildDispatchPricingSnapshot, readDispatchPricingSnapshot } from './dispatchPricingService.js';
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport, chargingCompatibility, loadChargingServiceProfiles } from './vehicleServiceCompatibility.js';
 
@@ -10,7 +11,13 @@ function unavailable(message, code = 'offer_unavailable') {
 }
 
 /** Persist an immutable quote before any socket, push, or list can advertise it. */
-export async function createPricedDispatchOffer(pool, request, technician, options = {}) {
+export function createPricedDispatchOffer(pool, request, technician, options = {}) {
+  // Inside the caller's transaction only the caller can start again.
+  if (options.connection) return savePricedDispatchOffer(pool, request, technician, options);
+  return retryOnDeadlock(() => savePricedDispatchOffer(pool, request, technician, options));
+}
+
+async function savePricedDispatchOffer(pool, request, technician, options) {
   const conn = options.connection || (pool.getConnection ? await pool.getConnection() : pool);
   const ownsTransaction = !options.connection && Boolean(pool.getConnection);
   try {

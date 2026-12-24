@@ -126,6 +126,12 @@ export function customerTripCopy(status, technicianName, serviceType) {
   }
 }
 
+// The technician gave the job up; the search has started again (T-11).
+export const TECHNICIAN_LEFT_COPY = Object.freeze({
+  title: "We are finding you another technician",
+  body: "Your technician could not continue. Others nearby are being asked now.",
+});
+
 export const NO_TECHNICIAN_COPY = Object.freeze({
   title: "No technician free right now",
   body: "We couldn't find a technician nearby. Open ResQNow to try again or cancel.",
@@ -493,6 +499,32 @@ class NotificationService {
       };
     }
 
+    // Before and after the server switches a silent technician off duty (technicianActivityService, T-50).
+    if (userType === "technician" && (event === "technician:duty_warning" || event === "technician:duty_ended")) {
+      const title = normalizeText(data?.title);
+      const body = normalizeText(data?.message);
+      const dashboardPath = "/technician/dashboard";
+      const dashboardLink = frontendBaseUrl ? `${frontendBaseUrl}${dashboardPath}` : undefined;
+      return {
+        notification: { title, body },
+        data: stringifyDataPayload({ event, type: "DUTY", priority: "HIGH", deepLinkPath: dashboardPath }),
+        android: { priority: "high", ttl: 900000 },
+        webpush: {
+          headers: { Urgency: "high", TTL: "900" },
+          notification: {
+            title,
+            body,
+            icon: "/icons/icon-192x192.png",
+            badge: "/icons/icon-192x192.png",
+            tag: "technician-duty",
+            requireInteraction: true,
+            renotify: true,
+          },
+          ...(dashboardLink ? { fcmOptions: { link: dashboardLink } } : {}),
+        },
+      };
+    }
+
     if (userType === "technician" && event === "technician:login_reminder") {
       const title = normalizeText(data?.title || "Please log in to ResQNow");
       const body = normalizeText(
@@ -588,6 +620,7 @@ class NotificationService {
       // so it has its own wording. A restarted search ("searching") sends no push.
       const copy = data?.dispatchOutcome === "no_technician"
         ? NO_TECHNICIAN_COPY
+        : data?.reason === "technician_cancelled" ? TECHNICIAN_LEFT_COPY
         : customerTripCopy(status, trip.technicianName, trip.serviceType);
       if (!copy) return null;
       // The customer's "Alerts on this phone" switch (checklist #18). The app still shows

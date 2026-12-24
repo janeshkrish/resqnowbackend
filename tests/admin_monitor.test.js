@@ -272,7 +272,8 @@ test('the technician record counts offers, removals, arrivals against the promis
     [/SELECT ROUND\(rating\) AS stars/, [{ stars: 5, n: 2 }, { stars: 4, n: 1 }, { stars: 2, n: 1 }]],
     [/r\.rating <= 2/, [{ service_request_id: 5386, rating: 2, comment: 'Truck too small', created_at: weekAgo(5), full_name: 'Prakash N' }]],
     [/FROM payments p JOIN service_requests sr/, [{ total: 4120, month: 860 }]],
-    [/FROM technician_dues/, [{ owed: 0 }]],
+    [/SELECT sr\.technician_id, SUM\(p\.platform_fee\) AS amount/, [{ technician_id: 42, amount: 184, jobs: 2 }]],
+    [/FROM technician_dues/, []],
     [/FROM job_monitoring_alerts WHERE technician_id = \?/, [{ reason_code: 'arrival_delay', n: 2 }, { reason_code: 'start_delay', n: 1 }]],
     [/event_type = 'technician_assigned'/, [
       { request_id: 5300, metadata: JSON.stringify({ technicianId: 9, previousTechnicianId: 42 }), created_at: weekAgo(20) },
@@ -307,7 +308,7 @@ test('the technician record counts offers, removals, arrivals against the promis
   assert.deepEqual(record.reviews.distribution.map((d) => d.count), [2, 1, 0, 1, 0]);
   assert.equal(record.kpis.lowRatings, 1);
   assert.equal(record.kpis.earnedThisMonth, 860);
-  assert.equal(record.kpis.duesOwed, 0);
+  assert.equal(record.kpis.duesOwed, 184);
   assert.equal(record.weekly.length, 12);
   assert.equal(record.weekly.reduce((a, w) => a + w.jobs, 0), 3);
   assert.equal(record.reliability.alerts.find((a) => a.code === 'arrival_delay').count, 2);

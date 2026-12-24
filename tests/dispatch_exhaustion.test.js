@@ -193,6 +193,10 @@ test("the customer's phone gets a clear 'no technician' notification; a restarte
   const searching = await notificationService.buildPayload(OWNER, "user", "job:status_update",
     { requestId: REQUEST, status: "pending", dispatchOutcome: "searching" }, pool);
   assert.equal(searching, null);
+
+  const gaveUp = await notificationService.buildPayload(OWNER, "user", "job:status_update",
+    { requestId: REQUEST, status: "pending", dispatchOutcome: "searching", reason: "technician_cancelled" }, pool);
+  assert.match(JSON.stringify(gaveUp), /We are finding you another technician/, "the technician gave the job up (T-11)");
 });
 
 test("the try-again route is registered for signed-in customers", async () => {

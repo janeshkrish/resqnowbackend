@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { recordId, shortId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
+import { retryOnDeadlock } from "./deadlockRetry.js";
 import {
   createWalletTransaction,
   ensureTechnicianWallet,
@@ -72,14 +73,7 @@ function buildRefundIdempotencyKey({ paymentId, refundAmount, idempotencyKey }) 
 /** Runs the transaction again if MySQL picked it as a deadlock victim. Nothing has been sent at that point. */
 async function inTransaction(handler) {
   const pool = await getPool();
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await withTransaction(pool, handler);
-    } catch (error) {
-      const deadlock = error?.code === "ER_LOCK_DEADLOCK" || Number(error?.errno) === 1213;
-      if (!deadlock || attempt >= 3) throw error;
-    }
-  }
+  return retryOnDeadlock(() => withTransaction(pool, handler));
 }
 
 /** Locks the request, then its payment: the order every other payment change uses. */

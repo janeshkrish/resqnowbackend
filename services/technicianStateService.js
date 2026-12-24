@@ -1,4 +1,5 @@
 import { recordId } from "../models/identifiers.js";
+import { retryOnDeadlock } from "./deadlockRetry.js";
 import { requiredTowTruckType, evaluateTowTruckCapability } from "./towTruckCapability.js";
 import { getVehicleServicePolicy, evaluateVehicleServiceSupport, loadChargingServiceProfiles } from './vehicleServiceCompatibility.js';
 
@@ -96,7 +97,10 @@ export class JobOwnershipError extends Error {
   }
 }
 
-export async function createRequestWithReservation(pool, sql, values, technicianId, { beforeInsert, afterReserve } = {}) {
+/** Runs again when the database stops it because of another booking saved at the same moment (T-26). */
+export const createRequestWithReservation = (...args) => retryOnDeadlock(() => saveRequestWithReservation(...args));
+
+async function saveRequestWithReservation(pool, sql, values, technicianId, { beforeInsert, afterReserve } = {}) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();

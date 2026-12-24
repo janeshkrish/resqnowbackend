@@ -159,13 +159,14 @@ Update `.env` with local, staging, or production values before starting the serv
 | `DISPATCH_WORKER_CONCURRENCY` | `16` | Dispatch queue worker concurrency. |
 | `DISPATCH_OFFER_TIMEOUT_MS` | `25000` | How long technicians have to accept an offer. All eligible technicians get it at once; when nobody accepts, the search goes on. |
 | `DISPATCH_BROADCAST_LIMIT` | `25` | How many eligible technicians, nearest first, get one round of offers at once. |
-| `TECHNICIAN_CANCEL_REDISPATCH_SECONDS` | `60` | A technician who cancels within this many seconds of accepting gives the job back and the other technicians are asked again; later, the request is cancelled. |
+| `DISPATCH_ASK_TIMES` | `3` | How often one technician gets the same job offered in one search when they do not answer. Someone who declined is not asked again. |
+| `TECHNICIAN_CANCEL_REDISPATCH_SECONDS` | `60` | A technician who cancels within this many seconds of accepting gives the job back and the other technicians are asked again; later, the request is cancelled. With a reason (`reason`), a technician can hand the job over at any time until the work starts. |
 | `DISPATCH_RETRY_DELAY_MS` | `1500` | Delay between dispatch retries. |
 | `DISPATCH_MAX_RETRIES` | `40` | Maximum dispatch retry count. |
 | `DISPATCH_ETA_MATRIX_LIMIT` | `25` | Candidate limit for ETA matrix usage. |
 | `TECHNICIAN_ACTIVITY_MONITOR_ENABLED` | `true` | Enables technician activity monitoring. |
 | `TECHNICIAN_ACTIVITY_MONITOR_INTERVAL_MS` | `300000` | Activity monitor interval. |
-| `TECHNICIAN_ACTIVITY_IDLE_TIMEOUT_MINUTES` | `45` | Technician idle timeout. |
+| `TECHNICIAN_ACTIVITY_IDLE_TIMEOUT_MINUTES` | `45` | A technician whose phone is silent this long is switched off duty. They get an alert 15 minutes before, and a message when it happens. |
 | `TECHNICIAN_LOGIN_REMINDER_INACTIVITY_MINUTES` | `720` | Reminder inactivity threshold. |
 | `TECHNICIAN_LOGIN_REMINDER_COOLDOWN_MINUTES` | `720` | Reminder cooldown. |
 | `TECHNICIAN_LOGIN_REMINDER_BATCH_SIZE` | `100` | Reminder batch size. |

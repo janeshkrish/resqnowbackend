@@ -12,6 +12,7 @@ import {
 } from "./technicianStateService.js";
 import { evaluateTowTruckCapability, requiredTowTruckType } from "./towTruckCapability.js";
 import { isTowingServiceType } from "./towingServiceType.js";
+import { NO_TRUCK_NUMBER, truckNumber } from "./truckNumber.js";
 
 export const TRIP_HOURS = 12;
 export const QUIET_AFTER_MS = 2 * 60 * 1000;
@@ -102,7 +103,7 @@ function memberView(row) {
 }
 
 function vehicleView(row) {
-  return row ? { id: String(row.id), number: text(row.vehicle_number), type: text(row.vehicle_type) } : null;
+  return row ? { id: String(row.id), number: truckNumber(row.vehicle_number) || NO_TRUCK_NUMBER, type: text(row.vehicle_type) } : null;
 }
 
 async function inTransaction(pool, work) {
@@ -180,7 +181,7 @@ export async function assignFleetTrip(pool, { technicianId, requestId, memberId,
     const [vehicles] = await conn.query("SELECT * FROM technician_fleet_vehicles WHERE id = ? AND technician_id = ? LIMIT 1", [truckId, ownerId]);
     const vehicle = vehicles[0];
     if (!vehicle) throw new FleetTripError("vehicle_not_found", "Choose one of your trucks.", 404);
-    if (lower(vehicle.status) === "offline") throw new FleetTripError("vehicle_off", `${text(vehicle.vehicle_number) || "This truck"} is off the road.`, 409);
+    if (lower(vehicle.status) === "offline") throw new FleetTripError("vehicle_off", `${truckNumber(vehicle.vehicle_number) || "This truck"} is off the road.`, 409);
     const capability = evaluateTowTruckCapability(requiredTowTruckType(job), [vehicle]);
     if (capability.code) throw new FleetTripError("vehicle_mismatch", capability.reason || "This truck cannot take this job.", 409);
 
@@ -189,7 +190,7 @@ export async function assignFleetTrip(pool, { technicianId, requestId, memberId,
       throw new FleetTripError("driver_busy", `${text(member.name) || "This driver"} is on another job.`, 409);
     }
     if (running.some((trip) => String(trip.vehicle_id) === String(vehicle.id))) {
-      throw new FleetTripError("vehicle_busy", `${text(vehicle.vehicle_number) || "This truck"} is on another job.`, 409);
+      throw new FleetTripError("vehicle_busy", `${truckNumber(vehicle.vehicle_number) || "This truck"} is on another job.`, 409);
     }
 
     await conn.query(
@@ -217,6 +218,12 @@ export async function assignFleetTrip(pool, { technicianId, requestId, memberId,
       job: { id: String(jobId), status: lower(job.status), userId: job.user_id ? String(job.user_id) : null },
     };
   });
+}
+
+/** The job leaves this owner: the driver's link stops working and the job forgets the driver and the truck. */
+export async function endFleetTripsForJob(conn, requestId, reason = "reassigned") {
+  await conn.query("UPDATE fleet_trips SET status = 'ended', ended_at = NOW(3), end_reason = ? WHERE request_id = ? AND status = 'active'", [reason, requestId]);
+  await conn.query("UPDATE service_requests SET assigned_employee_id = NULL, assigned_vehicle_id = NULL WHERE id = ?", [requestId]);
 }
 
 /** Takes the job back from its driver: the link stops working. */
@@ -325,7 +332,7 @@ export async function driverTripView(pool, trip) {
     pickup: { ...point(job.location_lat, job.location_lng), address: text(job.address) },
     drop: towing ? { ...point(job.drop_latitude, job.drop_longitude), address: text(job.drop_address) } : null,
     driver: { name: text(job.member_name) || "Driver" },
-    vehicle: { number: text(job.vehicle_number), type: text(job.truck_type) },
+    vehicle: { number: truckNumber(job.vehicle_number), type: text(job.truck_type) },
     owner: { name: text(job.owner_name), phone: text(job.owner_phone) },
   };
 }
@@ -503,7 +510,7 @@ export async function sweepFleetTrips(pool, { notifyOwner = () => {} } = {}) {
       requestId: String(row.request_id),
       tripId: String(row.id),
       driverName: text(row.driver_name) || "Your driver",
-      vehicleNumber: text(row.vehicle_number),
+      vehicleNumber: truckNumber(row.vehicle_number),
     });
   }
   return quiet.length;

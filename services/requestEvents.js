@@ -47,6 +47,7 @@ const TITLES = Object.freeze({
   closed: "Closed",
   cancelled: "Cancelled",
   declined: "Declined the offer",
+  gave_up: "Technician could not continue",
   reassigned: "Taken off the job",
   admin_note: "Note",
 });

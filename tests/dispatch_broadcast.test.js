@@ -21,6 +21,12 @@ function booking() {
       return [{ insertId: offer.id }];
     }
     if (/UPDATE dispatch_offers/.test(sql)) return [{ affectedRows: 0 }];
+    if (/AS answered/.test(sql)) {
+      return [[...new Set(offers.map((offer) => offer.technician_id))].map((id) => {
+        const mine = offers.filter((offer) => offer.technician_id === id);
+        return { technician_id: id, asked: mine.length, answered: mine.filter((offer) => offer.status !== "expired").length };
+      })];
+    }
     if (/FROM dispatch_offers/.test(sql)) {
       if (/status IN/.test(sql)) return [offers.filter((offer) => offer.status !== "pending")];
       return [offers.filter((offer) => offer.status === "pending")];
@@ -116,4 +122,40 @@ test("one Reject doesn't end the round while someone else is still deciding", as
   const db = booking();
   db.offers.push({ id: 1, technician_id: A, status: "rejected" }, { id: 2, technician_id: B, status: "pending" });
   assert.equal(await askNextTechnicianNow(REQUEST, A, { pool: db.pool }), false);
+});
+
+// T-40: after the first 25 seconds nobody was asked any more, and the customer waited another minute in silence.
+async function search(db, { retryCount = 1, attempted = [], near }) {
+  const live = sockets();
+  const timeouts = [];
+  const requeued = [];
+  await processNewDispatchJob({ jobId: REQUEST, retryCount, attemptedTechnicianIds: attempted }, { pool: db.pool, sockets: live, estimateEarning: earning,
+    findTechnicians: nearby(...near), scheduleTimeout: async (payload) => timeouts.push(payload), requeue: async (payload) => requeued.push(payload) });
+  return { alerts: live.alerts.map(([room]) => room), timeouts, requeued };
+}
+
+test("technicians who let the offer run out are asked again; one who declined is not", async () => {
+  const db = booking();
+  db.offers.push({ id: 1, technician_id: A, status: "expired" }, { id: 2, technician_id: B, status: "rejected" }, { id: 3, technician_id: C, status: "expired" });
+  const again = await search(db, { attempted: ["7", "8", "9"], near: [A, B, C] });
+  assert.deepEqual(again.alerts, ["technician_7", "technician_9"]);
+  assert.deepEqual(again.timeouts[0].technicianIds, ["7", "9"]);
+  assert.ok(again.timeouts[0].retryCount > 10, "asking again uses up the tries it takes, so the customer does not wait longer than before");
+  assert.deepEqual(again.requeued, []);
+});
+
+test("someone new nearby is asked before anyone is asked again", async () => {
+  const db = booking();
+  db.offers.push({ id: 1, technician_id: A, status: "expired" });
+  const next = await search(db, { attempted: ["7"], near: [A, B] });
+  assert.deepEqual(next.alerts, ["technician_8"]);
+  assert.equal(next.timeouts[0].retryCount, 2);
+});
+
+test("a technician is asked three times at most, then the search only looks for others", async () => {
+  const db = booking();
+  for (const id of [1, 2, 3]) db.offers.push({ id, technician_id: A, status: "expired" });
+  const last = await search(db, { attempted: ["7"], near: [A] });
+  assert.deepEqual(last.alerts, []);
+  assert.equal(last.requeued.length, 1);
 });

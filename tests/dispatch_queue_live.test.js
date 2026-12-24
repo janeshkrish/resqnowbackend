@@ -50,6 +50,13 @@ function bookingDatabase() {
       return [{ affectedRows: open.length }];
     }
     if (/^SELECT id FROM dispatch_offers/.test(sql)) return [offers.filter((offer) => offer.status === "pending" && offer.technician_id === args[1])];
+    if (/AS answered/.test(sql)) {
+      const thisSearch = offers.filter((offer) => offer.status !== "expired" || !row.dispatch_restarted_at || offer.sent_at * 1000 >= row.dispatch_restarted_at.getTime());
+      return [[...new Set(thisSearch.map((offer) => offer.technician_id))].map((id) => {
+        const mine = thisSearch.filter((offer) => offer.technician_id === id);
+        return { technician_id: id, asked: mine.length, answered: mine.filter((offer) => offer.status !== "expired").length };
+      })];
+    }
     if (/FROM dispatch_offers/.test(sql)) {
       if (!/status IN/.test(sql)) return [offers.filter((offer) => offer.status === "pending" && offer.expires_at > seconds())];
       return [offers.filter((offer) => offer.status === "accepted" || offer.status === "rejected"
@@ -97,29 +104,30 @@ test("the real queue asks every free technician at once, says when nobody is fre
     const told = () => Boolean(db.row.dispatch_exhausted_at);
 
     try {
-      await t.test("both technicians get the offer at the same time; nobody answers, so the customer is told", async () => {
+      await t.test("both technicians get the offer at the same time, and once more when nobody answers; then the customer is told", async () => {
         await book();
         await until(() => asked() === "AB", "both are asked", 1500);
         assert.ok(db.offers[1].sent_at - db.offers[0].sent_at <= 1, "the second offer doesn't wait for the first");
         await until(told, "the customer is told nobody is free");
-        assert.equal(asked(), "AB");
-        assert.deepEqual(db.offers.map((offer) => offer.status), ["expired", "expired"]);
-        assert.deepEqual(revoked, [A, B]);
+        // Asking again uses up the tries it takes (T-40), so here there is time for one more round.
+        assert.equal(asked(), "ABAB");
+        assert.deepEqual(db.offers.map((offer) => offer.status), ["expired", "expired", "expired", "expired"]);
+        assert.deepEqual(revoked, [A, B, A, B]);
       });
 
       await t.test("Try again asks them again; once both reject the search goes on at once, and an accepted job stops it", async () => {
         assert.deepEqual(await tryAgain(), { ok: true });
-        await until(() => asked() === "ABAB", "both are asked again");
+        await until(() => asked() === "ABABAB", "both are asked again");
         free = [A, B, C];
         offerOf(A).status = "rejected";
         assert.equal(await dispatch.askNextTechnicianNow(db.row.id, A, { pool: db.pool }), false, "B is still deciding");
         offerOf(B).status = "rejected";
         await until(async () => dispatch.askNextTechnicianNow(db.row.id, B, { pool: db.pool }), "the round's timeout is moved up");
-        await until(() => asked() === "ABABC", "C, now free, is asked without waiting out the 3 seconds", 2500);
+        await until(() => asked() === "ABABABC", "C, now free, is asked without waiting out the 3 seconds", 2500);
         offerOf(C).status = "accepted";
         Object.assign(db.row, { status: "accepted", technician_id: C });
         await pause(6000);
-        assert.equal(asked(), "ABABC", "an accepted job is not offered again");
+        assert.equal(asked(), "ABABABC", "an accepted job is not offered again");
         assert.equal(told(), false);
       });
 

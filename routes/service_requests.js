@@ -25,6 +25,7 @@ import { buildMarketplacePricingSnapshot } from "../services/marketplacePaymentS
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { buildTowingQuote, normalizeTowingQuoteError } from "../services/towingQuoteService.js";
 import { isTowingServiceType } from "../services/towingServiceType.js";
+import { truckNumber } from "../services/truckNumber.js";
 import { buildTowingRouteResponseFields } from "../services/towingRouteResponse.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing, customerPricingView, readDispatchPricingSnapshot, buildDispatchPricingSnapshot } from "../services/dispatchPricingService.js";
 import { createPricedDispatchOffer, dispatchOfferPricingFields, closePendingOffers, tellOffersClosed } from "../services/dispatchOfferService.js";
@@ -33,8 +34,11 @@ import { defaultTowTruckType, normalizeTowTruckType, normalizeVehicleSubtype } f
 import { buildTechnicianJobDetails } from "../services/technicianJobDetails.js";
 import { canonicalUploadPath } from "../services/uploadLinks.js";
 import { raiseAdminAlert } from "../services/adminAlerts.js";
+import { checkArrival, distanceText, isArrival, livePositionForJob } from "../services/arrivalCheck.js";
+import { endFleetTripsForJob } from "../services/fleetTrips.js";
 import {
     canCustomerCancelRequest,
+    canTechnicianGiveUp,
     getTowingRealtimeEvent,
     mapRequestedTechnicianStatus,
     normalizeRequestStatus,
@@ -928,7 +932,7 @@ async function assertTowingPaymentRecorded(conn, request) {
  * PATCH /api/service-requests/:id/technician-status
  * Update request status (For Technician)
  */
-export async function handleTechnicianStatusUpdate(req, res, { getPool: resolvePool = getPool } = {}) {
+export async function handleTechnicianStatusUpdate(req, res, { getPool: resolvePool = getPool, livePosition = livePositionForJob } = {}) {
     let conn;
     let committed = false;
     const afterCommit = [];
@@ -961,6 +965,12 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
                 idempotent: !!acceptResult.idempotent,
             });
         }
+
+        // Why the technician gives the job up, or marks an arrival from far away.
+        const reason = String(req.body?.reason ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+        // Looked up before the transaction, so that no database lock waits for it.
+        const position = isArrival(normalized) ? await livePosition({ technicianId, requestId }) : null;
+        let arrival = null;
 
         conn = await pool.getConnection();
         await conn.beginTransaction();
@@ -1010,7 +1020,16 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
             committed = true;
             return res.json({ success: true, status: "closed", idempotent: true });
         }
-        if (normalized !== "rejected") {
+        // On the way or at the vehicle, but not working yet: the technician may hand the job over, with a reason (T-11).
+        const givesUp = normalized === "cancelled" && canTechnicianGiveUp(currentRequestStatus)
+            && (Boolean(reason) || currentRequestStatus !== "accepted");
+        if (givesUp && !reason) {
+            return res.status(409).json({ code: "reason_required", error: "Tell us why you cannot continue. The job then goes to another technician." });
+        }
+        if (givesUp && ["paid", "completed"].includes(String(request.payment_status || "").toLowerCase())) {
+            return res.status(409).json({ code: "job_paid", error: "The customer has already paid for this job. Call ResQNow, and we will move it to another technician." });
+        }
+        if (normalized !== "rejected" && !givesUp) {
             const transition = validateTechnicianStatusTransition({
                 currentStatus: request.status,
                 nextStatus: requestedStatus,
@@ -1019,6 +1038,14 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
             });
             if (!transition.ok) {
                 return res.status(409).json({ error: transition.reason || "Invalid status transition." });
+            }
+            if (isArrival(requestedStatus) && !transition.idempotent) {
+                arrival = checkArrival({ request, status: requestedStatus, position });
+                // Only an app that can ask for the reason is stopped. An older one goes on, and the admin hears about it.
+                if (arrival.tooFar && !reason && req.body?.asksReason === true) {
+                    return res.status(409).json({ code: "too_far", needsReason: true, distanceMeters: arrival.meters,
+                        error: `You are ${distanceText(arrival.meters)} from the ${arrival.where} point. Go closer, or tell us why you are marking it now.` });
+                }
             }
             if (isTowingServiceType(request.service_type) && requestedStatus === "closed") {
                 await assertTowingPaymentRecorded(conn, request);
@@ -1030,10 +1057,10 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
             }
         }
 
-        // A technician who cancels soon after accepting gives the job back: everyone else is
-        // asked again. Later, the request is dropped (#43).
+        // A technician who cancels soon after accepting, or says why they cannot continue, gives the job
+        // back: everyone else is asked again. A later cancel without a reason drops the request (#43).
         if (normalized === "cancelled") {
-            const [[timing]] = await conn.query(
+            const [[timing]] = givesUp ? [[{ recent: 1 }]] : await conn.query(
                 "SELECT accepted_time IS NULL OR accepted_time > NOW() - INTERVAL ? SECOND AS recent FROM service_requests WHERE id = ?",
                 [TECHNICIAN_CANCEL_REDISPATCH_SECONDS, requestId]
             );
@@ -1047,13 +1074,22 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
                 await conn.execute(
                     `UPDATE service_requests SET status = 'pending', technician_id = NULL, pricing_snapshot = NULL, accepted_time = NULL,
                         technician_estimated_earning = NULL, booking_dispatch_pending = 1, dispatch_exhausted_at = NULL,
+                        cash_payment_intent = NULL, started_at = NULL, start_time = NULL,
                         dispatch_restarted_at = NOW(), updated_at = NOW() WHERE id = ?`,
                     [requestId]
                 );
+                await endFleetTripsForJob(conn, requestId);
+                const [[person]] = givesUp ? await conn.query("SELECT name FROM technicians WHERE id = ?", [technicianId]) : [[]];
                 await conn.commit();
                 committed = true;
-                void recordRequestEvent({ requestId, eventType: 'declined', status: 'pending', actorType: 'technician', actorId: technicianId,
-                    metadata: { technicianId: String(technicianId), nextTechnicianId: null, cancelledAfterAccepting: true } });
+                void recordRequestEvent({ requestId, eventType: givesUp ? 'gave_up' : 'declined', status: 'pending', actorType: 'technician', actorId: technicianId,
+                    description: reason || null,
+                    metadata: { technicianId: String(technicianId), nextTechnicianId: null, cancelledAfterAccepting: true, ...(givesUp ? { reason, previousStatus: currentRequestStatus } : {}) } });
+                if (givesUp) {
+                    void raiseAdminAlert({ pool, title: "Technician could not continue", requestId,
+                        message: `${person?.name || "A technician"} gave up job #${shortId(requestId)} (${request.service_type || "service"}): "${reason}". Other technicians are being asked now.` });
+                }
+                socketService.tellTechnician(technicianId, 'job:list_update', { requestId: String(requestId), action: 'revoked' });
                 socketService.notifyUser(request.user_id, 'job:status_update', { requestId: String(requestId), id: String(requestId),
                     status: 'pending', technicianId: null, dispatchOutcome: 'searching', reason: 'technician_cancelled' });
                 try { await deliverBookingDispatch(pool, requestId); }
@@ -1211,7 +1247,12 @@ export async function handleTechnicianStatusUpdate(req, res, { getPool: resolveP
         if (normalized === 'rejected') {
             void recordRequestEvent({ requestId, eventType: 'declined', status: newStatus, actorType: 'technician', actorId: technicianId, metadata: { technicianId: String(technicianId), nextTechnicianId: newTechId ? String(newTechId) : null } });
         } else {
-            void recordStatusChange({ requestId, status: newStatus, previousStatus: request.status, actorType: 'technician', actorId: technicianId, metadata: { technicianId: String(technicianId) } });
+            const farAway = arrival?.tooFar ? { arrivedFromMeters: arrival.meters, ...(reason ? { reason } : {}) } : {};
+            void recordStatusChange({ requestId, status: newStatus, previousStatus: request.status, actorType: 'technician', actorId: technicianId, metadata: { technicianId: String(technicianId), ...farAway } });
+            if (arrival?.tooFar) {
+                void raiseAdminAlert({ pool, title: "Marked as arrived from far away", requestId,
+                    message: `${techName} marked job #${shortId(requestId)} as ${arrival.where === "drop" ? "at the drop" : "arrived"} from ${distanceText(arrival.meters)} away. ${reason ? `Reason: "${reason}".` : "No reason was given."}` });
+            }
         }
 
         // Notify Customer via Socket
@@ -1511,7 +1552,7 @@ router.get("/:id", verifyUser, async (req, res) => {
             request.technician.fleet = {
                 company: row.technician_name || null,
                 driverAssigned: Boolean(trip),
-                vehicleNumber: trip?.vehicle_number || null,
+                vehicleNumber: truckNumber(trip?.vehicle_number) || null,
                 vehicleType: trip?.vehicle_type || null,
             };
             if (trip) {

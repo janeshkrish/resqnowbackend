@@ -4,6 +4,7 @@ import { describeGatewayError, gatewayErrorResponse, isGatewayError } from "../s
 import { createAccountPaymentService } from "../services/accountPaymentService.js";
 import { assertCashPayable, assertOnlinePayable, readCashIntent, createCashIntent, assertCashReceipt, publicCashIntent } from "../services/cashReceiptPolicy.js";
 import { serviceSettlementKey, findCompletedServiceSettlement, assertRequestNotCancelled, paidStatusMatches, settlementConflict } from "../services/servicePaymentSettlement.js";
+import { isDeadlock, retryOnDeadlock } from "../services/deadlockRetry.js";
 
 import express from "express";
 import Razorpay from "razorpay";
@@ -535,7 +536,12 @@ async function sendInvoiceEmailFromDatabase({ pool, invoiceId, toEmail, invoiceD
     return true;
 }
 
-async function finalizeCapturedServicePayment({ orderId, paymentId, gatewayPayment }) {
+// Payments made at the same moment can make the database stop one of them. It runs again by itself (T-25). From the
+// second try on it reads without locking the empty places around a row, which is what they stopped each other on.
+const readCommittedAfter = (conn, attempt) => (attempt > 1 ? conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED") : null);
+const finalizeCapturedServicePayment = (captured) => retryOnDeadlock((attempt) => finalizeCapturedServicePaymentOnce(captured, attempt));
+
+async function finalizeCapturedServicePaymentOnce({ orderId, paymentId, gatewayPayment }, attempt) {
     const pool = await getPool();
     const conn = await pool.getConnection();
 
@@ -553,6 +559,7 @@ async function finalizeCapturedServicePayment({ orderId, paymentId, gatewayPayme
     };
 
     try {
+        await readCommittedAfter(conn, attempt);
         await conn.beginTransaction();
 
         const [paymentRows] = await conn.query(
@@ -1569,6 +1576,17 @@ router.post('/confirm', verifyUser, async (req, res) => {
 // Cash payment for a request
 async function handleCashPayment(req, res, confirmReceipt = false) {
     try {
+        await retryOnDeadlock((attempt) => runCashPayment(req, res, confirmReceipt, attempt));
+    } catch (err) {
+        console.error('Cash payment stopped by other payments:', err);
+        paymentDiag("cash_payment_failed", { requestId: req?.body?.requestId, error: err?.message || String(err) });
+        if (!res.headersSent) res.status(503).json({ error: 'Many payments are being saved right now. Please try again.', code: 'PAYMENT_BUSY' });
+    }
+}
+
+/** One try. Only a deadlock is thrown to the caller; everything else is answered here. */
+async function runCashPayment(req, res, confirmReceipt, attempt) {
+    try {
         console.log('PAYMENT REQUEST: cash (body):', req.body);
         const { couponCode } = req.body || {};
         const requestId = recordId(req.body?.requestId);
@@ -1582,6 +1600,7 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
         const pricingConfig = await getPlatformPricingConfig();
         const conn = await pool.getConnection();
         try {
+            await readCommittedAfter(conn, attempt);
             await conn.beginTransaction();
             const [reqRows] = await conn.query(
                 `SELECT sr.id, sr.user_id, sr.amount, sr.service_charge, sr.service_type, sr.vehicle_type,
@@ -1820,6 +1839,7 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
 
         } catch (txErr) {
             await conn.rollback();
+            if (isDeadlock(txErr)) throw txErr;
             console.error('Cash payment transaction error:', txErr);
             paymentDiag("cash_payment_tx_failed", { requestId, actorId, error: txErr?.message || String(txErr) });
             return res.status(txErr.statusCode || (txErr.code === 'ER_DUP_ENTRY' ? 409 : 500)).json({ error: txErr.statusCode ? txErr.message : 'Failed to process cash payment', ...(txErr.code ? { code: txErr.code } : {}) });
@@ -1828,6 +1848,7 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
         }
 
     } catch (err) {
+        if (isDeadlock(err)) throw err;
         if (err.statusCode === 409) return res.status(409).json({ error: err.message, code: err.code });
         console.error('Cash payment error:', err);
         paymentDiag("cash_payment_failed", { requestId: req?.body?.requestId, userId: req?.user?.userId || req?.technicianId, error: err?.message || String(err) });
@@ -1983,7 +2004,8 @@ router.get('/diagnostics/request/:requestId', verifyAdmin, async (req, res) => {
             payment_row_exists_if_paid: !(['paid', 'completed'].includes(String(request.status || '').toLowerCase()) && paymentRows.length === 0),
             invoice_exists_if_paid: !(['paid', 'completed'].includes(String(request.status || '').toLowerCase()) && invoiceRows.length === 0),
             invoice_pdf_present: !latestInvoice || !!latestInvoice.has_invoice_pdf,
-            cash_due_record_present: !latestPayment || latestPayment.payment_method !== 'cash' || dueRows.length > 0,
+            // The fee a technician owes on a cash job is kept on the payment itself (services/technicianDues.js).
+            cash_due_record_present: !latestPayment || latestPayment.payment_method !== 'cash' || latestPayment.platform_fee != null || dueRows.length > 0,
         };
 
         res.json({

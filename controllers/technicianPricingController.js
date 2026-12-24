@@ -12,9 +12,10 @@ function chargingTokens(value, label) {
 }
 
 // Accept an existing transaction so signup and its prices are committed together.
-export async function replaceTechnicianServicePricing(conn, technicianId, rows) {
+/** `isNew`: the technician was added in this same transaction, so there is nothing to replace. */
+export async function replaceTechnicianServicePricing(conn, technicianId, rows, { isNew = false } = {}) {
     if (!Array.isArray(rows)) throw new Error("Pricing must be an array.");
-    await conn.execute("DELETE FROM technician_service_pricing WHERE technician_id = ?", [technicianId]);
+    if (!isNew) await conn.execute("DELETE FROM technician_service_pricing WHERE technician_id = ?", [technicianId]);
     for (const item of rows) {
         if (!isRecordId(recordId(item.service_id)) ||
             !isRecordId(recordId(item.vehicle_category_id)) ||

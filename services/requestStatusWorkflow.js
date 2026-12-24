@@ -127,6 +127,13 @@ export function canCustomerCancelRequest(status) {
   return CUSTOMER_CANCELLABLE_STATUSES.includes(normalizeRequestStatus(status));
 }
 
+// Until the work starts, a technician who cannot go on can hand the job to someone else (T-11).
+const TECHNICIAN_CAN_GIVE_UP = new Set(["accepted", "processing", "on-the-way", "en-route", "arrived", "en_route_pickup", "arrived_pickup"]);
+
+export function canTechnicianGiveUp(status) {
+  return TECHNICIAN_CAN_GIVE_UP.has(normalizeRequestStatus(status));
+}
+
 export function normalizeStatusForWorkflow(status, { serviceType = null, towing = null } = {}) {
   const normalized = normalizeRequestStatus(status);
   if (!normalized) return null;

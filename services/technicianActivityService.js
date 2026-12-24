@@ -434,7 +434,84 @@ export async function markTechnicianLogout({ technicianId, reason = "logout", so
   });
 }
 
-async function expireIdleSessions(pool) {
+// The alert comes this long before the technician is switched off duty.
+const IDLE_WARNING_LEAD_MINUTES = 15;
+
+/** Records the alert and sends it to the technician's phone. */
+async function alertAboutDuty(pool, technicianId, { event, alertType, title, message }) {
+  await pool.execute(
+    `INSERT INTO technician_activity_alerts (technician_id, alert_type, status, message, metadata, sent_at)
+     VALUES (?, ?, 'sent', ?, ?, NOW())`,
+    [technicianId, alertType, message, safeJsonStringify({ title })]
+  );
+  socketService.notifyTechnician(technicianId, event, { technicianId, title, message, type: alertType });
+}
+
+/**
+ * Technicians on duty whose phone has been silent for a while hear about it before they are switched off (T-50).
+ * Opening the app is enough to stay on duty: it reports in at once. One alert for each silence.
+ */
+export async function warnIdleTechnicians(pool) {
+  const idleMinutes = getIdleTimeoutMinutes();
+  const warnAfter = Math.max(Math.floor(idleMinutes / 2), idleMinutes - IDLE_WARNING_LEAD_MINUTES);
+  const [rows] = await pool.query(
+    `SELECT s.technician_id, TIMESTAMPDIFF(MINUTE, MAX(COALESCE(s.last_seen_at, s.login_at)), NOW()) AS silent_minutes
+     FROM technician_login_sessions s
+     JOIN technicians t ON t.id = s.technician_id
+     WHERE s.logout_at IS NULL AND t.is_active = TRUE
+     GROUP BY s.technician_id
+     HAVING silent_minutes >= ? AND silent_minutes < ?
+     LIMIT 500`,
+    [warnAfter, idleMinutes]
+  );
+  let warned = 0;
+  for (const row of rows || []) {
+    const technicianId = recordId(row.technician_id);
+    const silent = Number(row.silent_minutes);
+    if (!isRecordId(technicianId)) continue;
+    const [earlier] = await pool.query(
+      `SELECT id FROM technician_activity_alerts
+       WHERE technician_id = ? AND alert_type = 'duty_warning' AND sent_at >= DATE_SUB(NOW(), INTERVAL ? MINUTE) LIMIT 1`,
+      [technicianId, silent]
+    );
+    if (earlier?.length) continue;
+    try {
+      await alertAboutDuty(pool, technicianId, {
+        event: "technician:duty_warning",
+        alertType: "duty_warning",
+        title: "Still on duty?",
+        message: `Your phone has been quiet for ${silent} minutes. Open ResQNow in the next ${Math.max(5, idleMinutes - silent)} minutes to stay on duty and keep getting jobs.`,
+      });
+      warned += 1;
+    } catch (error) {
+      console.error(`[TechnicianActivity] duty warning failed technicianId=${technicianId}:`, error?.message || error);
+    }
+  }
+  return warned;
+}
+
+/** Tells the technicians who were just switched off duty, so that nobody waits for jobs that cannot come. */
+async function tellSwitchedOff(pool, technicianIds) {
+  if (!technicianIds.length) return;
+  const [rows] = await pool.query(
+    `SELECT id FROM technicians WHERE id IN (${technicianIds.map(() => "?").join(", ")}) AND is_active = FALSE`,
+    technicianIds
+  );
+  for (const { id } of rows || []) {
+    try {
+      await alertAboutDuty(pool, recordId(id), {
+        event: "technician:duty_ended",
+        alertType: "duty_ended",
+        title: "You are off duty now",
+        message: `Your phone was quiet for ${getIdleTimeoutMinutes()} minutes, so new jobs have stopped. Open ResQNow and go on duty to get jobs again.`,
+      });
+    } catch (error) {
+      console.error(`[TechnicianActivity] off-duty message failed technicianId=${id}:`, error?.message || error);
+    }
+  }
+}
+
+export async function expireIdleSessions(pool) {
   const idleTimeoutMinutes = getIdleTimeoutMinutes();
   const [rows] = await pool.query(
     `SELECT id, technician_id
@@ -464,6 +541,10 @@ async function expireIdleSessions(pool) {
     return { expiredSessions: 0, technicianIds: [] };
   }
 
+  const [onDuty] = await pool.query(
+    `SELECT id FROM technicians WHERE id IN (${technicianIds.map(() => "?").join(", ")}) AND is_active = TRUE`,
+    technicianIds
+  );
   const sessionPlaceholders = sessionIds.map(() => "?").join(", ");
   await pool.query(
     `UPDATE technician_login_sessions
@@ -501,6 +582,8 @@ async function expireIdleSessions(pool) {
       )
     )
   );
+  await tellSwitchedOff(pool, (onDuty || []).map((row) => recordId(row.id))).catch((error) =>
+    console.error("[TechnicianActivity] off-duty messages failed:", error?.message || error));
 
   return {
     expiredSessions: sessionIds.length,
@@ -731,6 +814,10 @@ export async function sendManualTechnicianLoginReminder({
 
 async function executeMonitorCycle({ trigger = "scheduler" } = {}) {
   const pool = await getPool();
+  const dutyWarnings = await warnIdleTechnicians(pool).catch((error) => {
+    console.error("[TechnicianActivity] duty warnings failed:", error?.message || error);
+    return 0;
+  });
   const expiredResult = await expireIdleSessions(pool);
   const remindersSent = await sendInactivityLoginReminders(pool);
 
@@ -750,6 +837,7 @@ async function executeMonitorCycle({ trigger = "scheduler" } = {}) {
   const result = {
     trigger,
     expiredSessions: expiredResult.expiredSessions,
+    dutyWarnings,
     remindersSent,
     at: new Date().toISOString(),
   };

@@ -113,14 +113,17 @@ export async function fetchTechnicianPricingDefinition({ technicianId, serviceTy
   };
 }
 
-export async function replaceTechnicianPricingRows(connectionOrPool, technicianId, entries) {
+/** `isNew`: the technician was added in this same transaction, so there is nothing to replace. */
+export async function replaceTechnicianPricingRows(connectionOrPool, technicianId, entries, { isNew = false } = {}) {
   const normalizedTechnicianId = toTechnicianId(technicianId);
   if (!normalizedTechnicianId) {
     throw new Error("technician_id is invalid.");
   }
 
   const normalizedEntries = normalizeTechnicianPricingEntries(entries);
-  await connectionOrPool.execute("DELETE FROM technician_services WHERE technician_id = ?", [normalizedTechnicianId]);
+  // In MySQL a DELETE that finds nothing still locks the place where it looked, and people who signed up at the same
+  // moment then stopped each other ("deadlock", T-26).
+  if (!isNew) await connectionOrPool.execute("DELETE FROM technician_services WHERE technician_id = ?", [normalizedTechnicianId]);
 
   if (normalizedEntries.length === 0) {
     return normalizedEntries;

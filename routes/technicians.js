@@ -39,6 +39,11 @@ import { acceptedPricingSnapshot, hasAcceptedRequestPricing, readDispatchPricing
 import { ADMIN_NOTIFICATION_TYPES } from "../services/adminNotificationTypes.js";
 import { replaceTechnicianPricingRows, replaceTechnicianFleetVehicles } from "../services/technicianPricingStore.js";
 import { FleetTripError, releaseFromFleetJobs, removeFleetTruck } from "../services/fleetTrips.js";
+import { retryOnDeadlock } from "../services/deadlockRetry.js";
+import { cashEarned, earningsByDay } from "../services/technicianEarnings.js";
+import { NO_TRUCK_NUMBER, truckNumber } from "../services/truckNumber.js";
+import { indianMobile } from "../utils/phone.js";
+import { withTransaction } from "../repositories/marketplaceRepository.js";
 import {
   getTechnicianWalletSummary,
   getTechnicianWalletTransactionHistory,
@@ -57,7 +62,7 @@ import { resolveLiveTrackingDestination } from "../services/liveTrackingRouteMet
 import { buildEtaLocationFields, isEtaTrackedStatus } from "../services/trafficEtaService.js";
 import { normalizeRouteVehicleMode } from "../services/routeService.js";
 import { findNearbyTechnicians } from "../services/nearbyTechnicians.js";
-import { istDayKey, istDaySql, istDayStartSql } from "../services/istTime.js";
+import { istDayKey } from "../services/istTime.js";
 import {
   markTechnicianHeartbeat,
   markTechnicianLogin,
@@ -488,7 +493,8 @@ function rowToTechnician(row) {
     account_role: "technician",
     operational_role: operationalRole,
     name: row.name,
-    email: row.email,
+    // Someone who signed up without an email has a made-up address in the database; nobody sees it (T-51).
+    email: /@(resqnow|migration)\.invalid$/i.test(row.email || "") ? "" : row.email,
     phone: row.phone || "",
     upi_id: row.upi_id || payment_details?.upi_id || "",
     upi_name: row.upi_name || payment_details?.upi_name || row.proprietor_name || row.name || "",
@@ -603,6 +609,7 @@ const buildTechnicianRouteFields = (row = {}) => {
 
 async function fetchTechnicianFinancialSnapshot(pool, technicianId) {
   const wallet = await getTechnicianWalletSummary(pool, technicianId);
+  const cash = await cashEarned(pool, technicianId);
   const [paymentDueRows] = await pool.query(
     `
     SELECT IFNULL(SUM(COALESCE(p.platform_fee, 0)), 0) AS total
@@ -629,7 +636,10 @@ async function fetchTechnicianFinancialSnapshot(pool, technicianId) {
   const pendingDues = computedPendingDues > 0 ? computedPendingDues : legacyPendingDues;
 
   return {
-    total_earnings: roundMoney(wallet.total_earned || 0),
+    // Everything earned; only the online part goes through the wallet.
+    total_earnings: roundMoney((wallet.total_earned || 0) + cash),
+    online_earnings: roundMoney(wallet.total_earned || 0),
+    cash_earnings: cash,
     withdrawable_balance: roundMoney(wallet.withdrawable_balance || 0),
     total_paid_out: roundMoney(wallet.total_paid_out || 0),
     on_hold_balance: roundMoney(wallet.on_hold_balance || 0),
@@ -707,13 +717,22 @@ async function requireTowingTechnicianAccess(req, res) {
   return technicianRow;
 }
 
+// The form comes back with "Number not added" when only the type or status was changed: the truck keeps what it had.
+function typedTruckNumber(typed, existing) {
+  const text = normalizeRequiredText(typed, 64).toUpperCase();
+  return text && !truckNumber(text) ? existing : text;
+}
+
+const TEAM_PHONE_ERROR = "Enter a 10-digit mobile number for this team member.";
+
 function mapTechnicianFleetVehicle(row) {
   return {
     id: String(row.id),
     vehicle_id: String(row.id),
     technician_id: String(row.technician_id),
     vehicle_type: row.vehicle_type,
-    vehicle_number: row.vehicle_number,
+    vehicle_number: truckNumber(row.vehicle_number) || NO_TRUCK_NUMBER,
+    needs_number: !truckNumber(row.vehicle_number),
     capacity: row.capacity || null,
     status: normalizeTechnicianFleetStatus(row.status),
     created_at: row.created_at,
@@ -728,7 +747,7 @@ function mapTechnicianTeamMember(row) {
       ? {
           id: assignedVehicleId,
           vehicle_id: assignedVehicleId,
-          vehicle_number: row.assigned_vehicle_number,
+          vehicle_number: truckNumber(row.assigned_vehicle_number) || NO_TRUCK_NUMBER,
           vehicle_type: row.assigned_vehicle_type,
         }
       : null;
@@ -1254,20 +1273,25 @@ function onlySentColumns(record, body) {
   }));
 }
 
-async function syncTechnicianSignupPricing(connection, technicianId, body) {
+async function syncTechnicianSignupPricing(connection, technicianId, body, { isNew = false } = {}) {
   if (body.pricing_config || body.service_costs) {
     const payloadToSync = body.pricing_config || body.service_costs;
     const normalizedEntries = normalizeTechnicianPricingEntries(payloadToSync);
-    await replaceTechnicianPricingRows(connection, technicianId, normalizedEntries);
+    await replaceTechnicianPricingRows(connection, technicianId, normalizedEntries, { isNew });
     await replaceTechnicianFleetVehicles(connection, technicianId, payloadToSync);
   }
   if (body.dynamic_pricing_config) {
-    await technicianPricingController.replaceTechnicianServicePricing(connection, technicianId, body.dynamic_pricing_config);
+    await technicianPricingController.replaceTechnicianServicePricing(connection, technicianId, body.dynamic_pricing_config, { isNew });
   }
 }
 
-async function insertTechnicianSignup(connection, body, credentials) {
+/** Saves the technician, the prices and the trucks together. Sign-ups at the same moment never fail each other (T-26). */
+async function saveTechnicianSignup(pool, body, credentials) {
   const passwordHash = credentials.password ? await bcrypt.hash(credentials.password, 10) : null;
+  return retryOnDeadlock(() => withTransaction(pool, (connection) => insertTechnicianSignup(connection, body, credentials, passwordHash)));
+}
+
+async function insertTechnicianSignup(connection, body, credentials, passwordHash) {
   const record = { ...technicianSignupColumns(body, credentials, passwordHash), status: "pending", is_active: false, is_available: false };
   const columns = Object.keys(record);
   const result = await connection.execute(
@@ -1276,7 +1300,7 @@ async function insertTechnicianSignup(connection, body, credentials) {
   );
   const insertedId = result[0].insertId;
   try {
-    await syncTechnicianSignupPricing(connection, insertedId, body);
+    await syncTechnicianSignupPricing(connection, insertedId, body, { isNew: true });
   } catch (pricingError) {
     console.error("[Register] Failed to sync technician pricing", pricingError);
     throw pricingError;
@@ -1336,8 +1360,6 @@ const signupLimiter = limiter({
 });
 
 router.post("/register", signupLimiter, async (req, res) => {
-  let registrationConnection;
-  let registrationCommitted = false;
   try {
     const { name, email, password, phone } = req.body;
 
@@ -1363,11 +1385,7 @@ router.post("/register", signupLimiter, async (req, res) => {
       return res.status(409).json({ error: PHONE_TAKEN });
     }
 
-    registrationConnection = await pool.getConnection();
-    await registrationConnection.beginTransaction();
-    const insertedId = await insertTechnicianSignup(registrationConnection, req.body, credentials);
-    await registrationConnection.commit();
-    registrationCommitted = true;
+    const insertedId = await saveTechnicianSignup(pool, req.body, credentials);
     void technicianJoinRequests.applied(phone);
 
     // Notification Logic
@@ -1409,11 +1427,8 @@ router.post("/register", signupLimiter, async (req, res) => {
     });
 
   } catch (err) {
-    if (registrationConnection && !registrationCommitted) await registrationConnection.rollback();
     console.error("Registration error:", err);
     return res.status(500).json({ error: "Registration failed." });
-  } finally {
-    registrationConnection?.release();
   }
 });
 
@@ -1784,10 +1799,10 @@ router.post("/vehicles", verifyTechnician, async (req, res) => {
     const vehicleType = normalizeTechnicianFleetVehicleType(
       req.body?.vehicle_type ?? req.body?.vehicleType
     );
-    const vehicleNumber = normalizeRequiredText(
+    const vehicleNumber = truckNumber(normalizeRequiredText(
       req.body?.vehicle_number ?? req.body?.vehicleNumber,
       64
-    ).toUpperCase();
+    ).toUpperCase());
     const capacity = normalizeOptionalText(req.body?.capacity, 64);
     const status = normalizeTechnicianFleetStatus(req.body?.status, "available");
 
@@ -1855,7 +1870,7 @@ router.patch("/vehicles/:id", verifyTechnician, async (req, res) => {
         : existing.vehicle_type;
     const nextVehicleNumber =
       req.body?.vehicle_number != null || req.body?.vehicleNumber != null
-        ? normalizeRequiredText(req.body?.vehicle_number ?? req.body?.vehicleNumber, 64).toUpperCase()
+        ? typedTruckNumber(req.body?.vehicle_number ?? req.body?.vehicleNumber, existing.vehicle_number)
         : existing.vehicle_number;
     const nextCapacity =
       req.body?.capacity !== undefined
@@ -1993,6 +2008,7 @@ router.post("/employees", verifyTechnician, async (req, res) => {
     if (!name || !phone) {
       return res.status(400).json({ error: "name and phone are required." });
     }
+    if (!indianMobile(phone)) return res.status(400).json({ code: "invalid_phone", error: TEAM_PHONE_ERROR });
 
     const pool = await db.getPool();
     if (assignedVehicleId != null) {
@@ -2094,6 +2110,8 @@ router.patch("/employees/:id", verifyTechnician, async (req, res) => {
     if (!nextName || !nextPhone) {
       return res.status(400).json({ error: "name and phone are required." });
     }
+    // An old wrong number does not stop other changes, such as switching the member off.
+    if (nextPhone !== existing.phone && !indianMobile(nextPhone)) return res.status(400).json({ code: "invalid_phone", error: TEAM_PHONE_ERROR });
 
     if (nextAssignedVehicleId != null) {
       const assignedVehicle = await assertAssignedVehicleBelongsToTechnician(
@@ -2422,9 +2440,7 @@ router.patch("/location", verifyTechnician, async (req, res) => {
     const parsedLat = point.lat;
     const parsedLng = point.lng;
     const pool = await db.getPool();
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
+    await retryOnDeadlock(() => withTransaction(pool, async (conn) => {
       await conn.execute(
         `UPDATE technicians
          SET latitude = ?,
@@ -2476,13 +2492,7 @@ router.patch("/location", verifyTechnician, async (req, res) => {
          VALUES (?, ?, ?, ?)`,
         [req.technicianId, isRecordId(currentJobId) ? currentJobId : null, parsedLat, parsedLng]
       );
-      await conn.commit();
-    } catch (error) {
-      await conn.rollback();
-      throw error;
-    } finally {
-      conn.release();
-    }
+    }));
     void markTechnicianHeartbeat({
       technicianId: req.technicianId,
       source: req.get("x-client-platform") || "web",
@@ -2516,23 +2526,20 @@ router.get("/dashboard-stats", verifyTechnician, async (req, res) => {
       [technicianId]
     );
 
-    const [earningsRows] = await pool.execute(
-      `
-      SELECT COALESCE(SUM(wt.amount), 0) as today
-      FROM wallet_transactions wt
-      WHERE wt.technician_id = ?
-        AND wt.entry_type = 'payment_credit'
-        AND wt.created_at >= ${istDayStartSql()}
-      `,
-      [technicianId]
-    );
+    const cash = await cashEarned(pool, technicianId);
+    const today = (await earningsByDay(pool, technicianId)).get(istDayKey(Date.now())) || { online: 0, cash: 0, jobs: 0 };
 
     res.json({
-      totalEarnings: roundMoney(wallet.total_earned || 0),
+      totalEarnings: roundMoney((wallet.total_earned || 0) + cash),
+      onlineEarnings: roundMoney(wallet.total_earned || 0),
+      cashEarnings: cash,
       withdrawableBalance: roundMoney(wallet.withdrawable_balance || 0),
       totalPaidOut: roundMoney(wallet.total_paid_out || 0),
       completedJobs: countRows[0].count || 0,
-      todayEarnings: roundMoney(earningsRows[0]?.today || 0),
+      todayEarnings: roundMoney(today.online + today.cash),
+      todayOnline: today.online,
+      todayCash: today.cash,
+      todayJobs: today.jobs,
     });
   } catch (err) {
     console.error("Dashboard stats error:", err);
@@ -2575,26 +2582,18 @@ router.get("/earnings-history", verifyTechnician, async (req, res) => {
     const technicianId = req.technicianId;
     const pool = await db.getPool();
 
-    const [rows] = await pool.execute(
-      `SELECT ${istDaySql("wt.created_at")} as day, SUM(wt.amount) as amount
-       FROM wallet_transactions wt
-       WHERE wt.technician_id = ?
-         AND wt.entry_type = 'payment_credit'
-         AND wt.created_at >= ${istDayStartSql(6)}
-       GROUP BY day
-       ORDER BY day ASC`,
-      [technicianId]
-    );
-
     // One entry for each of the last 7 days in India, 0 when nothing was earned.
-    const amounts = new Map(rows.map((row) => [String(row.day), row.amount]));
+    const earned = await earningsByDay(pool, technicianId, 7);
     const history = [];
     for (let i = 6; i >= 0; i--) {
       const day = istDayKey(Date.now(), i);
+      const { online, cash } = earned.get(day) || { online: 0, cash: 0 };
       history.push({
         day,
         date: new Date(`${day}T00:00:00Z`).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", timeZone: "UTC" }),
-        amount: roundMoney(amounts.get(day) || 0),
+        amount: roundMoney(online + cash),
+        online,
+        cash,
       });
     }
 
@@ -2642,8 +2641,6 @@ router.get("/me/payout-transactions", verifyTechnician, async (req, res) => {
 
 router.post("/create", verifyAdmin, async (req, res) => {
   // An admin fills in the app's own sign-up form, so the record is saved exactly as an app sign-up is.
-  let creationConnection;
-  let creationCommitted = false;
   try {
     const { name, email, password, phone } = req.body;
     const credentials = resolveTechnicianSignupCredentials({ name, phone, email, password });
@@ -2660,11 +2657,7 @@ router.post("/create", verifyAdmin, async (req, res) => {
       return res.status(409).json({ error: PHONE_TAKEN });
     }
 
-    creationConnection = await pool.getConnection();
-    await creationConnection.beginTransaction();
-    const id = await insertTechnicianSignup(creationConnection, req.body, credentials);
-    await creationConnection.commit();
-    creationCommitted = true;
+    const id = await saveTechnicianSignup(pool, req.body, credentials);
     void technicianJoinRequests.applied(phone);
 
     const trimmedName = String(name || "").trim();
@@ -2688,20 +2681,15 @@ router.post("/create", verifyAdmin, async (req, res) => {
     }
     return res.status(201).json({ id: String(id), status: approveNow ? "approved" : "pending", message: "Technician added successfully." });
   } catch (err) {
-    if (creationConnection && !creationCommitted) await creationConnection.rollback();
     if (err.code === "ER_DUP_ENTRY" || err.message?.includes("Duplicate")) {
       return res.status(409).json({ error: "This email is already registered." });
     }
     return serverError(res, err, "Failed to add technician.");
-  } finally {
-    creationConnection?.release();
   }
 });
 
 // Edit a technician with the same form: every sign-up field and the prices, saved the way sign-up saves them.
 router.put("/:id/profile", verifyAdmin, async (req, res) => {
-  let connection;
-  let committed = false;
   try {
     const id = recordId(req.params.id);
     if (!isRecordId(id)) return res.status(400).json({ error: "Invalid technician id." });
@@ -2729,20 +2717,18 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     if (!passwordHash) delete record.password_hash;
     const columns = Object.keys(record);
 
-    connection = await pool.getConnection();
-    await connection.beginTransaction();
-    await connection.execute(
-      `UPDATE technicians SET ${columns.map((column) => `${column} = ?`).join(", ")}${passwordHash ? ', auth_version = auth_version + 1' : ''} WHERE id = ?`,
-      [...columns.map((column) => record[column]), id]
-    );
-    await syncTechnicianSignupPricing(connection, id, body);
-    await connection.execute(
-      `INSERT INTO admin_actions_log (admin_id, action_type, target_type, target_id, metadata)
-       VALUES (?, 'updateTechnicianProfile', 'technician', ?, ?)`,
-      [adminActorId(req), String(id), JSON.stringify({ fields: columns.filter((column) => column !== "password_hash"), passwordChanged: Boolean(passwordHash) })]
-    );
-    await connection.commit();
-    committed = true;
+    await retryOnDeadlock(() => withTransaction(pool, async (connection) => {
+      await connection.execute(
+        `UPDATE technicians SET ${columns.map((column) => `${column} = ?`).join(", ")}${passwordHash ? ', auth_version = auth_version + 1' : ''} WHERE id = ?`,
+        [...columns.map((column) => record[column]), id]
+      );
+      await syncTechnicianSignupPricing(connection, id, body);
+      await connection.execute(
+        `INSERT INTO admin_actions_log (admin_id, action_type, target_type, target_id, metadata)
+         VALUES (?, 'updateTechnicianProfile', 'technician', ?, ?)`,
+        [adminActorId(req), String(id), JSON.stringify({ fields: columns.filter((column) => column !== "password_hash"), passwordChanged: Boolean(passwordHash) })]
+      );
+    }));
     if (passwordHash) socketService.revokeSessions("technician", id);
     // The shop on the map was set in this form. Coverage is planning data: it never holds up the save.
     if (body.latitude != null && body.longitude != null) {
@@ -2752,14 +2738,11 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     socketService.notifyAdmins("admin:technician_audit_update", { technicianId: id, action: "updated", createdAt: new Date().toISOString() });
     return res.json({ success: true, id: String(id) });
   } catch (err) {
-    if (connection && !committed) await connection.rollback();
     if (err.code === "ER_DUP_ENTRY" || err.message?.includes("Duplicate")) {
       return res.status(409).json({ error: "This email is already registered." });
     }
     if (err instanceof FleetTripError) return res.status(err.statusCode).json({ error: err.message });
     return serverError(res, err, "Failed to update technician.");
-  } finally {
-    connection?.release();
   }
 });
 router.get("/me/reviews", verifyTechnician, async (req, res) => {

@@ -8,6 +8,7 @@ import { MonitoringWorkerQueue } from "./monitoringWorkerQueue.js";
 import { getRoute } from "./routeService.js";
 import { loadTechnicianFleetVehicles } from "./towTruckCapability.js";
 import { isTowingServiceType } from "./towingServiceType.js";
+import { truckNumber } from "./truckNumber.js";
 import { isEmergencyService } from "./serviceNormalization.js";
 
 const ACTIVE_MONITORING_STATUSES = new Set([
@@ -446,7 +447,7 @@ export async function fetchFleetTripsByRequest(pool, requestIds) {
   return new Map((rows || []).map((row) => [recordId(row.request_id), {
     driverName: row.driver_name || "Driver",
     driverPhone: row.driver_phone || "",
-    vehicleNumber: row.vehicle_number || null,
+    vehicleNumber: truckNumber(row.vehicle_number) || null,
     company: row.company || null,
     ownerPhone: row.owner_phone || "",
     createdAt: row.created_at || null,

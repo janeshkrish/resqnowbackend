@@ -1,20 +1,22 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { handleTechnicianStatusUpdate } from "../routes/service_requests.js";
 import { jobDispatchService } from "../services/jobDispatchService.js";
+import { socketService } from "../services/socket.js";
 
 // Fix #43: a technician who cancels within a minute of accepting gives the job back, and the
 // other technicians are asked again. Later than that, the request is dropped.
 
 const recorder = () => ({ statusCode: 200, body: null, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } });
 
-async function cancel({ recent }) {
-  const row = { id: 101, user_id: 3, technician_id: 7, status: "accepted", service_type: "bike-flat-tire", accepted_time: new Date() };
+async function cancel({ recent, body = {}, job = {} }) {
+  const row = { id: 101, user_id: 3, technician_id: 7, status: "accepted", service_type: "bike-flat-tire", accepted_time: new Date(), ...job };
   const writes = [];
   let committed = false;
   const run = async (sql, params = []) => {
     if (/AS recent/.test(sql)) return [[{ recent: recent ? 1 : 0 }]];
     if (/FROM service_requests/.test(sql) && /SELECT/.test(sql)) return [[{ ...row }]];
+    if (/SELECT name FROM technicians/.test(sql)) return [[{ name: "Kumar S" }]];
     if (/^\s*UPDATE service_requests SET status = 'pending'/.test(sql)) {
       Object.assign(row, { status: "pending", technician_id: null, booking_dispatch_pending: 1 });
     }
@@ -23,7 +25,7 @@ async function cancel({ recent }) {
   };
   const conn = { query: run, execute: run, beginTransaction: async () => {}, commit: async () => { committed = true; }, rollback: async () => {}, release() {} };
   const res = recorder();
-  await handleTechnicianStatusUpdate({ technicianId: 7, params: { id: 101 }, body: { status: "cancelled" } }, res,
+  await handleTechnicianStatusUpdate({ technicianId: 7, params: { id: 101 }, body: { status: "cancelled", ...body } }, res,
     { getPool: async () => ({ getConnection: async () => conn, query: run, execute: run }) });
   return { res, writes, row };
 }
@@ -52,6 +54,39 @@ test("cancelling more than a minute after accepting drops the request", async ()
   assert.match(update.sql, /cancelled_at = COALESCE\(cancelled_at, NOW\(\)\)/);
   assert.match(update.sql, /Cancelled by technician/);
   assert.ok(!writes.some(({ sql }) => /booking_dispatch_pending = 1/.test(sql)), "no new search");
+});
+
+// T-11: once on the way, a technician whose bike broke down had no way out; the customer waited for nobody.
+for (const [status, service_type] of [["accepted", "bike-flat-tire"], ["on-the-way", "bike-flat-tire"], ["arrived", "bike-flat-tire"], ["en_route_pickup", "car-towing"], ["arrived_pickup", "car-towing"]]) {
+  test(`a technician who cannot go on hands the job over with a reason (${service_type}, ${status})`, async () => {
+    const told = mock.method(socketService, "notifyUser", () => {});
+    const alerts = mock.method(socketService, "notifyAdmins", () => {});
+    const { res, writes, row } = await cancel({ recent: false, body: { reason: "  My bike\nbroke down " }, job: { status, service_type } });
+    told.mock.restore(); alerts.mock.restore();
+    assert.deepEqual([res.statusCode, res.body], [200, { success: true, status: "cancelled", redispatched: true }]);
+    assert.deepEqual([row.status, row.technician_id], ["pending", null]);
+    assert.ok(writes.some(({ sql, params }) => /UPDATE dispatch_offers SET status = 'rejected'/.test(sql) && params[1] === 7), "not asked again");
+    assert.ok(writes.some(({ sql }) => /current_job_id = NULL/.test(sql)), "free for other jobs");
+    assert.ok(writes.some(({ sql }) => /UPDATE fleet_trips SET status = 'ended'/.test(sql)), "a driver's link stops working");
+    const [, event, message] = told.mock.calls[0].arguments;
+    assert.deepEqual([event, message.status, message.dispatchOutcome, message.reason], ["job:status_update", "pending", "searching", "technician_cancelled"]);
+    assert.ok(writes.some(({ params }) => params.some((value) => /Kumar S gave up job .*"My bike broke down"/.test(String(value)))), "the admin is told why");
+  });
+}
+
+test("on the way, giving the job up needs a reason", async () => {
+  const { res, writes, row } = await cancel({ recent: true, job: { status: "on-the-way" } });
+  assert.deepEqual([res.statusCode, res.body.code], [409, "reason_required"]);
+  assert.deepEqual([row.status, writes.length], ["on-the-way", 0]);
+});
+
+test("a job that is being worked on, finished or paid cannot be given up", async () => {
+  for (const [job, code] of [[{ status: "in-progress" }], [{ status: "payment_pending" }], [{ status: "vehicle_loaded", service_type: "car-towing" }], [{ status: "on-the-way", payment_status: "paid" }, "job_paid"]]) {
+    const { res, writes, row } = await cancel({ recent: true, body: { reason: "Too far" }, job });
+    assert.equal(res.statusCode, 409, `${job.status}: ${JSON.stringify(res.body)}`);
+    if (code) assert.equal(res.body.code, code);
+    assert.deepEqual([row.technician_id, writes.length], [7, 0], job.status);
+  }
 });
 
 test("the window is one minute unless the server is told otherwise", async () => {

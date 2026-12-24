@@ -22,6 +22,10 @@ const DISPATCH_RETRY_DELAY_MS = Math.max(500, Number(process.env.DISPATCH_RETRY_
 // waits a little longer than the offer. Otherwise it can run just before the offer expires.
 const DISPATCH_EXPIRY_GRACE_MS = 1000;
 const DISPATCH_MAX_RETRIES = Math.max(1, Number(process.env.DISPATCH_MAX_RETRIES || 40));
+// A technician who lets the offer run out is asked again while the customer waits, up to this many times (T-40).
+const DISPATCH_ASK_TIMES = Math.max(1, Number(process.env.DISPATCH_ASK_TIMES || 3));
+// Asking again takes as long as this many tries. It uses them up, so the customer's whole wait stays about the same.
+const ASK_AGAIN_TRIES = Math.max(1, Math.round(DISPATCH_OFFER_TIMEOUT_MS / DISPATCH_RETRY_DELAY_MS));
 // How many technicians one round of offers reaches at once, nearest first (#42).
 const DISPATCH_BROADCAST_LIMIT = Math.max(1, Number(process.env.DISPATCH_BROADCAST_LIMIT || 25));
 const DISPATCH_REDIS_CONNECT_TIMEOUT_MS = Math.max(
@@ -300,6 +304,23 @@ async function getAttemptedTechnicianSet(pool, jobId, explicitAttempted) {
     if (id) attempted.add(id);
   }
   return attempted;
+}
+
+/** Technicians who only let this search's offer run out and may be asked again: they never answered. */
+async function getUnansweredTechnicianSet(pool, jobId) {
+  const [rows] = await pool.query(
+    `SELECT offer.technician_id, COUNT(*) AS asked, SUM(offer.status <> 'expired') AS answered
+     FROM dispatch_offers offer
+     JOIN service_requests sr ON sr.id = offer.service_request_id
+     WHERE offer.service_request_id = ?
+       AND offer.pricing_snapshot IS NOT NULL
+       AND (offer.status <> 'expired' OR sr.dispatch_restarted_at IS NULL OR offer.sent_at >= sr.dispatch_restarted_at)
+     GROUP BY offer.technician_id`,
+    [jobId]
+  );
+  return new Set((rows || [])
+    .filter((row) => Number(row.answered) === 0 && Number(row.asked) > 0 && Number(row.asked) < DISPATCH_ASK_TIMES)
+    .map((row) => String(row.technician_id)));
 }
 
 export function buildOfferPayload(requestRow, candidateTech, offer) {
@@ -681,10 +702,19 @@ export async function processNewDispatchJob(data, options = {}) {
 
   // Every eligible technician not asked yet in this search gets the offer at once, nearest first;
   // the first to accept gets the job (acceptJob locks the request) and the others are told (#42).
-  const fresh = (candidates || []).filter((candidate) => {
+  let fresh = (candidates || []).filter((candidate) => {
     const candidateId = String(candidate?.id || "").trim();
     return candidateId && !attemptedSet.has(candidateId);
   }).slice(0, DISPATCH_BROADCAST_LIMIT);
+
+  // Nobody new nearby: ask those who did not answer again. The customer used to wait another minute
+  // in silence while nobody was being asked (T-40).
+  let askingAgain = false;
+  if (fresh.length === 0 && (candidates || []).length > 0) {
+    const unanswered = await getUnansweredTechnicianSet(pool, jobId);
+    fresh = candidates.filter((candidate) => unanswered.has(String(candidate?.id || "").trim())).slice(0, DISPATCH_BROADCAST_LIMIT);
+    askingAgain = fresh.length > 0;
+  }
 
   if (fresh.length === 0) {
     const shouldResetAttempts = (candidates || []).length > 0 && attemptedSet.size >= (candidates || []).length;
@@ -756,12 +786,12 @@ export async function processNewDispatchJob(data, options = {}) {
   await (options.scheduleTimeout || scheduleDispatchTimeout)({
     jobId,
     technicianIds: offered,
-    retryCount: payload.retryCount + 1,
+    retryCount: payload.retryCount + (askingAgain ? ASK_AGAIN_TRIES : 1),
     attemptedTechnicianIds: nextAttempted,
     source: "offer_timeout",
   });
   console.log(
-    `[Dispatch Queue] Offered requestId=${jobId} to ${offered.length} technician(s) at once; timeoutMs=${DISPATCH_OFFER_TIMEOUT_MS}`
+    `[Dispatch Queue] Offered requestId=${jobId} to ${offered.length} technician(s) at once${askingAgain ? ", again" : ""}; timeoutMs=${DISPATCH_OFFER_TIMEOUT_MS}`
   );
 
   return { queued: true, technicianId: asPositiveInt(offered[0]), technicianIds: offered.map(asPositiveInt) };

@@ -27,10 +27,12 @@ const query = async (sql) => {
   if (/FROM technician_wallets/.test(sql)) return [[{ id: 50, technician_id: 7, total_earned: 1000,
     withdrawable_balance: 800, total_paid_out: 200, on_hold_balance: 0, currency: "INR" }]];
   if (/FROM wallet_transactions/.test(sql)) {
-    return [/ as day, SUM\(wt.amount\)/.test(sql) ? [{ day: istDayKey(Date.now()), amount: 1000 }]
+    return [/ as day, SUM\(wt.amount\)/i.test(sql) ? [{ day: istDayKey(Date.now()), amount: 1000 }]
       : [{ today: 1000 }]];
   }
   if (/FROM technician_dues/.test(sql)) return [[{ total: 0 }]];
+  if (/AS day, SUM\(p\.technician_amount\)/.test(sql)) return [[{ day: istDayKey(Date.now()), amount: 250, jobs: 1 }]];
+  if (/SUM\(p\.technician_amount\)/.test(sql)) return [[{ total: 250 }]];
   if (/FROM payments p/.test(sql)) return [[{ total: 118 }]];
   if (/COUNT\(\*\).*FROM service_requests/.test(sql)) return [[{ count: 1 }]];
   if (/FROM service_requests/.test(sql)) return [[row]];
@@ -143,8 +145,8 @@ test('active technician receives the server cash intent and unpaid state needed 
 test("technician dashboard statistics exclude customer tax and fees from wallet earnings", async () => {
   row = job({ status: "completed", amount: 1180, final_price: 1300 });
   const result = await routeResponse("/dashboard-stats");
-  assert.equal(result.totalEarnings, 1000);
-  assert.equal(result.todayEarnings, 1000);
+  assert.deepEqual([result.totalEarnings, result.onlineEarnings, result.cashEarnings], [1250, 1000, 250], "cash jobs count too (T-49)");
+  assert.deepEqual([result.todayEarnings, result.todayOnline, result.todayCash, result.todayJobs], [1250, 1000, 250, 1]);
   assert.equal(result.withdrawableBalance, 800);
   assert.equal(result.totalPaidOut, 200);
   assert.equal(result.completedJobs, 1);
@@ -153,13 +155,15 @@ test("technician dashboard statistics exclude customer tax and fees from wallet 
 test("technician earnings history displays wallet credits rather than the taxed customer base", async () => {
   row = job({ status: "completed", amount: 1180, final_price: 1300 });
   const result = await routeResponse("/earnings-history");
-  assert.equal(result.reduce((sum, day) => sum + day.amount, 0), 1000);
+  assert.equal(result.length, 7);
+  assert.equal(result.reduce((sum, day) => sum + day.amount, 0), 1250);
+  assert.deepEqual([result[6].online, result[6].cash], [1000, 250], "today, split into online and cash");
 });
 
 test("financial summary keeps earnings and withdrawable wallet balance separate from customer charges", async () => {
   row = job({ status: "completed", amount: 1180, final_price: 1300 });
   const result = await routeResponse("/me/financials");
-  assert.equal(result.total_earnings, 1000);
+  assert.deepEqual([result.total_earnings, result.online_earnings, result.cash_earnings], [1250, 1000, 250]);
   assert.equal(result.withdrawable_balance, 800);
   assert.equal(result.total_paid_out, 200);
   assert.equal(result.pending_dues, 118);

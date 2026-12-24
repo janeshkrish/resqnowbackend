@@ -2,6 +2,8 @@ import { recordId, shortId } from "../models/identifiers.js";
 import { istDaySql, istDayStart } from "./istTime.js";
 import { normalizeRequestStatus } from "./requestStatusWorkflow.js";
 import { titleForEvent } from "./requestEvents.js";
+import { listOpenDues } from "./technicianDues.js";
+import { truckNumber } from "./truckNumber.js";
 
 // What the admin Requests list, the Monitor panel, Replay and the technician record show.
 // Everything here is read from the database, the live-tracking store and the shared ETA
@@ -244,7 +246,7 @@ function fleetFields(row, trip, phase) {
     company: row.technician_name || null,
     driverSent: Boolean(trip),
     driverName: trip ? trip.driver_name || "Driver" : null,
-    vehicleNumber: trip?.vehicle_number || null,
+    vehicleNumber: truckNumber(trip?.vehicle_number) || null,
     sentAt: toIso(trip?.created_at),
   };
 }
@@ -601,7 +603,7 @@ export async function getTechnicianRecord({ pool, technicianId, now = Date.now()
   const id = recordId(technicianId);
 
   const [
-    [[jobs]], [weeks], [offerRows], [[current]], [reviewStats], [dist], [lowReviews], [[earnings]], [[dues]], [alertRows], [assignedEvents], [cancelEvents], [expiredDays],
+    [[jobs]], [weeks], [offerRows], [[current]], [reviewStats], [dist], [lowReviews], [[earnings]], [dues], [alertRows], [assignedEvents], [cancelEvents], [expiredDays],
   ] = await Promise.all([
     pool.query(`SELECT COUNT(*) AS completed FROM service_requests WHERE technician_id = ? AND completed_at IS NOT NULL AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'rejected')`, [id]),
     pool.query(`SELECT completed_at FROM service_requests WHERE technician_id = ? AND completed_at >= ? AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'rejected')`, [id, twelveWeeksAgo]),
@@ -617,7 +619,7 @@ export async function getTechnicianRecord({ pool, technicianId, now = Date.now()
        WHERE sr.technician_id = ? AND LOWER(COALESCE(p.status, '')) IN ('completed', 'paid', 'captured')`,
       [monthStart, id]
     ),
-    pool.query(`SELECT COALESCE(SUM(amount), 0) AS owed FROM technician_dues WHERE technician_id = ? AND LOWER(COALESCE(status, 'pending')) = 'pending'`, [id]),
+    listOpenDues(pool, { technicianId: id }),
     pool.query(`SELECT reason_code, COUNT(DISTINCT service_request_id) AS n FROM job_monitoring_alerts WHERE technician_id = ? AND first_detected_at >= ? GROUP BY reason_code`, [id, since90]),
     pool.query(`SELECT request_id, metadata, created_at FROM request_timeline WHERE event_type = 'technician_assigned' AND created_at >= ? AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.previousTechnicianId')) = ?`, [since365, String(id)]),
     pool.query(`SELECT t.request_id, t.description, t.metadata, t.created_at, sr.service_type FROM request_timeline t LEFT JOIN service_requests sr ON sr.id = t.request_id WHERE t.event_type = 'cancelled' AND t.actor_type = 'user' AND t.created_at >= ? AND JSON_UNQUOTE(JSON_EXTRACT(t.metadata, '$.technicianId')) = ? ORDER BY t.created_at DESC`, [since365, String(id)]),
@@ -704,7 +706,7 @@ export async function getTechnicianRecord({ pool, technicianId, now = Date.now()
       lowRatings: distribution.filter((d) => d.stars <= 2).reduce((a, d) => a + d.count, 0),
       earnedThisMonth: Number(earnings?.month || 0),
       earnedTotal: Number(earnings?.total || 0),
-      duesOwed: Number(dues?.owed || 0),
+      duesOwed: Number(dues?.amount || 0),
     },
     weekly,
     flags,
