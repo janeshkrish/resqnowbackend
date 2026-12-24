@@ -336,14 +336,16 @@ test("the follow-up runs by itself, one at a time", async () => {
   let running = 0;
   let most = 0;
   let runs = 0;
+  // Waits for the run itself, not for a time: a busy computer may need longer than any fixed time.
+  const settled = async () => { for (let turn = 0; turn < 5; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
   const job = service.startRefundFollowUp({ intervalMs: 1000, run: async () => { runs += 1; running += 1; most = Math.max(most, running); await new Promise((resolve) => setImmediate(resolve)); running -= 1; if (runs === 2) throw new Error("Simulated"); } });
   try {
     mock.timers.tick(1000); mock.timers.tick(1000);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settled();
     mock.timers.tick(1000);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settled();
     mock.timers.tick(1000);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settled();
   } finally { job.stop(); mock.timers.reset(); }
   assert.equal(most, 1);
   assert.equal(runs, 3, "a failed run does not stop the next one");
