@@ -476,7 +476,9 @@ process.on("uncaughtException", (err) => {
 
 async function startServer() {
   await new Promise((resolve) => {
-    httpServer.listen(PORT, HOST, resolve);
+    // After a restart every open app connects again within seconds. Node lets 511 wait by default and turns
+    // the others away, who then lose up to 15 seconds; the system allows more (somaxconn, usually 4096).
+    httpServer.listen({ port: PORT, host: HOST, backlog: 4096 }, resolve);
   });
 
   console.log(`Server running on port ${PORT}`);
