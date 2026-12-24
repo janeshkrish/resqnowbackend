@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import express from "express";
 
 // Launch checklist #11: secrets and personal data stay out of server logs.
@@ -15,10 +15,26 @@ test("payment checks never log the expected or supplied signature", () => {
   }
 });
 
+test("no log line prints everything a person sent", () => {
+  for (const folder of ["routes", "controllers", "middleware", "services"]) {
+    for (const file of readdirSync(new URL(`../${folder}`, import.meta.url), { recursive: true }).filter((name) => name.endsWith(".js"))) {
+      for (const line of logCalls(source(`${folder}/${file}`))) {
+        assert.doesNotMatch(line, /req\.body\s*[,)]|JSON\.stringify\(req\.body/, `${folder}/${file}: ${line.trim()}`);
+      }
+    }
+  }
+});
+
 test("customer sign-in logs show masked emails only", () => {
   for (const line of logCalls(source("routes/users.js"))) {
     assert.doesNotMatch(line, /\$\{(normalizedEmail|email)\}/, line.trim());
   }
+});
+
+test("email logs show masked addresses only", () => {
+  const text = source("services/mailer.js");
+  for (const line of logCalls(text)) assert.doesNotMatch(line, /\$\{to\}/, line.trim());
+  for (const [details] of text.matchAll(/logEmailError\([^;]*;/g)) assert.doesNotMatch(details, /^\s*to,\s*$/m, details);
 });
 
 test("request logs leave out query strings (they can carry one-time codes)", () => {

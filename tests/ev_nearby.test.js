@@ -89,3 +89,19 @@ test('nearby legacy pricing does not drop an invalid EV tariff and advertise an 
   state.prices = [];
   assert.deepEqual(await nearby({ service_type: 'lockout' }), []);
 });
+
+test('two technicians who show the same rough position get the same distance and score', async () => {
+  // Both show 11.02, 76.96. Neither the distance nor the score may tell which one is nearer.
+  state.providers = [{ ...provider(7, 'bike', 'flat-tire'), latitude: 11.0168, longitude: 76.9558 },
+    { ...provider(8, 'bike', 'flat-tire'), latitude: 11.0241, longitude: 76.9641 }];
+  state.prices = [7, 8].map((technician_id) => ({ ...state.prices[0], technician_id }));
+  const [first, second] = await nearby();
+  assert.deepEqual([first.latitude, first.longitude], [11.02, 76.96]);
+  assert.deepEqual([second.latitude, second.longitude], [11.02, 76.96]);
+  assert.equal(first.distance, second.distance);
+  assert.equal(first.score, second.score);
+});
+test('the nearby list has a request limit', () => {
+  const route = router.stack.find(layer => layer.route?.path === '/nearby').route;
+  assert.equal(route.stack.length, 2);
+});
