@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { distanceMeters } from './liveTrackingContract.js';
 import { openFromRanges, searchTomTomPlaces } from './tomtomPlaces.js';
+import { mayAskTomTom } from './tomtomBudget.js';
 
 // Nearby EV charging stations and fuel pumps for the customer radar, from TomTom's
 // place search. TomTom is called only from here with the server-side key; the
@@ -125,6 +126,7 @@ export function createEvChargingService({
 
   // TomTom returns each place's position, plugs and hours in one answer.
   async function searchTomTom(center, radiusMeters) {
+    void mayAskTomTom('search', 'only'); // counted in TomTom's month; nobody else can answer this
     const { status, places } = await searchTomTomPlaces({
       http, apiKey: config.tomtomKey, kind, center, radiusMeters,
       timeoutMs: config.timeoutMs, detectBrand, fallbackName: KINDS[kind].fallbackName,

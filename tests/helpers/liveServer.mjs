@@ -61,7 +61,7 @@ export async function startLiveServer({ redisDb, env = {}, port: wantedPort } = 
   const url = `http://127.0.0.1:${port}`;
 
   const server = {
-    url, pool, name, port,
+    url, pool, name, port, pid: child.pid,
     log: () => log.join(""),
     async stop() {
       child.kill("SIGTERM");

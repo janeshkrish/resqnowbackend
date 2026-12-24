@@ -542,6 +542,11 @@ export async function ensureFilesTable() {
   // Who uploaded each file (#36); NULL for files from before, until backfillFileOwners runs.
   await addColumnIfNotExists(p, "files", "owner_type VARCHAR(16) NULL");
   await addColumnIfNotExists(p, "files", "owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL");
+  // The file's name in the bucket; its content is then NULL. NULL here = the file is in `content` (LOAD-021).
+  await addColumnIfNotExists(p, "files", "storage_key VARCHAR(255) NULL");
+  await allowNullColumn(p, "files", "content");
+  // Every download reads this column, so a server without it must not take over.
+  if (!(await columnExists(p, "files", "storage_key"))) throw new Error("Missing files.storage_key: the table could not be changed.");
 }
 
 

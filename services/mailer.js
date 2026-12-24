@@ -84,7 +84,7 @@ export async function sendMail({
   const now = Date.now();
   const last = recentEmails.get(key);
   if (last && now - last < EMAIL_DEDUP_WINDOW_MS) {
-    console.warn(`[Mailer] Duplicate email suppressed to ${to} for '${subject}'`);
+    console.warn(`[Mailer] Duplicate email suppressed to ${getMaskedRecipients(to)} for '${subject}'`);
     return;
   }
   recentEmails.set(key, now);
@@ -108,7 +108,7 @@ export async function sendMail({
     return result;
   } catch (error) {
     logEmailError("[Mailer] Error sending email", error, {
-      to,
+      to: getMaskedRecipients(to),
       subject,
     });
     throw error;
