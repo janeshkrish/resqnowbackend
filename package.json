@@ -7,6 +7,7 @@
   },
   "scripts": {
     "test": "node scripts/test.mjs",
+    "test:capacity": "node scripts/capacity-test.mjs",
     "db:migrate:page-visit": "node scripts/migrate-page-visit.mjs",
     "db:migrate:app-analytics": "node scripts/migrate-app-analytics.mjs",
     "db:migrate:uuid": "node models/migrations/uuid-cli.mjs",

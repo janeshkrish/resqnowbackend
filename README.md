@@ -316,6 +316,7 @@ To give matching a service of its own on Railway:
 | `npm run worker:dispatch` | Start the BullMQ dispatch worker. |
 | `npm run email:test` | Run email smoke test. |
 | `npm run files:move` | Count the uploaded files still in the database; with `-- --apply`, move them to the bucket. |
+| `npm run test:capacity` | Find how many people at once a test copy can take: [guide](docs/CAPACITY_TEST.md). Never the live server. |
 | `npm run test:technician-pricing` | Run technician pricing tests. |
 | `npm run test:towing-phase2` | Run towing workflow tests. |
 
