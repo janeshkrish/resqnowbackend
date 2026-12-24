@@ -24,7 +24,7 @@ test("a day chart has every day, with the counts on the right one", () => {
 
 test("the database gives the same day, whatever time zone its session uses", { skip: !enabled && "needs the throwaway MySQL" }, async () => {
   const connection = await mysql.createConnection({ host: "127.0.0.1", port: Number(process.env.APP_ANALYTICS_TEST_PORT || 13307), user: "root",
-    password: process.env.APP_ANALYTICS_TEST_PASSWORD || "analytics-test-only", dateStrings: true });
+    password: process.env.APP_ANALYTICS_TEST_PASSWORD || "analytics-test-only", dateStrings: true, allowPublicKeyRetrieval: true });
   try {
     const now = Date.parse("2026-12-31T20:00:00Z"); // 01:30 on 1 January in India
     for (const zone of ["+00:00", "+05:30", "-08:00"]) {

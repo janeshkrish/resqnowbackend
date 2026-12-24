@@ -20,7 +20,9 @@ const SERVER = fileURLToPath(new URL("../../index.js", import.meta.url));
 const NO_NETWORK = new URL("./noNetwork.mjs", import.meta.url).href;
 const NOWHERE = "http://127.0.0.1:9";
 const DATABASE = { host: "127.0.0.1", port: Number(process.env.APP_ANALYTICS_TEST_PORT || 13307), user: "root",
-  password: process.env.APP_ANALYTICS_TEST_PASSWORD || "analytics-test-only" };
+  password: process.env.APP_ANALYTICS_TEST_PASSWORD || "analytics-test-only",
+  // The first log-in to a new MySQL needs this when there is no TLS. Only ever this machine's own test server (host above).
+  allowPublicKeyRetrieval: true };
 
 const freePort = () => new Promise((resolve, reject) => {
   const server = net.createServer().once("error", reject);
