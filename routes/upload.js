@@ -223,9 +223,9 @@ export function createUploadRouter({
     /** Passes the file on piece by piece, and stops reading when the person leaves. */
     async function sendFromBucket(file, req, res, cacheControl) {
         const left = new AbortController();
-        const personLeft = () => left.abort();
-        res.once("close", personLeft);
         let content;
+        // When the bucket stops first, its stream is already closed by the time the answer closes.
+        res.once("close", () => { if (!content?.destroyed) left.abort(); });
         try {
             const store = getFileStore();
             if (!store) throw new Error("no bucket is set");
@@ -236,7 +236,6 @@ export function createUploadRouter({
             res.set({ "Cache-Control": "no-store", "Retry-After": "10" });
             return res.status(503).json({ error: "This file can't be opened right now. Please try again in a moment." });
         }
-        res.off("close", personLeft); // From here pipeline() notices it.
         if (!content) return res.status(404).send("File not found");
 
         // The same name always has the same contents, so a browser that has it need not load it again.
@@ -250,7 +249,7 @@ export function createUploadRouter({
         res.set("Content-Disposition", `inline; filename="${file.filename}"`);
         if (content.headers["content-length"]) res.set("Content-Length", content.headers["content-length"]);
         await pipeline(content, res).catch((error) => {
-            if (error.code !== "ERR_STREAM_PREMATURE_CLOSE") console.error("[Uploads] A download from the bucket stopped:", error.message);
+            if (!left.signal.aborted) console.error("[Uploads] A download from the bucket stopped:", error.message);
         });
     }
 
