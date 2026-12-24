@@ -4,6 +4,7 @@ import { getEvModelService } from './evModels.js';
 import { batteryAlongLegs, pctPerKm, planStops } from './evTripPlanner.js';
 import { detectBrand } from './evChargingService.js';
 import { placeFromTomTom, plugFromTomTom } from './tomtomPlaces.js';
+import { mayAskTomTom } from './tomtomBudget.js';
 
 // "Will I make it?": can the driver reach a place on the charge they have now, and if not,
 // where should they charge on the way. Everything is looked up live when asked:
@@ -32,6 +33,9 @@ const TOMTOM_CONNECTORS = {
   'Home socket': ['StandardHouseholdCountrySpecific'],
   'Industrial socket': ['IEC60309AC1PhaseBlue', 'IEC60309AC3PhaseRed', 'IEC60309DCWhite'],
 };
+// What each call counts as in TomTom's month (tomtomBudget.js).
+const COUNTED_AS = { route: 'routing', 'along-route search': 'search' };
+
 export const TRIP_PLUGS = Object.keys(TOMTOM_CONNECTORS);
 const MAX_ROUTE_POINTS_OUT = 800;
 
@@ -182,6 +186,7 @@ export function createEvTripService({
   // Any setting not given takes its usual value.
   const config = { ...getEvTripConfig({}), ...given };
   async function call(request, label) {
+    if (COUNTED_AS[label]) void mayAskTomTom(COUNTED_AS[label], 'only');
     try {
       return await http.request({ timeout: config.timeoutMs, validateStatus: () => true, headers: { Accept: 'application/json' }, ...request });
     } catch (error) {

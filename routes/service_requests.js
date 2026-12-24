@@ -1430,7 +1430,7 @@ export async function handleCustomerCancel(req, res, deps = {}) {
                 success: true,
                 request: updatedRows[0]
                     ? customerPricingView({
-                        ...updatedRows[0],
+                        ...customerBookingFields(updatedRows[0]),
                         ...buildTowingRouteResponseFields(updatedRows[0]),
                     })
                     : null,

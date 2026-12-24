@@ -2,7 +2,7 @@ import { recordId } from "../models/identifiers.js";
 import { normalizeTechnicianPricingEntries } from "../models/technicianPricing.js";
 import { createShortCache } from "../utils/shortCache.js";
 import { getPlatformPricingConfig } from "./platformPricing.js";
-import { toPublicNearbyTechnician } from "./publicTechnician.js";
+import { roughly, toPublicNearbyTechnician } from "./publicTechnician.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily, isEmergencyService, isOpenToAllService } from "./serviceNormalization.js";
 import { indexTechnicianPricingRows, resolveTechnicianDisplayPrice } from "./technicianPriceDisplay.js";
 import { technicianRangeKm } from "./technicianRange.js";
@@ -95,7 +95,9 @@ async function search(pool, point, wanted) {
       verification_status: "verified",
       latitude: position.lat,
       longitude: position.lng,
-      distance: Number(distance.toFixed(2)),
+      // Measured to the position people may see (about 1 km), so the distance, the order and the
+      // score don't tell more about where the technician is than the position itself.
+      distance: Number(distanceKm(point, { lat: roughly(position.lat), lng: roughly(position.lng) }).toFixed(2)),
     };
     if (offersService(technician, wanted.serviceType) && takesVehicle(technician, wanted)) fitting.push(technician);
   }

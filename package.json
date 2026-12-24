@@ -7,6 +7,7 @@
   },
   "scripts": {
     "test": "node scripts/test.mjs",
+    "test:capacity": "node scripts/capacity-test.mjs",
     "db:migrate:page-visit": "node scripts/migrate-page-visit.mjs",
     "db:migrate:app-analytics": "node scripts/migrate-app-analytics.mjs",
     "db:migrate:uuid": "node models/migrations/uuid-cli.mjs",
@@ -18,6 +19,7 @@
     "build": "node scripts/build-check.mjs",
     "email:test": "node scripts/email-smoke-test.mjs",
     "voice:lessons": "node scripts/export-voice-lessons.mjs",
+    "files:move": "node scripts/move-files.mjs",
     "admin:hash-password": "node scripts/hash-admin-password.mjs",
     "test:dispatch-matching": "node --test tests/dispatch_matching.test.js",
     "test:technician-pricing": "node --test tests/technician_pricing.test.js",
@@ -29,6 +31,7 @@
   },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.3.0",
+    "aws4": "^1.13.2",
     "axios": "^1.23.0",
     "bcryptjs": "^2.4.3",
     "bullmq": "^6.9.0",

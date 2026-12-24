@@ -1,14 +1,16 @@
 import axios from "axios";
 import { median, rows, toMs } from "./store.js";
 import { distanceKm } from "./geo.js";
+import { isPublicServer, mapSharing, userAgent } from "../mapSharing.js";
 
 // Road times from every technician's shop to the places inside their radius, kept in the database. They are
 // measured on real roads without traffic; live traffic is laid over them (traffic.js).
 const MAX_KM = 60;
 const PER_CALL = 90;
 const FRESH_MS = 30 * 86_400_000;
-const PAUSE_MS = 1_200; // the public route server asks for no more than one request a second
+const PAUSE_MS = 1_200; // between two requests to a route server of our own
 const MAX_CALLS = 120;
+const PUBLIC_OSRM = "public OSRM"; // the name its turns go by in routeService.js too
 
 export const originKey = (point) => `${point.lat.toFixed(4)},${point.lng.toFixed(4)}`;
 
@@ -18,11 +20,14 @@ export function tableUrl(env = process.env) {
 }
 
 export function createTravelRefresher({ http = axios, env = process.env, now = () => Date.now(), wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }), warn = console.warn } = {}) {
+  // The public server allows one request a second for all of us, customers' routes included.
+  const shared = isPublicServer(tableUrl(env));
   let running = null;
 
   async function measure(origin, places) {
     const points = [origin, ...places].map((point) => `${point.lng},${point.lat}`).join(";");
-    const response = await http.get(`${tableUrl(env)}/${points}`, { params: { sources: 0, annotations: "duration,distance" }, timeout: 20_000, validateStatus: () => true, headers: { Accept: "application/json" } });
+    const response = await http.get(`${tableUrl(env)}/${points}`, { params: { sources: 0, annotations: "duration,distance" }, timeout: 20_000, validateStatus: () => true, headers: { Accept: "application/json", "User-Agent": userAgent(env) } });
+    if (shared && [403, 429].includes(response.status)) await mapSharing().rest(PUBLIC_OSRM, response.status);
     const seconds = response.data?.durations?.[0], metres = response.data?.distances?.[0];
     if (response.status !== 200 || response.data?.code !== "Ok" || !Array.isArray(seconds)) throw new Error(`route server answered ${response.status}`);
     return places.map((place, i) => ({ ref: place.ref, seconds: seconds[i + 1], metres: metres?.[i + 1] ?? null })).filter((item) => Number.isFinite(item.seconds));
@@ -41,6 +46,7 @@ export function createTravelRefresher({ http = axios, env = process.env, now = (
       });
       for (let i = 0; i < missing.length; i += PER_CALL) {
         if (result.calls >= MAX_CALLS || result.failed >= 3) { result.left += missing.length - i; break; }
+        if (shared && !(await mapSharing().turn(PUBLIC_OSRM, { maxWaitMs: 60_000, wait }))) { result.left += missing.length - i; break; }
         const batch = missing.slice(i, i + PER_CALL);
         result.calls += 1;
         try {
@@ -56,7 +62,7 @@ export function createTravelRefresher({ http = axios, env = process.env, now = (
           result.failed += 1;
           warn(`[coverage] road times: ${error.message}`);
         }
-        await wait(PAUSE_MS);
+        if (!shared) await wait(PAUSE_MS);
       }
     }
     return result;

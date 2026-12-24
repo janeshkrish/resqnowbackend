@@ -172,5 +172,5 @@ test("admin re-dispatch, Reassign > Send out again, widen search and going on du
   const technicians = read("../routes/technicians.js");
   assert.equal(technicians.match(/if \(active\) joinNowOnDuty\(req\.technicianId\);/g)?.length, 1, "going on duty, in one place");
   assert.equal(technicians.match(/if \(!\(await changeDuty\(req, active\)\)\) return/g)?.length, 2, "both on-duty routes");
-  assert.match(read("../services/dispatchQueueService.js"), /setInterval\(\(\) => \{\s+void joinRunningRounds\(\)/);
+  assert.match(read("../services/dispatchQueueService.js"), /setInterval\(\(\) => \{\s+void joinRunningRounds\(dependencies\)/);
 });

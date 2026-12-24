@@ -74,16 +74,16 @@ import { ensureCoverageSchema } from "../models/coverageSchema.js";
 import { setBase } from "../services/coverage/bases.js";
 import * as technicianPricingController from "../controllers/technicianPricingController.js";
 import { parseServicePoint } from "../utils/coordinates.js";
-import { limiter } from "../middleware/limiter.js";
+import { limiter, personOrAddress } from "../middleware/limiter.js";
 import { bookingAnswer, bookingPage } from "../services/bookingList.js";
 import { technicianListPage } from "../services/technicianListPage.js";
 import { textProblem } from "../utils/textInput.js";
 import { toPublicNearbyTechnician } from "../services/publicTechnician.js";
 import { isActiveJobStatus } from "../services/technicianStateService.js";
-import { joinRunningRounds } from "../services/dispatchQueueService.js";
+import { joinRunningRoundsSoon } from "../services/dispatchQueueService.js";
 
 function joinNowOnDuty(technicianId) {
-  void joinRunningRounds({ technicianId }).catch((error) =>
+  void joinRunningRoundsSoon(technicianId).catch((error) =>
     console.error(`[Dispatch] Running rounds not joined technicianId=${technicianId}:`, error?.message || error));
 }
 import { DEFAULT_TECHNICIAN_RANGE_KM, MAX_TECHNICIAN_RANGE_KM, MIN_TECHNICIAN_RANGE_KM, parseTechnicianRangeKm } from "../services/technicianRange.js";
@@ -2349,11 +2349,20 @@ router.post('/me/pay-dues/order', verifyTechnician, sendDuesOrder);
 router.post('/me/pay-dues/verify', verifyTechnician, confirmDuesPayment);
 
 
+// The app asks once a minute while it searches.
+const nearbyLimiter = limiter({
+  name: "technicians-nearby",
+  keyGenerator: personOrAddress,
+  windowMs: 60 * 1000,
+  max: Number(process.env.NEARBY_TECHNICIANS_LIMIT_PER_MINUTE || 60),
+  message: { error: "Too many requests. Please try again in a minute." },
+});
+
 /**
  * GET /api/technicians/nearby
  * Approved technicians whose range reaches the customer, best match first.
  */
-router.get("/nearby", async (req, res) => {
+router.get("/nearby", nearbyLimiter, async (req, res) => {
   try {
     // Without a real place there is nobody "nearby".
     const point = parseServicePoint(req.query.lat, req.query.lng);

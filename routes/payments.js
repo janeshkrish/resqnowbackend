@@ -1223,8 +1223,8 @@ router.post('/quote', verifyUser, async (req, res) => {
 router.post('/create-order', verifyUser, async (req, res) => {
     try {
         if (!ensureRazorpayConfigured(res)) return;
-        console.log('PAYMENT REQUEST: create-order (body):', req.body);
         const { requestId, couponCode } = req.body || {};
+        paymentDiag("create_order_asked", { requestId, userId: req.user.userId });
         const userId = req.user.userId;
         if (!requestId) return res.status(400).json({ error: 'requestId is required' });
 
@@ -1454,8 +1454,9 @@ router.post('/create-order', verifyUser, async (req, res) => {
 router.post('/confirm', verifyUser, async (req, res) => {
     try {
         if (!ensureRazorpayConfigured(res)) return;
-        console.log('PAYMENT REQUEST: confirm (body):', req.body);
-        const { requestId, razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+        const { requestId, razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+        // Never the signature, nor whatever else was sent (checklist #11).
+        paymentDiag("confirm_asked", { requestId, userId: req.user.userId, razorpay_order_id, razorpay_payment_id });
         if (!requestId || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
             return res.status(400).json({ error: 'Missing fields' });
         }
@@ -1465,7 +1466,7 @@ router.post('/confirm', verifyUser, async (req, res) => {
             .update(razorpay_order_id + '|' + razorpay_payment_id)
             .digest('hex');
 
-        if (expected !== razorpay_signature) {
+        if (!timingSafeEqualHex(expected, razorpay_signature)) {
             // Never log the signatures themselves (checklist #11).
             console.log('PAYMENT VERIFY FAILED: signature mismatch', { razorpay_order_id, razorpay_payment_id });
             paymentDiag("confirm_signature_mismatch", { requestId, userId: req.user.userId, razorpay_order_id, razorpay_payment_id });
@@ -1587,11 +1588,11 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
 /** One try. Only a deadlock is thrown to the caller; everything else is answered here. */
 async function runCashPayment(req, res, confirmReceipt, attempt) {
     try {
-        console.log('PAYMENT REQUEST: cash (body):', req.body);
         const { couponCode } = req.body || {};
         const requestId = recordId(req.body?.requestId);
         const actorId = confirmReceipt ? req.technicianId : req.user.userId;
         if (!requestId) return res.status(400).json({ error: 'requestId is required' });
+        paymentDiag("cash_asked", { requestId, actorId, confirmReceipt });
 
         const pool = await getPool();
         const [owned] = await pool.query(`SELECT id, status, payment_status FROM service_requests

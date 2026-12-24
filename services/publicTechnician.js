@@ -6,7 +6,7 @@ const text = (value) => (typeof value === "string" ? value : "");
 
 // Anyone can open these lists without logging in, so a position is given to about 1 km.
 // The exact position goes only to a customer whose booking the technician has accepted.
-const roughly = (value) => (value === null ? null : Math.round(value * 100) / 100);
+export const roughly = (value) => (value === null ? null : Math.round(value * 100) / 100);
 
 const number = (value) => {
   const parsed = Number(value);
