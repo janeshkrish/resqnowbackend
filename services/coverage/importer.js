@@ -3,13 +3,13 @@ import { toPoint, insideRings, joinRings, simplifyRing } from "./geo.js";
 import { forgetPlaceBook } from "./places.js";
 import { parseJson, rows, toMs } from "./store.js";
 import { placesInTile, tilesFor } from "./tiles.js";
+import { isPublicServer, mapSharing, userAgent } from "../mapSharing.js";
 
 // Place names, districts and borders come from OpenStreetMap (© OpenStreetMap contributors, ODbL), for the
 // districts our own technicians and requests are in. Each step asks a quick server first (Nominatim for a district
 // and its border, OpenFreeMap's tiles for the names) and the slow, often overloaded Overpass only if that fails.
 const OVERPASS_URLS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter", "https://overpass.kumi.systems/api/interpreter"];
 const configuredUrls = (env) => String(env.COVERAGE_OVERPASS_URLS || "").split(",").map((url) => url.trim()).filter(Boolean);
-const userAgentOf = (env) => env.LOCATION_PROVIDER_USER_AGENT || "ResQNow/1.0 (support@resqnow.com)";
 const PLACE_KINDS = ["city", "town", "suburb", "quarter", "neighbourhood", "village", "hamlet"];
 const RETRY_MS = 9 * 60_000;
 const REFRESH_MS = 60 * 86_400_000;
@@ -28,11 +28,15 @@ export function createCoverageImporter({
   const servers = urls || (configuredUrls(env).length ? configuredUrls(env) : OVERPASS_URLS);
   const nominatim = String(env.NOMINATIM_BASE_URL || "https://nominatim.openstreetmap.org").replace(/\/+$/, "");
   const tileSource = String(env.COVERAGE_TILES_URL || "https://tiles.openfreemap.org/planet").trim();
-  const headers = { "User-Agent": userAgentOf(env), Accept: "application/json" };
+  const headers = { "User-Agent": userAgent(env), Accept: "application/json" };
   let running = null;
 
   async function askNominatim(path, params) {
+    // The public server allows one request a second for all of us, customers' addresses included.
+    const shared = isPublicServer(nominatim);
+    if (shared && !(await mapSharing().turn("public Nominatim", { maxWaitMs: 60_000, wait }))) throw new Error("Nominatim is being left alone for a while");
     const response = await http.get(`${nominatim}${path}`, { timeout: 20_000, validateStatus: () => true, headers, params: { format: "jsonv2", "accept-language": "en", ...params } });
+    if (shared && [403, 429].includes(response.status)) await mapSharing().rest("public Nominatim", response.status);
     if (response.status !== 200 || !response.data || response.data.error) throw new Error(`Nominatim did not answer (${response.status})`);
     return response.data;
   }
@@ -52,7 +56,7 @@ export function createCoverageImporter({
       try {
         const response = await http.post(url, new URLSearchParams({ data: query }).toString(), {
           timeout: 120_000, validateStatus: () => true,
-          headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": userAgentOf(env), Accept: "application/json" },
+          headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": userAgent(env), Accept: "application/json" },
         });
         // A server that ran out of time still answers 200, with a remark and only part of the list.
         if (response.status === 200 && Array.isArray(response.data?.elements) && !/error|timed out/i.test(String(response.data.remark || ""))) return response.data.elements;

@@ -58,6 +58,7 @@ import { socketService } from "./services/socket.js";
 import { notificationService } from "./services/notificationService.js";
 import { enableRequestEvents } from "./services/requestEvents.js";
 import { trafficEtaReadiness } from "./services/trafficEtaService.js";
+import { tomtomUsage } from "./services/tomtomBudget.js";
 import { razorpayReadiness, startRazorpayCredentialCheck } from "./services/razorpayGateway.js";
 import { getFileBucket } from "./services/fileStorage.js";
 import {
@@ -386,6 +387,8 @@ function createApp() {
       push: { configured: notificationService.isInitialized },
       // Whether ETAs are served to the tracking screens, and whether they include live traffic.
       trafficEta: trafficEtaReadiness(),
+      // How much of TomTom's monthly requests is used (services/tomtomBudget.js).
+      tomtom: await tomtomUsage(),
       // Which Razorpay keys are in use (live or test) and whether Razorpay accepts them. Never the keys.
       // Informational: online payment being down does not take the server out of service.
       payments: razorpayReadiness(),

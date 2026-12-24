@@ -2,6 +2,7 @@ import axios from 'axios';
 import { distanceMeters } from './liveTrackingContract.js';
 import { logLiveTrackingDiagnostic } from './liveTrackingDiagnostics.js';
 import { getRoute, normalizeRouteVehicleMode } from './routeService.js';
+import { mayAskTomTom } from './tomtomBudget.js';
 
 // Traffic-aware ETA for live tracking, kept apart from the location pipeline.
 // One shared ETA per request lives in Redis; it is refreshed on a timer or on
@@ -126,12 +127,15 @@ export function createTomTomEtaProvider({ apiKey, baseUrl = DEFAULT_TOMTOM_BASE_
   };
 }
 
-/** OSRM road route: no traffic data, so always reported as not traffic-aware. */
+/**
+ * Road route without traffic, so always reported as not traffic-aware: from OSRM, or one saved earlier.
+ * TomTom is left out, as it has just failed, run out for the month, or was not wanted.
+ */
 export function createOsrmEtaProvider({ resolveRoute = getRoute } = {}) {
   return async function fetchOsrmEta({ origin, destination, vehicleMode }) {
     let route;
     try {
-      route = await resolveRoute({ points: [origin, destination], overview: 'simplified', vehicleMode });
+      route = await resolveRoute({ points: [origin, destination], overview: 'simplified', vehicleMode, tomtom: false });
     } catch (error) {
       throw new TrafficEtaProviderError('osrm', { code: error?.code || 'route_failed' });
     }
@@ -144,7 +148,7 @@ export function createOsrmEtaProvider({ resolveRoute = getRoute } = {}) {
       etaSeconds: Math.round(durationMinutes * 60),
       distanceMeters: Math.round(distanceKm * 1000),
       trafficAware: false,
-      provider: 'osrm',
+      provider: route.provider || 'osrm',
     };
   };
 }
@@ -192,6 +196,7 @@ export function createTrafficEtaService({
   config = getTrafficEtaConfig(),
   fetchTomTomEta,
   fetchOsrmEta = createOsrmEtaProvider(),
+  mayAsk = mayAskTomTom,
   now = () => Date.now(),
   log = logLiveTrackingDiagnostic,
   warn = console.warn,
@@ -251,7 +256,7 @@ export function createTrafficEtaService({
 
   /** Normalized ETA between two points, falling back from TomTom to OSRM. */
   async function getTrafficAwareEta({ origin, destination, vehicleMode = 'car', requestId = null }) {
-    const useTomTom = config.provider === 'tomtom' && tomtomProvider && !(await isBackedOff('tomtom'));
+    const useTomTom = config.provider === 'tomtom' && tomtomProvider && !(await isBackedOff('tomtom')) && (await mayAsk('routing', 'live'));
     if (useTomTom) {
       const startedAt = now();
       try {
@@ -273,10 +278,10 @@ export function createTrafficEtaService({
     const startedAt = now();
     const result = await fetchOsrmEta({ origin, destination, vehicleMode });
     log('[RT-ETA]', 'provider_success', {
-      requestId, provider: 'osrm', trafficAware: false, fallback: config.provider === 'tomtom',
+      requestId, provider: result.provider, trafficAware: false, fallback: config.provider === 'tomtom',
       latencyMs: now() - startedAt, etaSeconds: result.etaSeconds, distanceMeters: result.distanceMeters,
     });
-    return { ...result, trafficAware: false, provider: 'osrm', calculatedAt: new Date(now()).toISOString() };
+    return { ...result, trafficAware: false, calculatedAt: new Date(now()).toISOString() };
   }
 
   async function readCached(requestId) {
