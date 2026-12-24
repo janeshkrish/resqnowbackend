@@ -73,7 +73,7 @@ const execute = async (sql, params = []) => {
     state.request.status = params[0]; state.request.technician_id = null;
     return [{ affectedRows: 1 }];
   }
-  if (/UPDATE dispatch_offers/.test(sql)) return [{ affectedRows: 1 }];
+  if (/UPDATE dispatch_offers|INSERT INTO notifications/.test(sql)) return [{ affectedRows: 1 }];
   throw new Error(`Unexpected simulated database update: ${sql}`);
 };
 const connection = { query, execute, beginTransaction: async () => {}, commit: async () => {},
@@ -191,6 +191,43 @@ test("request creation returns no customer-specific price before a technician ac
     assert.match(state.request.id, /^[0-9a-f-]{36}$/);
     assert.equal(result.id, state.request.id);
   } finally { matcher.mock.restore(); process.env.REDIS_URL = previousRedisUrl; }
+});
+
+test("a customer cannot put a booking on a technician of their choice", async () => {
+  state.creating = true;
+  const previousRedisUrl = process.env.REDIS_URL;
+  delete process.env.REDIS_URL;
+  const matcher = mock.method(jobDispatchService, "findTopTechnicians", async () => []);
+  try {
+    const result = await call(serviceRoutes.default, "/", "post", { body: {
+      service_type: "car-battery", vehicle_type: "car", address: "Simulated pickup", location_lat: 11, location_lng: 76,
+      contact_phone: "9843122760", technician_id: "77777777-7777-4777-8777-777777777777",
+    } });
+    assert.equal(result.status, "pending", "it waits for a technician to accept, like every booking");
+    assert.equal(result.technician_id, null);
+    assert.equal(state.request.technician_id ?? null, null);
+    assert.equal(state.profileQueries, 0, "that technician is not even looked up");
+    assert.equal(matcher.mock.callCount(), 1, "it is offered to the technicians nearby");
+  } finally { matcher.mock.restore(); process.env.REDIS_URL = previousRedisUrl; }
+});
+
+test("an SOS rings the admin bell the moment it is booked", async () => {
+  state.creating = true;
+  const previousRedisUrl = process.env.REDIS_URL;
+  delete process.env.REDIS_URL;
+  const matcher = mock.method(jobDispatchService, "findTopTechnicians", async () => []);
+  const bell = mock.method(socketService, "notifyAdmins", () => {});
+  const body = { vehicle_type: "car", address: "Avinashi Road", location_lat: 11, location_lng: 76, contact_phone: "9843122760" };
+  try {
+    await call(serviceRoutes.default, "/", "post", { body: { ...body, service_type: "car-battery" } });
+    await call(serviceRoutes.default, "/", "post", { body: { ...body, service_type: "emergency" } });
+    await new Promise(setImmediate);
+    const rung = bell.mock.calls.filter((entry) => entry.arguments[0] === "admin:notification");
+    assert.equal(rung.length, 1);
+    assert.equal(rung[0].arguments[1].title, "SOS request");
+    assert.match(rung[0].arguments[1].message, /Avinashi Road/);
+    assert.equal(rung[0].arguments[1].requestId, state.request.id);
+  } finally { matcher.mock.restore(); bell.mock.restore(); process.env.REDIS_URL = previousRedisUrl; }
 });
 
 test("concurrent posts and a lost response recover one booking and dispatch per account", async () => {

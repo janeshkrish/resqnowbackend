@@ -665,7 +665,7 @@ router.post('/reviews', verifyUser, async (req, res) => {
     if (String(request.technician_id) !== String(normalizedTechnicianId)) {
       return res.status(400).json({ error: "Technician mismatch for this request." });
     }
-    if (!['completed', 'paid'].includes(String(request.status || '').toLowerCase())) {
+    if (!['completed', 'paid', 'closed'].includes(String(request.status || '').toLowerCase())) {
       return res.status(400).json({ error: "Review allowed only after completion/payment." });
     }
 

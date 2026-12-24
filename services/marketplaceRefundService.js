@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { recordId } from "../models/identifiers.js";
+import { recordId, shortId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
 import {
   createWalletTransaction,
@@ -10,12 +10,14 @@ import {
   withTransaction,
 } from "../repositories/marketplaceRepository.js";
 import {
+  EXTRA_PAYMENT_STATUS,
   PAYMENT_TO_TECHNICIAN_STATUS,
   REFUND_STATUS,
   WALLET_ENTRY_DIRECTION,
   WALLET_ENTRY_TYPE,
 } from "../models/marketplaceConstants.js";
 import { roundMoney, subtractMoney } from "../utils/money.js";
+import { raiseAdminAlert } from "./adminAlerts.js";
 import {
   createRazorpayRefund,
   describeGatewayError,
@@ -192,7 +194,9 @@ async function recordRefund({ paymentId, refundAmount, reason, adminId, idempote
       throw refuse("This payment has no Razorpay payment number, so it cannot be refunded from here.");
     }
     const alreadyRefunded = roundMoney(payment.refunded_amount || 0);
-    const paid = ["completed", "partially_refunded"].includes(String(payment.status || "").toLowerCase());
+    // A second payment for a job that is already paid: it goes back whole, and the job and the technician's share stay as they are.
+    const extra = payment.status === EXTRA_PAYMENT_STATUS;
+    const paid = extra || ["completed", "partially_refunded"].includes(String(payment.status || "").toLowerCase());
     if (!paid && alreadyRefunded <= 0) throw refuse("Only completed payments can be refunded.");
 
     const total = roundMoney(payment.amount || 0);
@@ -200,6 +204,7 @@ async function recordRefund({ paymentId, refundAmount, reason, adminId, idempote
     if (remaining <= 0) throw refuse("This payment is already fully refunded.");
     const amount = refundAmount == null ? remaining : roundMoney(refundAmount);
     if (amount <= 0) throw refuse("Refund amount must be greater than zero.");
+    if (extra && amount !== remaining) throw refuse(`The customer paid twice for this job, so the whole second payment (${rupees(remaining)}) has to go back.`);
     if (amount > remaining) throw refuse(`Refund amount exceeds the remaining refundable amount (${rupees(remaining)}).`);
     if (externalReference && earlier.some((row) => row.status !== REFUND_STATUS.failed && row.external_reference === externalReference)) {
       throw refuse("This Razorpay refund is already recorded for this payment.");
@@ -210,7 +215,7 @@ async function recordRefund({ paymentId, refundAmount, reason, adminId, idempote
     }
 
     const reference = nextRefundReference();
-    const { walletTransactionId, adjustment } = await takeBackFromTechnician(conn, {
+    const { walletTransactionId, adjustment } = extra ? { walletTransactionId: null, adjustment: 0 } : await takeBackFromTechnician(conn, {
       payment,
       request,
       amount,
@@ -256,7 +261,7 @@ async function recordRefund({ paymentId, refundAmount, reason, adminId, idempote
     await updatePaymentLedgerSnapshot(conn, paymentId, {
       paymentToTechnicianStatus: refundStatus === "fully_refunded" ? PAYMENT_TO_TECHNICIAN_STATUS.notApplicable : PAYMENT_TO_TECHNICIAN_STATUS.pending,
     });
-    await conn.execute("UPDATE service_requests SET payment_status = ? WHERE id = ?", [state, request.id]);
+    if (!extra) await conn.execute("UPDATE service_requests SET payment_status = ? WHERE id = ?", [state, request.id]);
     return { repeated: false, row, result: describeRefund(row, { totalRefundedAmount: refunded, refundStatus }) };
   }).catch((error) => {
     if (error?.code === "ER_DUP_ENTRY") throw refuse("This refund request was already used for another payment. Start the refund again.");
@@ -351,15 +356,16 @@ async function undoRefund(row, failure) {
     // Another refund of this payment may have gone through since, so count from what is refunded now.
     const refunded = Math.max(0, roundMoney(subtractMoney(payment.refunded_amount || 0, refund.amount || 0)));
     const stillPartly = refunded > 0;
+    const extra = before.paymentStatusBefore === EXTRA_PAYMENT_STATUS;
     const requestBefore = String(before.requestPaymentStatusBefore || "");
     await conn.execute("UPDATE payments SET refunded_amount = ?, refund_status = ?, status = ? WHERE id = ?",
-      [refunded, buildRefundStatus(payment.amount, refunded), stillPartly ? "partially_refunded" : "completed", payment.id]);
+      [refunded, buildRefundStatus(payment.amount, refunded), stillPartly ? "partially_refunded" : extra ? EXTRA_PAYMENT_STATUS : "completed", payment.id]);
     if (String(payment.payment_to_technician_status || "").toLowerCase() !== PAYMENT_TO_TECHNICIAN_STATUS.completed) {
       await updatePaymentLedgerSnapshot(conn, payment.id, {
         paymentToTechnicianStatus: (!stillPartly && before.paymentToTechnicianStatusBefore) || PAYMENT_TO_TECHNICIAN_STATUS.pending,
       });
     }
-    await conn.execute("UPDATE service_requests SET payment_status = ? WHERE id = ?",
+    if (!extra) await conn.execute("UPDATE service_requests SET payment_status = ? WHERE id = ?",
       [stillPartly ? "partially_refunded" : (requestBefore && !requestBefore.includes("refunded") ? requestBefore : "completed"), request.id]);
     await conn.execute(
       `UPDATE payment_refunds
@@ -457,7 +463,11 @@ export async function finishOpenRefunds({ onChange = () => {} } = {}) {
       const { status, reason } = await settle(row, answer);
       if (status === row.status) continue;
       finished += 1;
-      if (status === REFUND_STATUS.failed) console.error(`[Refunds] ${row.refund_reference} did not go through: ${reason}`);
+      if (status === REFUND_STATUS.failed) {
+        console.error(`[Refunds] ${row.refund_reference} did not go through: ${reason}`);
+        await raiseAdminAlert({ pool, title: "A refund did not go through", requestId: recordId(row.service_request_id),
+          message: `Job #${shortId(row.service_request_id)}: the refund of ${rupees(row.amount)} for payment ${row.razorpay_payment_id} did not go through. ${reason} Please refund it in Razorpay.` });
+      }
       onChange({ paymentId: recordId(row.payment_id), status });
     } catch (error) {
       console.error(`[Refunds] ${row.refund_reference} is still open: ${describeGatewayError(error)}`);

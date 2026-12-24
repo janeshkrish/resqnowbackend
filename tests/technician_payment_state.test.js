@@ -169,6 +169,26 @@ for (const paymentStatus of ['paid', 'completed']) {
   });
 }
 
+for (const [current, next] of [['arrived_drop', 'service_completed'], ['service_completed', 'payment_pending'], ['arrived_drop', 'completed']]) {
+  test(`a towing job paid before it was done closes when the technician goes from ${current} to ${next}`, async () => {
+    const result = await update({ serviceType: 'towing', current, paymentStatus: 'paid', next, settlements: [payment] });
+    assert.equal(result.res.statusCode, 200); assert.equal(result.res.body.status, 'closed');
+    assert.equal(result.job.status, 'closed'); assert.equal(result.tech.current_job_id, null);
+  });
+}
+
+test('without a matching payment record the finished towing job stays open', async () => {
+  const result = await update({ serviceType: 'towing', current: 'arrived_drop', paymentStatus: 'paid', next: 'service_completed' });
+  assert.equal(result.res.statusCode, 200); assert.equal(result.job.status, 'service_completed'); assert.equal(result.tech.current_job_id, requestId);
+});
+
+test('a late "finished" tap on a towing job that closed by itself is answered, not refused, and does not reopen it', async () => {
+  for (const next of ['service_completed', 'payment_pending', 'completed']) {
+    const result = await update({ serviceType: 'towing', current: 'closed', paymentStatus: 'paid', next, settlements: [payment] });
+    assert.equal(result.res.statusCode, 200); assert.equal(result.res.body.status, 'closed'); assert.equal(result.job.status, 'closed');
+  }
+});
+
 test('another technician cannot close the paid job', async () => {
   unchanged(await update({ serviceType: 'towing', current: 'payment_pending', paymentStatus: 'paid', next: 'closed', assigned: userId, settlements: [payment] }), 404);
 });

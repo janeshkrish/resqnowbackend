@@ -7,13 +7,17 @@ import { settlementConflict } from './servicePaymentSettlement.js';
 import { acceptedPricingSnapshot } from './dispatchPricingService.js';
 
 const paise = value => Math.round(Number(value) * 100);
-export function assertCashPayable(request) {
+/** A job can be paid once the technician has finished it. */
+function isPayableStage(request) {
   const towing = isTowingServiceType(request.service_type);
   const status = normalizeStatusForWorkflow(request.status, { towing });
-  const stages = towing ? ['service_completed', 'payment_pending'] : ['awaiting_payment', 'payment_pending'];
-  if (!stages.includes(status)) {
-    throw settlementConflict('CASH_STAGE_NOT_PAYABLE', 'Cash payment is available after the technician finishes the service.');
-  }
+  return (towing ? ['service_completed', 'payment_pending'] : ['awaiting_payment', 'payment_pending']).includes(status);
+}
+export function assertCashPayable(request) {
+  if (!isPayableStage(request)) throw settlementConflict('CASH_STAGE_NOT_PAYABLE', 'Cash payment is available after the technician finishes the service.');
+}
+export function assertOnlinePayable(request) {
+  if (!isPayableStage(request)) throw settlementConflict('PAYMENT_STAGE_NOT_PAYABLE', 'You can pay after the technician finishes the service.');
 }
 
 export function readCashIntent(request) {
