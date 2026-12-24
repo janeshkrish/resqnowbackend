@@ -79,14 +79,21 @@ test("accounts, closed jobs and messages on a real database",
         await add("payout_allocations", { payout_id: payout, wallet_transaction_id: line, amount: 100 });
         await add("technician_messages", { ...link, kind: "message", title: "Hi", message: "Hello" });
         await add("technician_password_requests", { ...link, phone: "9000000009" });
-        await add("technician_bases", { ...link, latitude: 11, longitude: 77, source: "admin" });
+        // Set on the coverage map, as an admin does: the first use of that page makes its tables.
+        const shop = await asAdmin("PUT", `/api/admin/coverage/technicians/${technician.id}/base`, { lat: 11, lng: 77 });
+        assert.equal(shop.status, 200, `${JSON.stringify(shop.body)} ${server.log().slice(-1500)}`);
+        assert.equal(await count("technician_bases", "technician_id = ?", [technician.id]), 1);
         await add("coverage_travel", { ...link, place_ref: 1, origin_key: "x", seconds: 60, measured_at: new Date() });
-        await add("technician_prospects", { name: "Kumar", joined_technician_id: technician.id });
+        const prospect = await add("technician_prospects", { name: "Kumar", joined_technician_id: technician.id });
         const fee = await add("account_payment_orders", { ...link, purpose: "registration", amount_paise: 100, currency: "INR", razorpay_order_id: "order_1", status: "completed" });
 
         const answer = await asAdmin("DELETE", `/api/admin/technicians/${technician.id}`);
         assert.equal(answer.status, 200, `${JSON.stringify(answer.body)} ${server.log().slice(-1500)}`);
         assert.equal(await count("technicians", "id = ?", [technician.id]), 0);
+        for (const table of ["technician_bases", "coverage_travel", "technician_fleet_vehicles", "technician_team_members", "technician_messages", "technician_wallets", "wallet_transactions", "payouts"]) {
+          assert.equal(await count(table, "technician_id = ?", [technician.id]), 0, table);
+        }
+        assert.equal((await one("SELECT joined_technician_id FROM technician_prospects WHERE id = ?", [prospect])).joined_technician_id, null);
         const kept = await one("SELECT technician_id, assigned_vehicle_id, assigned_employee_id, amount FROM service_requests WHERE id = ?", [job]);
         assert.deepEqual([kept.technician_id, kept.assigned_vehicle_id, kept.assigned_employee_id, Number(kept.amount)], [null, null, null, 420]);
         assert.equal(await count("payments", "id = ?", [payment]), 1);
