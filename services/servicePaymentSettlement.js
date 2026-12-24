@@ -24,7 +24,7 @@ export async function findCompletedServiceSettlement(conn, requestId) {
 const isAnyOf = (value, words) => words.includes(String(value || '').trim().toLowerCase());
 /** A finished job must be marked as paid. A refund does not undo that: the money came in first. */
 export function paidStatusMatches(requestStatus, paymentStatus) {
-  return !isAnyOf(requestStatus, ['paid', 'completed'])
+  return !isAnyOf(requestStatus, ['paid', 'completed', 'closed'])
     || isAnyOf(paymentStatus, ['paid', 'completed', 'partially_refunded', 'refunded']);
 }
 

@@ -5,6 +5,9 @@ export const PAYMENT_TO_TECHNICIAN_STATUS = Object.freeze({
   notApplicable: "not_applicable",
 });
 
+/** payments.status of an online payment that came in for a job another payment had already settled (T-05). */
+export const EXTRA_PAYMENT_STATUS = "duplicate";
+
 export const PAYMENT_LEDGER_STATUS = Object.freeze({
   pending: "pending",
   posted: "posted",

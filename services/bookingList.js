@@ -10,9 +10,10 @@ const MOST = 100;
 
 const STATUS = "LOWER(COALESCE(status, ''))";
 const CANCELLED = `${STATUS} IN ('cancelled', 'canceled', 'rejected')`;
-const DONE = `${STATUS} IN ('completed', 'paid')`;
+// A paid towing job ends as "closed".
+const DONE = `${STATUS} IN ('completed', 'paid', 'closed')`;
 // The same rule as isPast in the app (src/lib/myRequests.ts): cancelled, or done and paid.
-const PAST = `(${CANCELLED} OR ${STATUS} = 'paid' OR (${STATUS} = 'completed' AND LOWER(COALESCE(payment_status, '')) IN ('completed', 'paid')))`;
+const PAST = `(${CANCELLED} OR ${STATUS} = 'paid' OR (${STATUS} IN ('completed', 'closed') AND LOWER(COALESCE(payment_status, '')) IN ('completed', 'paid')))`;
 const SHOW = { past: PAST, "past-done": `(${PAST} AND NOT ${CANCELLED})`, done: DONE, cancelled: CANCELLED };
 // A job the technician turned down is not a cancelled one in their own list: it says "You said no", under All.
 const JOB_SHOW = { ...SHOW, cancelled: `${STATUS} IN ('cancelled', 'canceled')` };

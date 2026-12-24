@@ -108,7 +108,8 @@ async function execute(sql, args = [], tx = null) {
     else if (/SET settlement_key/.test(sql)) {
       if (state.payments.some(p => p !== row && p.settlement_key === args[0])) throw Object.assign(new Error('Duplicate settlement'), { code: 'ER_DUP_ENTRY' });
       row.settlement_key = args[0];
-    } else if (args[0] === 'PROCESSING') Object.assign(row, { status: args[0], razorpay_payment_id: args[1], currency: args[3], amount: args[4], base_amount: args[5], platform_fee: args[6], payment_fee: args[7], technician_amount: args[8] });
+    } else if (args[0] === 'duplicate') Object.assign(row, { status: args[0], razorpay_payment_id: args[1] });
+    else if (args[0] === 'PROCESSING') Object.assign(row, { status: args[0], razorpay_payment_id: args[1], currency: args[3], amount: args[4], base_amount: args[5], platform_fee: args[6], payment_fee: args[7], technician_amount: args[8] });
     else Object.assign(row, { status: args[0], currency: args[1], amount: args[2], base_amount: args[3], platform_fee: args[4], payment_fee: args[5], technician_amount: args[6], ...(args[0] === 'PENDING' ? {} : { razorpay_payment_id: args[7] }) });
     return [{ affectedRows: 1 }];
   }
@@ -135,7 +136,7 @@ const pool = { query, execute, end: async () => {}, getConnection: async () => {
 } };
 const driver = mock.method(mysql, 'createPool', () => pool);
 const gateway = mock.method(Razorpay.prototype, 'addResources', function () {
-  this.orders = { create: async options => ({ id: 'order_created', ...options }) };
+  this.orders = { create: async options => ({ id: 'order_created', ...options }), fetchPayments: async () => ({ items: [] }) };
   this.payments = { fetch: async id => ({ id, order_id: 'order_fixture', amount: 11200, currency: 'INR', status: 'captured', captured: true,
     notes: { requestId: JOB, userId: USER } }) };
 });
@@ -411,12 +412,12 @@ test('QA-004 receipt completion records the trusted actor, intent and amount exa
   assert.equal(proof.technicianId,TECH); assert.equal(proof.intentId,intent.intentId); assert.equal(proof.amountPaise,11000);
   assert.equal(proof.currency,'INR'); assert.ok(Number.isFinite(Date.parse(proof.receivedAt)));
 });
-test('QA-004 towing receipt does not skip its service-completed stage or release the technician', async () => {
+test('QA-004 a cash receipt closes a finished towing job and frees the technician (T-48)', async () => {
   state.request.service_type = 'towing'; state.request.status = 'service_completed';
   const intent = (await chooseCash()).body.cash_intent;
   assert.equal((await confirmCash(intent)).body.success,true);
-  assert.equal(state.request.status,'service_completed'); assert.equal(state.request.payment_status,'paid');
-  assert.equal(state.releases,0); assert.equal(state.technician.current_job_id,JOB);
+  assert.equal(state.request.status,'closed'); assert.equal(state.request.payment_status,'paid');
+  assert.equal(state.releases,1); assert.equal(state.technician.current_job_id,null);
 });
 test('QA-004 a changed current stage under the lock prevents receipt settlement', async () => {
   const intent = (await chooseCash()).body.cash_intent; state.stageBeforeCashLock = 'accepted';

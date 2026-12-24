@@ -926,7 +926,7 @@ router.delete("/technicians/:id", async (req, res) => {
       `SELECT id
          FROM service_requests
         WHERE technician_id = ?
-          AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'cancelled', 'paid')
+          AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'cancelled', 'paid', 'closed')
         LIMIT 5`,
       [technicianId]
     );
@@ -1294,7 +1294,7 @@ router.delete("/users/:id", async (req, res) => {
     // The same rule as for technicians: a job that is still running is never deleted under someone.
     const [liveBookings] = await conn.query(
       `SELECT id FROM service_requests
-       WHERE user_id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('completed', 'cancelled', 'paid') FOR UPDATE`,
+       WHERE user_id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('completed', 'cancelled', 'paid', 'closed') FOR UPDATE`,
       [userId]
     );
     if (liveBookings.length > 0) {
