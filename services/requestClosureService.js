@@ -52,10 +52,38 @@ function mapStorageError(error) {
   return error;
 }
 
+const REALLY_PAID = new Set(["completed", "paid", "refunded", "partially_refunded", "duplicate"]);
+
+/**
+ * Closing a job never changes a payment that really came in, and never turns an unfinished one into money:
+ * a paid payment stays paid (so it can still be refunded), an unfinished one is cancelled.
+ * Call it with the request already locked: request first, then its payments, like every payment change.
+ */
+async function settleOpenPayments(conn, requestId) {
+  const [payments] = await conn.query("SELECT id, status FROM payments WHERE service_request_id = ? FOR UPDATE", [requestId]);
+  const status = (row) => String(row.status || "").trim().toLowerCase();
+  const unfinished = payments.filter((row) => !REALLY_PAID.has(status(row)) && status(row) !== "cancelled").map((row) => row.id);
+  if (unfinished.length) {
+    await conn.query(`UPDATE payments SET status = 'cancelled', is_settled = FALSE WHERE id IN (${unfinished.map(() => "?").join(", ")})`, unfinished);
+  }
+  return { paid: payments.some((row) => REALLY_PAID.has(status(row))), updated: unfinished.length };
+}
+
+/**
+ * What the job says about its payment once it is closed. "completed" on a finished job also means "nothing left
+ * to pay": the app and the lists read it that way, so an admin who closes an unpaid job ends the bill.
+ * The payments themselves show whether money came in.
+ */
+function closedPaymentStatus(current, closeStatus, paid) {
+  const now = String(current || "").trim().toLowerCase();
+  if (paid && REALLY_PAID.has(now)) return now;
+  return closeStatus === "completed" || paid ? "completed" : "cancelled";
+}
+
 /**
  * Performs a status close/cancel flow atomically:
  * 1) update request status
- * 2) update payments status for completed/cancelled requests
+ * 2) cancel payments that were started and never finished
  * 3) expire dispatch offers + release technician availability
  */
 export async function closeRequestWithFinanceSync({ requestId, status, reason }) {
@@ -70,7 +98,7 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
     await conn.beginTransaction();
 
     const [requestRows] = await conn.query(
-      `SELECT id, user_id, technician_id, status
+      `SELECT id, user_id, technician_id, status, payment_status
        FROM service_requests
        WHERE id = ?
        LIMIT 1
@@ -89,9 +117,14 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
       (closeStatus === "cancelled" && previousStatus === "cancelled") ||
       (closeStatus === "completed" && ["completed", "paid", "closed"].includes(previousStatus));
 
+    if (closeStatus === "completed" && previousStatus === "cancelled") {
+      throw createHttpError("Cancelled request cannot be marked as completed.", 409);
+    }
+
+    const payments = await settleOpenPayments(conn, parsedRequestId);
+    const paymentStatus = closedPaymentStatus(existing.payment_status, closeStatus, payments.paid);
+
     if (alreadyInFinalState) {
-      const paymentStatus = closeStatus === "completed" ? "completed" : "cancelled";
-      const paymentSettled = closeStatus === "completed";
       await conn.execute(
         `UPDATE service_requests
          SET payment_status = ?,
@@ -100,14 +133,6 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
          WHERE id = ?`,
         [paymentStatus, closeReason, parsedRequestId]
       );
-      const [paymentUpdateResult] = await conn.execute(
-        `UPDATE payments
-         SET status = ?,
-             is_settled = ?
-         WHERE service_request_id = ?
-           AND LOWER(COALESCE(status, '')) NOT IN (?, 'refunded', 'partially_refunded', 'duplicate')`,
-        [paymentStatus, paymentSettled, parsedRequestId, paymentStatus]
-      );
       await conn.commit();
       return {
         requestId: parsedRequestId,
@@ -115,16 +140,12 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
         previousStatus,
         userId: existing.user_id || null,
         technicianId: existing.technician_id || null,
-        paymentRowsUpdated: Number(paymentUpdateResult?.affectedRows || 0),
+        paymentRowsUpdated: payments.updated,
         alreadyTerminal: true,
       };
     }
 
     if (closeStatus === "completed") {
-      if (previousStatus === "cancelled") {
-        throw createHttpError("Cancelled request cannot be marked as completed.", 409);
-      }
-
       await conn.execute(
         `UPDATE service_requests
          SET status = 'completed',
@@ -132,23 +153,24 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
              cancelled_at = NULL,
              cancellation_reason = NULL,
              closing_reason = ?,
-             payment_status = 'completed',
+             payment_status = ?,
              updated_at = NOW()
          WHERE id = ?`,
-        [closeReason, parsedRequestId]
+        [closeReason, paymentStatus, parsedRequestId]
       );
     } else {
+      // A job that was paid keeps its technician: a refund has to take their share back.
       await conn.execute(
         `UPDATE service_requests
          SET status = 'cancelled',
-             technician_id = NULL,
+             technician_id = ?,
              cancelled_at = NOW(),
              cancellation_reason = ?,
              closing_reason = ?,
-             payment_status = 'cancelled',
+             payment_status = ?,
              updated_at = NOW()
          WHERE id = ?`,
-        [closeReason, closeReason, parsedRequestId]
+        [payments.paid ? existing.technician_id || null : null, closeReason, closeReason, paymentStatus, parsedRequestId]
       );
     }
 
@@ -160,18 +182,6 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
          AND LOWER(COALESCE(status, '')) = 'accepted'`,
       [parsedRequestId]
     );
-
-    const paymentStatus = closeStatus === "completed" ? "completed" : "cancelled";
-    const paymentSettled = closeStatus === "completed";
-    const [paymentUpdateResult] = await conn.execute(
-      `UPDATE payments
-       SET status = ?,
-           is_settled = ?
-       WHERE service_request_id = ?
-         AND LOWER(COALESCE(status, '')) NOT IN (?, 'refunded', 'partially_refunded', 'duplicate')`,
-      [paymentStatus, paymentSettled, parsedRequestId, paymentStatus]
-    );
-    const paymentRowsUpdated = Number(paymentUpdateResult?.affectedRows || 0);
 
     if (existing.technician_id) {
       await releaseTechnicianAvailability(conn, existing.technician_id, parsedRequestId);
@@ -185,7 +195,7 @@ export async function closeRequestWithFinanceSync({ requestId, status, reason })
       previousStatus,
       userId: existing.user_id || null,
       technicianId: existing.technician_id || null,
-      paymentRowsUpdated,
+      paymentRowsUpdated: payments.updated,
       dispatchOffersUpdated: Number(offerUpdateResult?.affectedRows || 0) + closedOfferTechnicianIds.length,
       closedOfferTechnicianIds,
       alreadyTerminal: false,

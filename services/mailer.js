@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { shortId } from "../models/identifiers.js";
 import {
   getDefaultFromAddress,
@@ -11,6 +12,17 @@ import {
 // Simple duplicate-prevention cache to avoid sending the exact same email multiple times in a short window.
 const recentEmails = new Map();
 const EMAIL_DEDUP_WINDOW_MS = 10 * 1000;
+
+/** The whole email, not only its subject: two bookings' emails share a subject but are both needed (T-84). */
+function emailFingerprint({ to, subject, html, text, replyTo, attachments = [] }) {
+  const hash = crypto.createHash("sha256");
+  hash.update(JSON.stringify([to, subject, html, text, replyTo].map((part) => part ?? null)));
+  for (const file of attachments || []) {
+    hash.update(JSON.stringify([file?.filename ?? null, file?.path ?? null]));
+    if (typeof file?.content === "string" || Buffer.isBuffer(file?.content)) hash.update(file.content);
+  }
+  return hash.digest("hex");
+}
 
 function logEmailError(prefix, error, extra = {}) {
   console.error(prefix, {
@@ -80,8 +92,12 @@ export async function sendMail({
   from,
   replyTo,
 }) {
-  const key = `${to}|${subject}`;
+  const key = emailFingerprint({ to, subject, html, text, replyTo, attachments });
   const now = Date.now();
+  for (const [sent, at] of recentEmails) {
+    if (now - at < EMAIL_DEDUP_WINDOW_MS) break; // oldest first
+    recentEmails.delete(sent);
+  }
   const last = recentEmails.get(key);
   if (last && now - last < EMAIL_DEDUP_WINDOW_MS) {
     console.warn(`[Mailer] Duplicate email suppressed to ${getMaskedRecipients(to)} for '${subject}'`);
@@ -101,12 +117,14 @@ export async function sendMail({
     });
 
     if (result === null) {
+      recentEmails.delete(key);
       return null;
     }
 
     console.log(`[Mailer] Email sent to ${getMaskedRecipients(to)}.`);
     return result;
   } catch (error) {
+    recentEmails.delete(key); // it was not sent, so trying again is not a copy
     logEmailError("[Mailer] Error sending email", error, {
       to: getMaskedRecipients(to),
       subject,

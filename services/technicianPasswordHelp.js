@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import bcrypt from "bcryptjs";
+import passwords from "./passwordHash.js";
 import { byLoginPreference, findTechniciansByPhone, loginPhone } from "./technicianLoginPhone.js";
 
 // Forgot password, for technicians, without SMS or email.
@@ -97,8 +97,8 @@ export function createTechnicianPasswordHelp({
   limiter = null,
   revokeSessions = async () => {},
   notifyAdmins = () => {},
-  hash = (value) => bcrypt.hash(value, 10),
-  compare = bcrypt.compare,
+  hash = (value) => passwords.hash(value, 10),
+  compare = passwords.compare,
   randomInt = crypto.randomInt,
   now = () => Date.now(),
   onError = () => {},

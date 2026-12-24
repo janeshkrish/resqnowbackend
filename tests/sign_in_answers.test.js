@@ -29,7 +29,8 @@ const query = async (sql, params = []) => {
 const pool = { query, execute: query, end: async () => {}, getConnection: async () => ({ query, execute: query, beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {} }) };
 const driver = mock.method(mysql, "createPool", () => pool);
 const quiet = [mock.method(console, "warn", () => {}), mock.method(console, "log", () => {})];
-const compare = mock.method(bcrypt, "compare");
+const { default: passwords } = await import("../services/passwordHash.js");
+const compare = mock.method(passwords, "compare");
 const db = await import("../db.js");
 const { default: usersRouter } = await import("../routes/users.js");
 const { default: techniciansRouter } = await import("../routes/technicians.js");

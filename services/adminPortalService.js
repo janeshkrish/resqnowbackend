@@ -194,8 +194,8 @@ export async function search({ pool, q }) {
                 ORDER BY (sr.id LIKE ?) DESC, sr.created_at DESC LIMIT 6`, [id, like, phoneLike, phoneLike, like, id]),
     rows(pool, `SELECT u.id, u.full_name, u.email, u.phone, u.created_at, u.subscription,
                        (SELECT COUNT(*) FROM service_requests sr WHERE sr.user_id = u.id) AS requests
-                FROM users u WHERE u.id LIKE ? OR LOWER(COALESCE(u.full_name, '')) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ?
-                   OR REPLACE(COALESCE(u.phone, ''), ' ', '') LIKE ? ORDER BY u.created_at DESC LIMIT 5`, [id, like, like, phoneLike]),
+                FROM users u WHERE COALESCE(u.status, '') <> 'deleted' AND (u.id LIKE ? OR LOWER(COALESCE(u.full_name, '')) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ?
+                   OR REPLACE(COALESCE(u.phone, ''), ' ', '') LIKE ?) ORDER BY u.created_at DESC LIMIT 5`, [id, like, like, phoneLike]),
     rows(pool, `SELECT id, name, proprietor_name, phone, status, is_active, current_job_id, service_type FROM technicians
                 WHERE id LIKE ? OR LOWER(COALESCE(name, '')) LIKE ? OR LOWER(COALESCE(proprietor_name, '')) LIKE ?
                    OR REPLACE(COALESCE(phone, ''), ' ', '') LIKE ? OR LOWER(COALESCE(email, '')) LIKE ? LIMIT 5`, [id, like, like, phoneLike, like]),
@@ -491,7 +491,7 @@ function afterNoTechnician(row, handed) {
 export async function listCustomers({ pool, query = {}, now = Date.now(), coverageMap = null }) {
   const since = now - NO_TECHNICIAN_DAYS * DAY;
   const [users, requests, spend, vehicles, techs, bases, book] = await Promise.all([
-    rows(pool, "SELECT id, full_name, email, phone, created_at, subscription, status FROM users WHERE LOWER(COALESCE(role, 'user')) NOT IN ('admin')"),
+    rows(pool, "SELECT id, full_name, email, phone, created_at, subscription, status FROM users WHERE LOWER(COALESCE(role, 'user')) NOT IN ('admin') AND COALESCE(status, '') <> 'deleted'"),
     rows(pool, `SELECT sr.id, sr.user_id, sr.status, sr.service_type, sr.vehicle_type, sr.technician_id, sr.location_lat, sr.location_lng, sr.created_at,
                        sr.dispatch_exhausted_at, sr.no_technician_at, t.name AS technician_name
                 FROM service_requests sr LEFT JOIN technicians t ON t.id = sr.technician_id`),

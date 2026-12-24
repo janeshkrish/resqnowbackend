@@ -2,6 +2,7 @@ import { recordId, isRecordId } from "../models/identifiers.js";
 import { socketService } from "./socket.js";
 import { getPool } from "../db.js";
 import { notificationService } from "./notificationService.js";
+import { messageReceivers, removeOldTechnicianMessages, saveTechnicianMessage } from "./technicianMessages.js";
 
 function adminExtendedBuildPayload({ type, adminId, title, message, metadata = null, technicianIds = null }) {
   const resolvedTechnicianIds = Array.isArray(technicianIds)
@@ -29,27 +30,7 @@ function adminExtendedBuildPayload({ type, adminId, title, message, metadata = n
   };
 }
 
-async function adminExtendedResolveTechnicianIds(technicianIds) {
-  const explicitIds = Array.isArray(technicianIds)
-    ? Array.from(
-      new Set(
-        technicianIds
-          .map((id) => recordId(id))
-          .filter((id) => isRecordId(id))
-      )
-    )
-    : [];
-
-  if (explicitIds.length > 0) {
-    return explicitIds;
-  }
-
-  const pool = await getPool();
-  const [rows] = await pool.query("SELECT id FROM technicians");
-  return rows
-    .map((row) => recordId(row.id))
-    .filter((id) => isRecordId(id));
-}
+const MESSAGE_KIND = { emergencyMessage: "emergency", technicianBroadcast: "message", systemAnnouncement: "announcement" };
 
 function adminExtendedMapEventByType(type) {
   if (type === "emergencyMessage") return "admin:emergency_message";
@@ -58,7 +39,11 @@ function adminExtendedMapEventByType(type) {
 }
 
 async function adminExtendedEmitBroadcast(payload) {
-  const targetTechnicianIds = await adminExtendedResolveTechnicianIds(payload?.technicianIds);
+  // Saved before it is sent: if saving fails nobody gets half a message, and the admin sees the error.
+  const pool = await getPool();
+  const targetTechnicianIds = await messageReceivers(pool, payload?.technicianIds);
+  await saveTechnicianMessage(pool, targetTechnicianIds, { kind: MESSAGE_KIND[payload?.type], title: payload?.title, message: payload?.message });
+  removeOldTechnicianMessages(pool).catch((error) => console.warn("[Technician messages] Old ones were not removed:", error?.message || error));
   const eventName = adminExtendedMapEventByType(payload?.type);
 
   if (socketService.io) {

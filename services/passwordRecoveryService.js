@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import bcrypt from 'bcryptjs';
+import passwords from './passwordHash.js';
 
 const MESSAGE = { message: 'If this account has a verified recovery email, a password reset link will be sent. Check your inbox and spam folder.' };
 const normalizeEmail = value => String(value || '').trim().toLowerCase();
@@ -100,7 +100,7 @@ export function createPasswordRecoveryService({ getPool, frontendUrl, sendMail, 
       const row = await transaction(async conn => {
         const { row } = await resolveChallenge(conn, role, token, 'password_reset');
         if (!verified(row)) throw error();
-        const passwordHash = await bcrypt.hash(password, 12);
+        const passwordHash = await passwords.hash(password, 12);
         const [result] = await conn.execute(`UPDATE ${tableFor(role)} SET password_hash = ?, auth_version = auth_version + 1 WHERE id = ? AND auth_version = ?`, [passwordHash, row.id, Number(row.auth_version || 0)]);
         if (result.affectedRows !== 1) throw error();
         await conn.execute('UPDATE password_recovery_tokens SET consumed_at = UTC_TIMESTAMP(3) WHERE account_id = ? AND account_role = ? AND consumed_at IS NULL', [row.id, role]);
@@ -124,7 +124,7 @@ export function createPasswordRecoveryService({ getPool, frontendUrl, sendMail, 
       if (!await takeLimit(`enroll-${role}`, String(accountId), 3, 3600, 60)) throw error('Please wait before requesting another verification email.', 429);
       const mail = await transaction(async conn => {
         const row = await account(conn, role, accountId, true);
-        if (!eligible(row) || typeof currentPassword !== 'string' || Buffer.byteLength(currentPassword) > 72 || !await bcrypt.compare(currentPassword, row.password_hash)) throw error('Check your current password and account email.');
+        if (!eligible(row) || typeof currentPassword !== 'string' || Buffer.byteLength(currentPassword) > 72 || !await passwords.compare(currentPassword, row.password_hash)) throw error('Check your current password and account email.');
         return issue(conn, role, row, 'verify_email');
       });
       deliver(mail);

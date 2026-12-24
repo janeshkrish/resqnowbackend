@@ -4,10 +4,15 @@ import { normalizeIp } from "../utils/clientIp.js";
 
 // Brute-force protection for credential endpoints.
 //
-// - Per account: every attempt counts, atomically, so parallel guesses cannot
-//   slip past the limit. A successful sign-in clears the account's bucket.
+// - Per account and address together: every attempt counts, atomically, so parallel
+//   guesses cannot slip past the limit. A successful sign-in clears it. Somebody who types
+//   wrong passwords for another person's account is stopped; that person, on their own
+//   connection, still gets in (T-31).
+// - Per account over all addresses: only failures count. When many addresses guess at one
+//   account, each of them gets very few tries. The owner needs only one.
 // - Per IP: only failures count, so busy carrier-NAT addresses (Jio/Airtel
 //   share one IP across many customers) are not blocked by normal logins.
+// - A sign-up code has only six digits, so its few attempts count for the email as a whole.
 //
 // The IP is req.ip, which Express resolves through the single trusted proxy hop
 // (app.set("trust proxy", 1)). Never key this on client-supplied headers such as
@@ -16,6 +21,8 @@ import { normalizeIp } from "../utils/clientIp.js";
 export const LOGIN_LIMITS = Object.freeze({
   windowSeconds: 15 * 60,
   accountAttempts: 8,
+  accountFailures: 30,
+  attemptsWhenGuessed: 2,
   otpAttempts: 5,
   ipFailures: 100,
 });
@@ -27,6 +34,18 @@ const FAILURE_STATUSES = Object.freeze({
 
 function bucket(scope, key) {
   return crypto.createHash("sha256").update(`login:${scope}:${key}`).digest("hex");
+}
+
+/** One home has a whole IPv6 network (/64) and can change the rest of the address at will, so that part does not count. */
+export function addressForLimit(ip) {
+  const address = normalizeIp(String(ip || "")).split("%")[0].toLowerCase();
+  if (!address.includes(":")) return address;
+  const [head, tail] = address.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const zeros = tail === undefined ? 0 : Math.max(0, 8 - left.length - right.length);
+  const groups = [...left, ...Array(zeros).fill("0"), ...right];
+  return `${groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, "")).join(":")}::/64`;
 }
 
 /** Durable store shared by every backend instance (reuses recovery_rate_limits). */
@@ -90,17 +109,23 @@ export function createLoginThrottle({ store, limits = LOGIN_LIMITS, onError = ()
    */
   return function loginThrottle({ kind = "password", scope, account }) {
     const failures = FAILURE_STATUSES[kind];
-    const maxAttempts = kind === "otp" ? limits.otpAttempts : limits.accountAttempts;
+    const isCode = kind === "otp";
 
     return async function loginThrottleMiddleware(req, res, next) {
-      const ipKey = bucket("ip", normalizeIp(String(req.ip || "")));
+      const address = addressForLimit(req.ip);
+      const ipKey = bucket("ip", address);
       const rawAccount = String(account(req) || "").trim().toLowerCase();
-      const accountKey = rawAccount ? bucket(scope, rawAccount) : null;
+      const attemptKey = rawAccount ? bucket(scope, isCode ? rawAccount : `${rawAccount}|${address}`) : null;
+      const failuresKey = rawAccount && !isCode ? bucket(`${scope}-failures`, rawAccount) : null;
 
       let allowed;
       try {
-        allowed = !(await store.exceeded(ipKey, limits.ipFailures, windowSeconds))
-          && (accountKey === null || await store.take(accountKey, maxAttempts, windowSeconds));
+        const [addressBlocked, guessed] = await Promise.all([
+          store.exceeded(ipKey, limits.ipFailures, windowSeconds),
+          failuresKey ? store.exceeded(failuresKey, limits.accountFailures, windowSeconds) : false,
+        ]);
+        const maxAttempts = isCode ? limits.otpAttempts : guessed ? limits.attemptsWhenGuessed : limits.accountAttempts;
+        allowed = !addressBlocked && (attemptKey === null || await store.take(attemptKey, maxAttempts, windowSeconds));
       } catch (error) {
         onError(error);
         res.set("Cache-Control", "no-store");
@@ -113,10 +138,14 @@ export function createLoginThrottle({ store, limits = LOGIN_LIMITS, onError = ()
 
       res.on("finish", () => {
         const status = res.statusCode;
-        let work = null;
-        if (failures.has(status)) work = store.increment(ipKey, windowSeconds);
-        else if (accountKey && ((status >= 200 && status < 300) || status === 403)) work = store.clear(accountKey);
-        if (work) Promise.resolve(work).catch(onError);
+        const work = [];
+        if (failures.has(status)) {
+          work.push(store.increment(ipKey, windowSeconds));
+          if (failuresKey) work.push(store.increment(failuresKey, windowSeconds));
+        } else if (attemptKey && ((status >= 200 && status < 300) || status === 403)) {
+          work.push(store.clear(attemptKey));
+        }
+        for (const step of work) Promise.resolve(step).catch(onError);
       });
       return next();
     };

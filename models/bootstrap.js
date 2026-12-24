@@ -323,6 +323,11 @@ export async function ensureTechnicianActivityAlertsTable() {
   await p.execute(TABLES.technician_activity_alerts);
 }
 
+export async function ensureTechnicianMessagesTable() {
+  const p = await getPool();
+  await p.execute(TABLES.technician_messages);
+}
+
 
 
 export async function ensureJobMonitoringAlertsTable() {

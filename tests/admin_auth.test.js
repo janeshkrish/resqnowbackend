@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import express from "express";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
+import passwords from "../services/passwordHash.js";
 import mysql from "mysql2/promise";
 
 // Fix #3 (AUTH-01): admin sign-in uses a bcrypt hash, sessions are revocable by
@@ -89,7 +90,7 @@ test("admin signs in with the hashed password and gets an 8-hour token carrying 
 });
 
 test("wrong password and unknown email get the same 401, and both pay for a bcrypt comparison", async () => {
-  const compare = mock.method(bcrypt, "compare");
+  const compare = mock.method(passwords, "compare");
   try {
     const wrong = await login("/api/admin/login", { email: ADMIN_EMAIL, password: "not-it" });
     const unknown = await login("/api/admin/login", { email: "someone@else.test", password: PASSWORD });

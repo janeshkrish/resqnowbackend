@@ -98,3 +98,18 @@ CREATE TABLE IF NOT EXISTS technician_activity_alerts (
 )
 `.trim();
 
+// What admins wrote to technicians, one row for each technician it went to.
+export const technician_messages = `
+CREATE TABLE IF NOT EXISTS technician_messages (
+  id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+  technician_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  kind VARCHAR(32) NOT NULL,
+  title VARCHAR(255) NOT NULL,
+  message TEXT NOT NULL,
+  read_at DATETIME NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_technician_messages_technician (technician_id, created_at),
+  INDEX idx_technician_messages_created (created_at),
+  FOREIGN KEY (technician_id) REFERENCES technicians(id)
+)
+`.trim();

@@ -118,7 +118,7 @@ export async function getAnalytics(req, res) {
          GROUP BY t.id, t.name
          ORDER BY total_assigned DESC, active_requests DESC`
       ),
-      safeQuery(pool, "totalUsers", "SELECT COUNT(*) AS total FROM users"),
+      safeQuery(pool, "totalUsers", "SELECT COUNT(*) AS total FROM users WHERE COALESCE(status, '') <> 'deleted'"),
       safeQuery(pool, "totalTechnicians", "SELECT COUNT(*) AS total FROM technicians"),
       safeQuery(pool, "totalRequests", "SELECT COUNT(*) AS total FROM service_requests"),
       safeQuery(

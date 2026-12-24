@@ -1,141 +1,123 @@
-import {
-    DEFAULT_PLATFORM_PRICING_CONFIG,
-    getPlatformPricingConfig,
-    getServiceMatrixAmount,
-    listSubscriptionPlans,
-} from "./platformPricing.js";
+import { DEFAULT_PLATFORM_PRICING_CONFIG, getPlatformPricingConfig, listSubscriptionPlans } from "./platformPricing.js";
+import { getServicePrices as loadServicePrices } from "./servicePrices.js";
 
-const sessions = new Map();
+// The help chat. It answers from what the app really does and from the technicians' real prices (T-22):
+// no price, time or place is written here, because a made-up one is a promise nobody keeps.
 
-const formatAmount = (currency, amount) => {
-    const numeric = Number(amount);
-    const safe = Number.isFinite(numeric) && numeric >= 0 ? numeric : 0;
-    return `${String(currency || "INR").toUpperCase()} ${Math.round(safe)}`;
-};
+const SUPPORT_PHONE = String(process.env.SUPPORT_PHONE || "+91 95665 10080").trim();
+const CALL_US = `call us on ${SUPPORT_PHONE}`;
 
-async function resolvePricingConfig() {
-    try {
-        return await getPlatformPricingConfig();
-    } catch {
-        return DEFAULT_PLATFORM_PRICING_CONFIG;
+// Words a customer uses -> the service in the price list. Checked in this order.
+const SERVICES = [
+    { id: "towing", name: "Towing", words: /\b(tow|tows|towed|towing|breakdown|broke down|broken down|accident)\b/ },
+    { id: "flat-tire", name: "Flat tyre help", words: /\b(puncture|punctured|punctures|tyres?|tires?|flat)\b/ },
+    { id: "battery", name: "Battery jump-start", words: /\b(battery|jump ?start|jump-start|won'?t start|not starting)\b/ },
+    { id: "fuel", name: "Fuel delivery", words: /\b(fuel|petrol|diesel)\b/ },
+    { id: "lockout", name: "Lockout help", words: /\b(locked|lockout|lock out|keys?)\b/ },
+    { id: "winching", name: "Winching", words: /\b(winch|winching|stuck|ditch|mud)\b/ },
+    { id: "ev-charging", name: "EV charging", words: /\b(ev charging|charging|charger|recharge)\b/ },
+    { id: "mechanical", name: "Mechanic help", words: /\b(mechanic|mechanical|engine|brakes?|repair)\b/ },
+];
+const VEHICLES = [
+    { id: "bike", name: "bikes", words: /\b(bikes?|motorcycles?|motorbikes?|scooters?|scooty|two[ -]?wheelers?)\b/ },
+    { id: "commercial", name: "commercial vehicles", words: /\b(trucks?|lorry|lorries|bus|buses|vans?|commercial)\b/ },
+    { id: "ev", name: "electric vehicles", words: /\b(ev|evs|electric)\b/ },
+    { id: "car", name: "cars", words: /\b(cars?|suv|sedan|hatchback|jeep)\b/ },
+];
+const CAR_AND_BIKE = VEHICLES.filter(({ id }) => id === "car" || id === "bike").reverse();
+
+const rupees = (amount) => `₹${Math.round(amount).toLocaleString("en-IN")}`;
+const said = (text, pattern) => pattern.test(text);
+
+export function createChatbot({
+    getServicePrices = loadServicePrices,
+    getPricingConfig = getPlatformPricingConfig,
+    onError = (error) => console.warn("[Chatbot] Prices are not available:", error?.message || error),
+} = {}) {
+    /** "from" prices by service for one vehicle, the same ones the home screen shows; empty when unknown. */
+    async function pricesFor(vehicle) {
+        try {
+            const { services } = await getServicePrices({ vehicle });
+            return new Map(services.filter((row) => row.startingPrice > 0).map((row) => [row.service, row.startingPrice]));
+        } catch (error) {
+            onError(error);
+            return new Map();
+        }
     }
+
+    async function aboutService(service, vehicle) {
+        const asked = vehicle ? [vehicle] : CAR_AND_BIKE;
+        const found = [];
+        for (const one of asked) {
+            const price = (await pricesFor(one.id)).get(service.id);
+            if (price) found.push(`${rupees(price)} for ${one.name}`);
+        }
+        const price = found.length ? `${service.name} starts from ${found.join(" and ")}, fees included.` : `Yes, we do ${service.name.toLowerCase()}.`;
+        return `${price} Choose the service on the home screen and set your location: you see the price for your vehicle before you send the request.`;
+    }
+
+    async function priceList(vehicle) {
+        const one = vehicle || CAR_AND_BIKE[0];
+        const prices = await pricesFor(one.id);
+        const lines = SERVICES.filter(({ id }) => prices.has(id)).map(({ id, name }) => `- ${name}: from ${rupees(prices.get(id))}`);
+        if (!lines.length) return "The price depends on the service, your vehicle and the distance. Choose a service on the home screen and you see the price before you send the request.";
+        return `Prices for ${one.name}, fees included:\n${lines.join("\n")}\n\nThe distance can change the price. You see it before you send the request.`;
+    }
+
+    async function plans() {
+        let config = DEFAULT_PLATFORM_PRICING_CONFIG;
+        try { config = await getPricingConfig(); } catch (error) { onError(error); }
+        const lines = listSubscriptionPlans(config)
+            .sort((a, b) => Number(a.display_order || 0) - Number(b.display_order || 0))
+            .filter((plan) => Number(plan.amount) > 0)
+            .map((plan) => `- ${plan.name}: ${rupees(Number(plan.amount))} a ${plan.period || "month"}`);
+        return lines.length
+            ? `Our plans now:\n${lines.join("\n")}\n\nYou can also use ResQNow without a plan and pay for each request.`
+            : "You don't need a plan. You pay only for the help you ask for.";
+    }
+
+    return {
+        /** { text, link? }: link is a page of the app that belongs to the answer. */
+        async processMessage(_sessionId, message) {
+            const text = String(message || "").toLowerCase().replace(/[’‘]/g, "'");
+            if (!text.trim()) return { text: "I didn't catch that. Could you please repeat?" };
+
+            const service = SERVICES.find(({ words }) => said(text, words));
+            const vehicle = VEHICLES.find(({ words }) => said(text, words));
+
+            // What someone wants to do with a request they already made comes before what we sell.
+            if (said(text, /\b(cancel|cancels|cancelled|canceled|cancelling|cancellation)\b/)) {
+                return {
+                    text: `To cancel a request: open Activity, tap the request, then tap "Cancel request". Once your technician is on the way you can no longer cancel in the app: ${CALL_US}.`,
+                    link: "/my-requests",
+                };
+            }
+            if (said(text, /\b(refunds?|refunded|money back|paid twice|charged twice)\b/)) {
+                return { text: `For a refund, ${CALL_US} and keep your request number ready. We check the payment with you. A refund goes back the way you paid.` };
+            }
+            if (said(text, /\b(track|tracking|status|how long|eta|arrive|arriving|reached)\b|\bwhere('s| is| are)? (my|the) (technician|mechanic|driver|tow|help|request)|\bwhen will\b/)) {
+                return { text: "Open Activity and tap your request. When a technician has accepted it, you see them on the map with their arrival time.", link: "/my-requests" };
+            }
+            if (said(text, /\b(human|agent|person|helpline|customer care|support|phone number|contact|call you|talk to|complaint|emergency)\b/)) {
+                return { text: `To talk to a person, ${CALL_US}. In an emergency, call 112 first.` };
+            }
+            if (said(text, /\b(subscriptions?|plans?|memberships?|pay-as-you-go)\b/)) return { text: await plans() };
+            if (service) return { text: await aboutService(service, vehicle) };
+            if (said(text, /\b(prices?|pricing|costs?|fees?|charges?|rates?|how much)\b/)) return { text: await priceList(vehicle) };
+            if (said(text, /\b(available|availability|where|location|city|cities|area|areas|near me|nearby)\b/)) {
+                return { text: "It depends on the technicians near you. Choose a service on the home screen and set your location: the app looks for someone who can reach you." };
+            }
+            if (said(text, /\b(terms|policy|policies|privacy)\b/)) return { text: "You find the Terms of Service and the Privacy Policy in Account." };
+            if (vehicle || said(text, /\b(services?|offer|provide|help with|what can you do)\b/)) {
+                return { text: `We help on the road with:\n${SERVICES.map(({ name }) => `- ${name}`).join("\n")}\n\nChoose one on the home screen to start, or ask me about its price.` };
+            }
+            if (said(text, /\b(who are you|bot|robot|are you real)\b/)) return { text: `I am the ResQNow assistant, a computer program. To talk to a person, ${CALL_US}.` };
+            if (said(text, /\b(hi|hello|hey|greetings|start|yo|vanakkam|namaste)\b/)) {
+                return { text: "Hello! Welcome to ResQNow. You can ask me about a service, its price, tracking a request or cancelling one." };
+            }
+            return { text: `I'm not sure I understood that. You can ask about towing, prices, tracking or cancelling a request. To talk to a person, ${CALL_US}.` };
+        },
+    };
 }
 
-class ChatbotService {
-    /**
-     * Process an incoming message and return a response.
-     * @param {string} sessionId - Unique session ID for the user.
-     * @param {string} text - The user's message.
-     * @returns {Promise<object>} - { text: string }
-     */
-    async processMessage(sessionId, text) {
-        if (!text) return { text: "I didn't catch that. Could you please repeat?" };
-
-        const lower = text.toLowerCase();
-        const context = sessions.get(sessionId) || {};
-        const pricingConfig = await resolvePricingConfig();
-        const currency = pricingConfig.currency || "INR";
-
-        const bikeFlat = getServiceMatrixAmount("flat-tire", "bike", pricingConfig);
-        const carFlat = getServiceMatrixAmount("flat-tire", "car", pricingConfig);
-        const towingBase = getServiceMatrixAmount("towing", "car", pricingConfig);
-        const batteryBase = getServiceMatrixAmount("battery", "car", pricingConfig);
-
-        // 1. Check for Contextual Follow-ups
-        if (context.awaiting === "service_type") {
-            if (lower.includes("car")) {
-                sessions.set(sessionId, { ...context, awaiting: null });
-                return { text: "Got it! For car assistance, you can select 'Car Service' from the main menu. We offer towing, tire change, and jump starts. Do you need help booking?" };
-            }
-            if (lower.includes("bike") || lower.includes("motorcycle")) {
-                sessions.set(sessionId, { ...context, awaiting: null });
-                return { text: "Understood. For bike assistance, choose 'Bike Service' on the home page. We can help with punctures or fuel. Would you like to know the rates?" };
-            }
-        }
-
-        // 2. Intent Recognition
-
-        // GREETINGS
-        if (lower.match(/\b(hi|hello|hey|greetings|start|yo)\b/)) {
-            sessions.set(sessionId, { ...context, awaiting: null });
-            return { text: "Hello! Welcome to ResQNow. I'm your roadside assistant. How can I help you? You can ask about services, pricing, subscriptions, or track a request." };
-        }
-
-        // SERVICES (General)
-        if (lower.includes("service") || lower.includes("offer") || lower.includes("provide")) {
-            return { text: "We offer 24/7 roadside assistance including: \n1. Car Towing & Repair\n2. Bike Puncture & Fuel\n3. EV Charging\n4. Commercial Vehicle Support\n\nWhich vehicle do you need help with?" };
-        }
-
-        // SPECIFIC SERVICES
-        if (lower.includes("puncture") || lower.includes("tire") || lower.includes("flat")) {
-            return {
-                text: `We can fix flat tires. Current base pricing starts around ${formatAmount(currency, bikeFlat)} for bikes and ${formatAmount(currency, carFlat)} for cars. Would you like to book a technician?`
-            };
-        }
-        if (lower.includes("tow") || lower.includes("breakdown")) {
-            return {
-                text: `Towing currently starts around ${formatAmount(currency, towingBase)} for local support. Long-distance towing is charged per km. Use the 'Car Service' option to book immediate towing.`
-            };
-        }
-        if (lower.includes("battery") || lower.includes("jump")) {
-            return {
-                text: `Dead battery? Jump-start support currently starts around ${formatAmount(currency, batteryBase)}. A technician can usually reach you in 20-30 minutes.`
-            };
-        }
-
-        // PRICING
-        if (lower.includes("price") || lower.includes("cost") || lower.includes("fee") || lower.includes("charge")) {
-            const platformFeePercent = Math.round(Number(pricingConfig.platform_fee_percent || 0) * 100);
-            return {
-                text: `Our pricing is transparent:\n- Base Fee: Varies by service (from about ${formatAmount(currency, pricingConfig.default_service_amount)})\n- Platform Fee: ${platformFeePercent}% per request\n- No hidden commissions.\n\nSubscribers can reduce or eliminate platform fees depending on plan.`
-            };
-        }
-
-        // AVAILABILITY
-        if (lower.includes("available") || lower.includes("where") || lower.includes("location") || lower.includes("city") || lower.includes("area")) {
-            return { text: "We are active in major cities including Coimbatore, Chennai, and Bangalore. You can check exact technician availability by allowing location access on the home page." };
-        }
-
-        // TRACKING
-        if (lower.includes("track") || lower.includes("status") || lower.includes("where is")) {
-            return { text: "You can track your technician live on the 'Track Request' page. You'll need your active Request ID. Do you have a request currently in progress?" };
-        }
-
-        // SUBSCRIPTIONS
-        if (lower.includes("subscription") || lower.includes("plan") || lower.includes("membership") || lower.includes("pay-as-you-go")) {
-            const plans = listSubscriptionPlans(pricingConfig)
-                .sort((a, b) => Number(a.display_order || 0) - Number(b.display_order || 0))
-                .slice(0, 3);
-
-            if (plans.length === 0) {
-                return { text: "Subscription plans are currently unavailable. Please check the Subscription page shortly." };
-            }
-
-            const planLines = plans.map((plan, index) => {
-                const planAmount = Number(plan.amount || 0);
-                const priceLabel = planAmount <= 0
-                    ? `${formatAmount(currency, 0)}`
-                    : `${formatAmount(currency, planAmount)}/${plan.period || "month"}`;
-                return `${index + 1}. ${plan.name}: ${priceLabel}`;
-            });
-
-            return { text: `Current plans:\n${planLines.join("\n")}\n\nCheck the Subscription page for latest benefits.` };
-        }
-
-        // TERMS
-        if (lower.includes("terms") || lower.includes("policy") || lower.includes("refund")) {
-            return { text: "Our services are subject to fair usage. Refunds are processed within 5-7 days if a request is cancelled before the technician arrives. See 'Terms of Service' for more." };
-        }
-
-        // IDENTITY
-        if (lower.includes("who are you") || lower.includes("bot") || lower.includes("human")) {
-            return { text: "I am the ResQNow virtual assistant. I'm here to answer your questions instantly. If you need a human, call our helpline at 1800-123-HELP." };
-        }
-
-        // FALLBACK / UNKNOWN
-        sessions.set(sessionId, { ...context, awaiting: null });
-        return { text: "I'm not sure I understood that regarding ResQNow services. You can ask about 'towing', 'pricing', 'plans', or 'tracking'. How can I assist?" };
-    }
-}
-
-export const chatbotService = new ChatbotService();
+export const chatbotService = createChatbot();

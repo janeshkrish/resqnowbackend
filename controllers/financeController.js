@@ -1,3 +1,4 @@
+import { SHOWN_PAYMENT_STATUS } from "../services/shownPaymentStatus.js";
 import { adminActorId } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { getPool } from "../db.js";
@@ -160,12 +161,7 @@ export async function getFinanceSummary(_req, res) {
          FROM payments p
          LEFT JOIN service_requests sr ON sr.id = p.service_request_id
          WHERE LOWER(COALESCE(
-           CASE
-             WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-             WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-             ELSE p.status
-           END,
+           ${SHOWN_PAYMENT_STATUS},
            ''
          )) = 'completed'
            AND p.created_at >= ${istDayStartSql()}`
@@ -175,12 +171,7 @@ export async function getFinanceSummary(_req, res) {
          FROM payments p
          LEFT JOIN service_requests sr ON sr.id = p.service_request_id
          WHERE LOWER(COALESCE(
-           CASE
-             WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-             WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-             ELSE p.status
-           END,
+           ${SHOWN_PAYMENT_STATUS},
            ''
          )) IN ('pending', 'processing')`
       ),
@@ -189,12 +180,7 @@ export async function getFinanceSummary(_req, res) {
          FROM payments p
          LEFT JOIN service_requests sr ON sr.id = p.service_request_id
          WHERE LOWER(COALESCE(
-           CASE
-             WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-             WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-             WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-             ELSE p.status
-           END,
+           ${SHOWN_PAYMENT_STATUS},
            ''
          )) = 'completed'`
       ),
@@ -244,12 +230,7 @@ export async function getFinanceTransactions(req, res) {
         values.push(PAYMENT_TO_TECHNICIAN_STATUS.completed);
       } else {
         whereClauses.push(`LOWER(COALESCE(
-          CASE
-            WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-            WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-            WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-            ELSE p.status
-          END,
+          ${SHOWN_PAYMENT_STATUS},
           ''
         )) = ?`);
         values.push(status);
@@ -271,12 +252,7 @@ export async function getFinanceTransactions(req, res) {
          p.payment_fee,
          p.technician_amount,
          COALESCE(NULLIF(LOWER(TRIM(p.payment_to_technician_status)), ''), 'pending') AS payment_to_technician_status,
-         CASE
-           WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-           ELSE p.status
-         END AS status,
+         ${SHOWN_PAYMENT_STATUS} AS status,
          p.created_at
        FROM payments p
        LEFT JOIN users u ON u.id = p.user_id
@@ -331,12 +307,7 @@ export async function exportFinanceCsv(req, res) {
          p.payment_fee,
          p.technician_amount,
          COALESCE(NULLIF(LOWER(TRIM(p.payment_to_technician_status)), ''), 'pending') AS payment_to_technician_status,
-         CASE
-           WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-           ELSE p.status
-         END AS status,
+         ${SHOWN_PAYMENT_STATUS} AS status,
          p.created_at
        FROM payments p
        LEFT JOIN users u ON u.id = p.user_id
@@ -819,12 +790,7 @@ export async function getFlaggedPayments(req, res) {
          p.payment_fee,
          p.technician_amount,
          COALESCE(NULLIF(LOWER(TRIM(p.payment_to_technician_status)), ''), 'pending') AS payment_to_technician_status,
-         CASE
-           WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-           ELSE p.status
-         END AS status,
+         ${SHOWN_PAYMENT_STATUS} AS status,
          p.created_at,
          CASE
            WHEN LOWER(COALESCE(p.status, '')) IN ('pending', 'processing')

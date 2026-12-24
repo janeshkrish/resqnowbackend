@@ -20,7 +20,7 @@ import { estimateRequestAmount, estimateRequestAmountAsync, estimateTechnicianPa
 import { getPlatformPricingConfig } from "../services/platformPricing.js";
 import { CONTACT_PHONE_ERROR, bookingContactPhone, bookingTextProblem } from "../services/bookingInput.js";
 import { customerBookingFields, customerStatus } from "../services/customerBookingFields.js";
-import { LiveBookingExists, refuseSecondLiveBooking } from "../services/liveBooking.js";
+import { AccountGone, LiveBookingExists, refuseSecondLiveBooking } from "../services/liveBooking.js";
 import { buildMarketplacePricingSnapshot } from "../services/marketplacePaymentService.js";
 import { buildServiceRequestPaymentDetails } from "../services/serviceRequestPaymentService.js";
 import { buildTowingQuote, normalizeTowingQuoteError } from "../services/towingQuoteService.js";
@@ -495,6 +495,7 @@ router.post("/", verifyUser, async (req, res) => {
             // The unique key serializes competing INSERTs across server instances. The winning
             // transaction owns technician reservation, offer creation and the dispatch below.
             if ((error.code === "ER_DUP_ENTRY" || error instanceof JobOwnershipError || error instanceof LiveBookingExists) && await respondToReplay(pool)) return;
+            if (error instanceof AccountGone) return res.status(401).json({ error: error.message });
             if (error instanceof LiveBookingExists) return res.status(409).json({ code: "live_request_exists", error: error.message, id: error.id });
             if (error instanceof JobOwnershipError || error.code === "pricing_unavailable") return res.status(409).json({ code: error.code, error: error.message });
             throw error;

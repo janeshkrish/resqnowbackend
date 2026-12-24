@@ -2,11 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
 
-import { createLoginThrottle, createMemoryThrottleStore } from "../services/loginThrottle.js";
+import { addressForLimit, createLoginThrottle, createMemoryThrottleStore } from "../services/loginThrottle.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "test-signing-secret-for-login-throttle";
 
-const LIMITS = { windowSeconds: 900, accountAttempts: 3, otpAttempts: 2, ipFailures: 5 };
+const LIMITS = { windowSeconds: 900, accountAttempts: 3, accountFailures: 5, attemptsWhenGuessed: 1, otpAttempts: 2, ipFailures: 5 };
 
 // Simulates Railway: the platform proxy appends the real client IP as the last
 // X-Forwarded-For entry, and trust proxy = 1 makes that entry req.ip.
@@ -45,7 +45,7 @@ async function withApp({ store = createMemoryThrottleStore(), kind = "password",
   }
 }
 
-test("an account is locked after the attempt limit, even for the right password", () => withApp({}, async ({ post, calls }) => {
+test("one address is stopped after the attempt limit, even with the right password", () => withApp({}, async ({ post, calls }) => {
   for (let i = 0; i < LIMITS.accountAttempts; i += 1) {
     assert.equal((await post({ email: "a@x.in", password: "wrong" })).status, 401);
   }
@@ -54,6 +54,32 @@ test("an account is locked after the attempt limit, even for the right password"
   assert.equal(blocked.headers.get("retry-after"), "900");
   assert.equal(calls(), LIMITS.accountAttempts, "blocked attempts never reach the password check");
 }));
+
+test("wrong passwords typed by a stranger do not lock the owner out", () => withApp({}, async ({ post }) => {
+  for (let i = 0; i < LIMITS.accountAttempts + 1; i += 1) await post({ email: "a@x.in", password: "wrong" }, realIp("203.0.113.66"));
+  assert.equal((await post({ email: "a@x.in", password: "right" }, realIp("203.0.113.66"))).status, 429);
+  assert.equal((await post({ email: "a@x.in", password: "right" }, realIp("198.51.100.4"))).status, 200, "the owner, on their own connection");
+}));
+
+test("many addresses guessing at one account get very few tries each, and the owner still gets in", () => withApp({}, async ({ post, calls }) => {
+  for (let i = 0; i < LIMITS.accountFailures; i += 1) await post({ email: "a@x.in", password: "wrong" }, realIp(`203.0.113.${i + 1}`));
+  const before = calls();
+  const statuses = [];
+  for (let i = 0; i < 3; i += 1) statuses.push((await post({ email: "a@x.in", password: "wrong" }, realIp("203.0.113.200"))).status);
+  assert.deepEqual(statuses, [401, 429, 429]);
+  assert.equal(calls() - before, LIMITS.attemptsWhenGuessed);
+  assert.equal((await post({ email: "a@x.in", password: "right" }, realIp("198.51.100.4"))).status, 200);
+  assert.equal((await post({ email: "other@x.in", password: "wrong" }, realIp("198.51.100.5"))).status, 401, "other accounts are not touched");
+}));
+
+test("a new address inside the same home network is the same address", () => {
+  assert.equal(addressForLimit("2401:4900:1c2a:7f00:aaaa:bbbb:cccc:dddd"), addressForLimit("2401:4900:1c2a:7f00:1:2:3:4"));
+  assert.equal(addressForLimit("2401:4900:1c2a:7f00::1"), "2401:4900:1c2a:7f00::/64");
+  assert.equal(addressForLimit("2401:db8::1"), addressForLimit("2401:0db8:0000:0000::2"));
+  assert.notEqual(addressForLimit("2401:4900:1c2a:7f00::1"), addressForLimit("2401:4900:1c2a:7f01::1"));
+  assert.equal(addressForLimit("::ffff:203.0.113.9"), "203.0.113.9");
+  assert.equal(addressForLimit("203.0.113.9"), "203.0.113.9");
+});
 
 test("account keys ignore case and surrounding spaces", () => withApp({}, async ({ post }) => {
   for (const email of ["A@X.in", " a@x.in", "a@X.IN"]) await post({ email, password: "wrong" });
@@ -138,7 +164,7 @@ test("users, technicians and admin credential routes are all throttled", async (
     import("../routes/technicians.js"),
     import("../routes/admin.js"),
   ]);
-  assert.deepEqual(throttledRoutes(users).sort(), ["/login", "/verify-otp"]);
+  assert.deepEqual(throttledRoutes(users).sort(), ["/login", "/me/delete", "/verify-otp"]);
   assert.deepEqual(throttledRoutes(technicians), ["/login", "/me/password"]);
   assert.deepEqual(throttledRoutes(admin), ["/login"]);
 });

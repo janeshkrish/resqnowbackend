@@ -32,7 +32,7 @@ import { readContactMessage } from "../services/contactMessage.js";
 const publicTotals = keepFor(5 * 60 * 1000, async () => {
     const pool = await db.getPool();
     const [[userRows], [techRows], [incidentRows], [serviceRows]] = await Promise.all([
-        pool.query("SELECT COUNT(*) AS count FROM users"),
+        pool.query("SELECT COUNT(*) AS count FROM users WHERE COALESCE(status, '') <> 'deleted'"),
         pool.query("SELECT COUNT(*) AS count FROM technicians WHERE LOWER(COALESCE(status, '')) = 'approved'"),
         pool.query("SELECT COUNT(*) AS count FROM service_requests"),
         pool.query(
@@ -238,9 +238,8 @@ function toIsoOrNull(value) {
     }
 }
 
-function getAndroidApkMissingMessage() {
-    return "Android app package is not available yet. Upload resqnow.apk to resqnowbackend/public/downloads/.";
-}
+// Anyone can read these answers, so they never say where files are on the server (T-83). The log does.
+const ANDROID_APK_MISSING = "The Android app is not available for download yet.";
 
 function setAndroidApkHeaders(res, fileName, fileSize = null) {
     res.setHeader("Content-Type", "application/vnd.android.package-archive");
@@ -571,7 +570,7 @@ router.get("/route", routeLimiter, async (req, res) => {
 
 /**
  * GET /api/public/android-app/status
- * Resolve whether Android APK is currently available and where it was found.
+ * Whether the Android app can be downloaded now.
  */
 router.get("/android-app/status", async (_req, res) => {
     try {
@@ -604,14 +603,11 @@ router.get("/android-app/status", async (_req, res) => {
 
         return res.json({
             available: Boolean(apkPath),
-            apkPath,
             fileName,
             fileSize,
             modifiedAt,
             downloadUrl: "/api/public/android-app/download",
-            source: resolution?.source || null,
-            releaseDir: resolution?.releaseDir || null,
-            error: apkPath ? null : getAndroidApkMissingMessage(),
+            error: apkPath ? null : ANDROID_APK_MISSING,
         });
     } catch (error) {
         console.error("[Android APK Status] Error:", error);
@@ -659,7 +655,7 @@ export async function handleAndroidApkDownload(req, res, { headOnly = false, ana
                 return res.status(404).end();
             }
             return res.status(404).json({
-                error: getAndroidApkMissingMessage(),
+                error: ANDROID_APK_MISSING,
             });
         }
 

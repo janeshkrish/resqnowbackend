@@ -14,6 +14,11 @@ export class LiveBookingExists extends Error {
   }
 }
 
+/** The account was deleted while this booking was on its way (accountDeletion.js holds the same row). */
+export class AccountGone extends Error {
+  constructor() { super("Please sign in again."); }
+}
+
 /** The customer's live booking for this service, or null. A search that found nobody is not live. */
 export async function findLiveBooking(connection, userId, serviceType) {
   const [rows] = await connection.query(
@@ -31,7 +36,8 @@ export async function findLiveBooking(connection, userId, serviceType) {
  * booking sent at the same moment wait, and then find the first one.
  */
 export async function refuseSecondLiveBooking(connection, userId, serviceType) {
-  await connection.query("SELECT id FROM users WHERE id = ? FOR UPDATE", [userId]);
+  const [customers] = await connection.query("SELECT id, status FROM users WHERE id = ? FOR UPDATE", [userId]);
+  if (customers?.[0]?.status === "deleted") throw new AccountGone();
   const existing = await findLiveBooking(connection, userId, serviceType);
   if (existing) throw new LiveBookingExists(existing);
 }

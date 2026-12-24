@@ -7,7 +7,8 @@ import { recordApprovalAudit, listApprovalAudit } from "../models/audit.js";
 
 import { Router } from "express";
 import { socketService } from "../services/socket.js";
-import bcrypt from "bcryptjs";
+import passwords from "../services/passwordHash.js";
+import { listTechnicianMessages, markTechnicianMessagesRead } from "../services/technicianMessages.js";
 import { passwordMatches } from "../services/passwordCheck.js";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
@@ -1287,7 +1288,7 @@ async function syncTechnicianSignupPricing(connection, technicianId, body, { isN
 
 /** Saves the technician, the prices and the trucks together. Sign-ups at the same moment never fail each other (T-26). */
 async function saveTechnicianSignup(pool, body, credentials) {
-  const passwordHash = credentials.password ? await bcrypt.hash(credentials.password, 10) : null;
+  const passwordHash = credentials.password ? await passwords.hash(credentials.password, 10) : null;
   return retryOnDeadlock(() => withTransaction(pool, (connection) => insertTechnicianSignup(connection, body, credentials, passwordHash)));
 }
 
@@ -2721,7 +2722,7 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
       return res.status(409).json({ error: PHONE_TAKEN });
     }
     const credentials = { storageEmail: email || current.email };
-    const passwordHash = password ? await bcrypt.hash(password, 10) : null;
+    const passwordHash = password ? await passwords.hash(password, 10) : null;
     const record = onlySentColumns(technicianSignupColumns(body, credentials, passwordHash), body);
     if (!passwordHash) delete record.password_hash;
     const columns = Object.keys(record);
@@ -2803,10 +2804,22 @@ router.get("/me/notifications", verifyTechnician, async (req, res) => {
       `,
       [technicianId]
     );
-    return res.json(rows);
+    // Offers first: they run out. Then what the admins wrote.
+    return res.json([...rows, ...(await listTechnicianMessages(pool, technicianId))]);
   } catch (err) {
     console.error("Fetch notifications error:", err);
     return res.status(500).json({ error: "Failed to fetch notifications." });
+  }
+});
+
+/** { ids } marks those messages as read; without ids, all of them. */
+router.post("/me/notifications/read", verifyTechnician, async (req, res) => {
+  try {
+    const marked = await markTechnicianMessagesRead(await db.getPool(), req.technicianId, req.body?.ids);
+    return res.json({ success: true, marked });
+  } catch (err) {
+    console.error("Mark notifications read error:", err);
+    return res.status(500).json({ error: "Failed to mark the messages as read." });
   }
 });
 

@@ -5,7 +5,7 @@ import { Router } from "express";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
 import { socketService } from "../services/socket.js";
-import bcrypt from "bcryptjs";
+import passwords from "../services/passwordHash.js";
 import { passwordMatches } from "../services/passwordCheck.js";
 import jwt from "jsonwebtoken";
 import { signAdminToken, verifyUser } from "../middleware/auth.js";
@@ -22,6 +22,7 @@ import { escapeHtml } from "../utils/escapeHtml.js";
 import { textProblem } from "../utils/textInput.js";
 import { getFrontendUrl } from "../config/network.js";
 import { SharedLimitStore } from "../middleware/limiter.js";
+import { AccountDeletionRefused, createAccountDeletion } from "../services/accountDeletion.js";
 
 const router = Router();
 
@@ -213,7 +214,7 @@ async function handleSendOtp(req, res, { debug = false } = {}) {
     // Never logged: whoever reads the server logs could finish someone else's sign-up. For an existing
     // account a code is made and saved as well, but sent to nobody, so a wrong code also answers the same.
     const otp = String(crypto.randomInt(100000, 1000000));
-    const otpHash = await bcrypt.hash(otp, 10);
+    const otpHash = await passwords.hash(otp, 10);
     const expiresAt = new Date(Date.now() + OTP_TTL_MINUTES * 60 * 1000);
 
     await pool.execute(
@@ -354,7 +355,7 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
       return res.status(400).json({ error: "Invalid or expired OTP." });
     }
 
-    const validOtp = await bcrypt.compare(otp, otps[0].otp_hash);
+    const validOtp = await passwords.compare(otp, otps[0].otp_hash);
     if (!validOtp) {
       console.warn(`[AUTH OTP-VERIFY] Wrong OTP from ${clientIp} for ${maskEmail(normalizedEmail)}`);
       return res.status(400).json({ error: "Invalid OTP." });
@@ -368,7 +369,7 @@ router.post("/verify-otp", loginThrottle({ kind: "otp", scope: "otp", account: e
     }
 
     // Create User
-    const passwordHash = await bcrypt.hash(password, 10);
+    const passwordHash = await passwords.hash(password, 10);
     const [result] = await pool.execute(
       "INSERT INTO users (full_name, email, password_hash, recovery_email, recovery_email_verified_at, role, is_verified, status) VALUES (?, ?, ?, ?, UTC_TIMESTAMP(3), 'user', 1, 'approved')",
       [name, normalizedEmail, passwordHash, normalizedEmail]
@@ -569,6 +570,20 @@ router.put('/:id', verifyUser, async (req, res) => {
   } catch (err) {
     console.error("[Update Profile Error]", err);
     res.status(500).json({ error: "Failed to update profile." });
+  }
+});
+
+// 5. Delete my account. POST, because some networks drop the body of a DELETE.
+const deleteAccount = createAccountDeletion({ getPool: db.getPool });
+router.post('/me/delete', verifyUser, loginThrottle({ scope: "user-delete", account: (req) => req.user?.userId || req.user?.id }), async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const { password, confirm } = req.body || {};
+    return res.json(await deleteAccount({ userId: req.user.userId || req.user.id, password, confirm }));
+  } catch (err) {
+    if (err instanceof AccountDeletionRefused) return res.status(err.status).json({ code: err.code, error: err.message });
+    console.error("[Delete account]", err);
+    return res.status(500).json({ error: "Your account could not be deleted. Nothing was changed. Please try again." });
   }
 });
 

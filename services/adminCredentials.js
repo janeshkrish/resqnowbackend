@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import bcrypt from "bcryptjs";
+import passwords from "./passwordHash.js";
 
 // Single admin account, configured in the environment:
 //   ADMIN_EMAIL            the admin's email
@@ -43,7 +43,7 @@ export function adminLoginConfigured(env = process.env) {
 
 const dummyHashes = new Map();
 function dummyHash(cost) {
-  if (!dummyHashes.has(cost)) dummyHashes.set(cost, bcrypt.hash(crypto.randomBytes(24).toString("hex"), cost));
+  if (!dummyHashes.has(cost)) dummyHashes.set(cost, passwords.hash(crypto.randomBytes(24).toString("hex"), cost));
   return dummyHashes.get(cost);
 }
 
@@ -58,7 +58,7 @@ export async function checkAdminLogin(email, password, env = process.env) {
   if (!expectedEmail || !stored || currentAdminSessionVersion(env) === null) return "not_configured";
   const emailMatches = String(email || "").trim().toLowerCase() === expectedEmail;
   const candidate = emailMatches ? stored.hash : await dummyHash(stored.cost);
-  const passwordMatches = await bcrypt.compare(String(password || ""), candidate);
+  const passwordMatches = await passwords.compare(String(password || ""), candidate);
   return emailMatches && passwordMatches ? "ok" : "invalid";
 }
 

@@ -1,7 +1,7 @@
 import { adminActorId } from "../models/userIdentity.js";
 import { recordId, isRecordId } from "../models/identifiers.js";
 import { Router } from "express";
-import bcrypt from "bcryptjs";
+import passwords from "../services/passwordHash.js";
 import jwt from "jsonwebtoken";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
@@ -1045,6 +1045,29 @@ router.delete("/technicians/:id", async (req, res) => {
       [technicianId]
     );
 
+    // Every other row that points at this technician, or at one of their trucks or drivers. One left behind makes
+    // the database refuse the whole delete. tests/delete_technician.test.js checks that a new table is not forgotten.
+    const theirTrucks = "(SELECT id FROM technician_fleet_vehicles WHERE technician_id = ?)";
+    const theirDrivers = "(SELECT id FROM technician_team_members WHERE technician_id = ?)";
+    for (const [table, sql] of [
+      ["service_requests", `UPDATE service_requests SET assigned_vehicle_id = NULL, updated_at = updated_at WHERE assigned_vehicle_id IN ${theirTrucks}`],
+      ["service_requests", `UPDATE service_requests SET assigned_employee_id = NULL, updated_at = updated_at WHERE assigned_employee_id IN ${theirDrivers}`],
+      ["technician_team_members", "DELETE FROM technician_team_members WHERE technician_id = ?"], // before the trucks: a driver has a truck
+      ["technician_fleet_vehicles", "DELETE FROM technician_fleet_vehicles WHERE technician_id = ?"],
+      ["technician_service_pricing", "DELETE FROM technician_service_pricing WHERE technician_id = ?"],
+      ["technician_messages", "DELETE FROM technician_messages WHERE technician_id = ?"],
+      ["technician_password_requests", "DELETE FROM technician_password_requests WHERE technician_id = ?"],
+      ["coverage_travel", "DELETE FROM coverage_travel WHERE technician_id = ?"],
+      ["technician_bases", "DELETE FROM technician_bases WHERE technician_id = ?"],
+      ["technician_prospects", "UPDATE technician_prospects SET joined_technician_id = NULL WHERE joined_technician_id = ?"],
+      // Money that came in stays in the books, without the technician.
+      ["account_payment_orders", "UPDATE account_payment_orders SET technician_id = NULL WHERE technician_id = ?"],
+      // A payout and its line in the wallet point at each other's tables; the payouts go first below.
+      ["wallet_transactions", "UPDATE wallet_transactions SET payout_id = NULL WHERE technician_id = ?"],
+    ]) {
+      await executeIfTableExists(conn, hasTable, table, sql, [technicianId]);
+    }
+
     await executeIfTableExists(
       conn,
       hasTable,
@@ -1199,7 +1222,7 @@ router.post("/users", async (req, res) => {
     if (existing.length > 0) {
       return res.status(409).json({ error: "A user with this email already exists." });
     }
-    const password_hash = await bcrypt.hash(password, 10);
+    const password_hash = await passwords.hash(password, 10);
     const pool = await db.getPool();
     const [insertResult] = await pool.execute(
       "INSERT INTO users (full_name, email, password_hash, status) VALUES (?, ?, ?, 'approved')",
@@ -1250,7 +1273,7 @@ router.put("/users/:id", async (req, res) => {
     if (badPassword) return res.status(400).json({ error: badPassword });
 
     if (password) {
-      const password_hash = await bcrypt.hash(password, 10);
+      const password_hash = await passwords.hash(password, 10);
       await pool.execute(
         "UPDATE users SET full_name = ?, password_hash = ?, auth_version = auth_version + 1 WHERE id = ?",
         [trimmedName, password_hash, id]

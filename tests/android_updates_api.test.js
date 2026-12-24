@@ -32,3 +32,18 @@ test('activated website status fails closed when release discovery is unavailabl
  try{await withApi({getRelease:async()=>({state:'unavailable'})},async url=>{const r=await fetch(url.replace('/update','/status'));assert.equal(r.status,503);assert.equal((await r.json()).available,false);});}
  finally{if(prior===undefined)delete process.env.ANDROID_RELEASE_DOWNLOADS_ENABLED;else process.env.ANDROID_RELEASE_DOWNLOADS_ENABLED=prior;}
 });
+// T-83: the public status answered with the server's own folder names.
+test('the website status never names a folder of the server, with or without an app file',async()=>{
+ const {default:router}=await import('../routes/public.js');
+ const quiet=['info','warn'].map(level=>{const original=console[level];console[level]=()=>{};return ()=>{console[level]=original;};});
+ const app=express();app.use('/api/public',router);const server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));
+ try{
+  for(const path of ['status','download']){
+   const response=await fetch(`http://127.0.0.1:${server.address().port}/api/public/android-app/${path}`);
+   if(!response.headers.get('content-type')?.includes('json')){await response.body.cancel();continue;}
+   const text=await response.text();
+   assert.doesNotMatch(text,/apkPath|releaseDir|resqnowbackend|public\/downloads|:\\\\/i,text);
+   if(path==='status')assert.equal(typeof JSON.parse(text).available,'boolean');
+  }
+ }finally{quiet.forEach(restore=>restore());await new Promise(resolve=>server.close(resolve));}
+});

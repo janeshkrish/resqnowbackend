@@ -1,3 +1,4 @@
+import { SHOWN_PAYMENT_STATUS } from "../services/shownPaymentStatus.js";
 import { Router } from "express";
 import { getPool } from "../db.js";
 import { requireAdminExtendedAccess } from "../middleware/adminExtendedAccess.js";
@@ -63,12 +64,7 @@ router.get("/finance/transaction-audit-list", async (req, res) => {
     const values = [];
     if (statusFilter) {
       whereClauses.push(`LOWER(COALESCE(
-        CASE
-          WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-          WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-          WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-          ELSE p.status
-        END,
+        ${SHOWN_PAYMENT_STATUS},
         ''
       )) = ?`);
       values.push(statusFilter);
@@ -86,12 +82,7 @@ router.get("/finance/transaction-audit-list", async (req, res) => {
          p.service_request_id,
          p.user_id,
          p.payment_method,
-         CASE
-           WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-           ELSE p.status
-         END AS status,
+         ${SHOWN_PAYMENT_STATUS} AS status,
          p.amount,
          p.platform_fee,
          p.technician_amount,
@@ -147,12 +138,7 @@ router.get("/finance/flagged-payments", async (req, res) => {
          p.service_request_id,
          p.user_id,
          p.payment_method,
-         CASE
-           WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-           ELSE p.status
-         END AS status,
+         ${SHOWN_PAYMENT_STATUS} AS status,
          p.amount,
          p.platform_fee,
          p.technician_amount,
@@ -210,12 +196,7 @@ router.get("/finance/export-payments-csv", async (req, res) => {
          p.service_request_id,
          p.user_id,
          p.payment_method,
-         CASE
-           WHEN LOWER(COALESCE(sr.status, '')) = 'cancelled' THEN 'cancelled'
-           WHEN LOWER(COALESCE(p.status, '')) IN ('refunded', 'duplicate') THEN p.status
-           WHEN LOWER(COALESCE(sr.status, '')) IN ('completed', 'paid', 'closed') THEN 'completed'
-           ELSE p.status
-         END AS status,
+         ${SHOWN_PAYMENT_STATUS} AS status,
          p.amount,
          p.platform_fee,
          p.technician_amount,

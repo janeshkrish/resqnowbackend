@@ -1,5 +1,20 @@
 import * as db from "../db.js";
 
+// Two services with one name (or one short name, made from it) would be the same service to customers and technicians.
+const SERVICE_EXISTS = "This service already exists.";
+const isDuplicate = (err) => err?.code === "ER_DUP_ENTRY" || err?.errno === 1062;
+const cleanName = (value) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");
+const serviceNameProblem = (name) => (!name ? "Enter the service name." : name.length > 100 ? "Keep the service name under 100 letters." : null);
+const slugOf = (name) => name.toLowerCase().replace(/ /g, "_");
+
+async function serviceNameTaken(pool, name, slug, exceptId = null) {
+    const [rows] = await pool.query(
+        "SELECT id FROM service_master WHERE LOWER(TRIM(service_name)) = LOWER(?) OR service_slug = ?",
+        [name, slug]
+    );
+    return rows.some((row) => String(row.id) !== String(exceptId));
+}
+
 // --- Services ---
 export const getServices = async (req, res) => {
     try {
@@ -14,15 +29,21 @@ export const getServices = async (req, res) => {
 
 export const createService = async (req, res) => {
     try {
-        const { service_name, description, icon, active } = req.body;
-        const service_slug = service_name.toLowerCase().replace(/ /g, '_');
+        const { description, icon, active } = req.body || {};
+        const service_name = cleanName(req.body?.service_name);
+        const problem = serviceNameProblem(service_name);
+        if (problem) return res.status(400).json({ error: problem });
+        const service_slug = slugOf(service_name);
         const pool = await db.getPool();
+        if (await serviceNameTaken(pool, service_name, service_slug)) return res.status(409).json({ error: SERVICE_EXISTS });
         const [result] = await pool.execute(
             "INSERT INTO service_master (service_name, service_slug, description, icon, active) VALUES (?, ?, ?, ?, ?)",
             [service_name, service_slug, description || null, icon || null, active !== undefined ? active : true]
         );
         res.json({ id: result.insertId, service_name, service_slug, description, icon, active });
     } catch (err) {
+        // Two admins (or two taps) at the same moment: the database kept one.
+        if (isDuplicate(err)) return res.status(409).json({ error: SERVICE_EXISTS });
         console.error("[createService]", err);
         res.status(500).json({ error: "Internal server error" });
     }
@@ -31,8 +52,12 @@ export const createService = async (req, res) => {
 export const updateService = async (req, res) => {
     try {
         const id = req.params.id;
-        const { service_name, description, icon, active } = req.body;
+        const { description, icon, active } = req.body || {};
+        const service_name = cleanName(req.body?.service_name);
+        const problem = serviceNameProblem(service_name);
+        if (problem) return res.status(400).json({ error: problem });
         const pool = await db.getPool();
+        if (await serviceNameTaken(pool, service_name, slugOf(service_name), id)) return res.status(409).json({ error: SERVICE_EXISTS });
         await pool.execute(
             "UPDATE service_master SET service_name = ?, description = ?, icon = ?, active = ? WHERE id = ?",
             [service_name, description || null, icon || null, active !== undefined ? active : true, id]
