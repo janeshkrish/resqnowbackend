@@ -1,7 +1,6 @@
 import { Router } from "express";
 import { limiter, personOrAddress } from "../middleware/limiter.js";
 import { calculateFinalPrice } from "../services/pricing.service.js";
-import { getPlatformPricingConfig } from "../services/platformPricing.js";
 import { fetchTechnicianPricingDefinition } from "../services/technicianPricingStore.js";
 import { verifyUser } from "../middleware/auth.js";
 import { buildTowingQuote, normalizeTowingQuoteError } from "../services/towingQuoteService.js";
@@ -44,14 +43,11 @@ router.post("/calculate", async (req, res) => {
       return res.status(400).json({ error: "time_of_day is required." });
     }
 
-    const [pricingConfig, pricingDefinition] = await Promise.all([
-      getPlatformPricingConfig(),
-      fetchTechnicianPricingDefinition({
-        technicianId,
-        serviceType,
-        vehicleType,
-      }),
-    ]);
+    const pricingDefinition = await fetchTechnicianPricingDefinition({
+      technicianId,
+      serviceType,
+      vehicleType,
+    });
 
     if (!pricingDefinition?.technician_pricing) {
       return res.status(404).json({ error: "Technician pricing not found for the requested service." });
@@ -64,11 +60,6 @@ router.post("/calculate", async (req, res) => {
         technician_pricing: pricingDefinition.technician_pricing,
         distance_km: distanceKm,
         time_of_day: timeOfDay,
-      },
-      {
-        platform_fee_percent: pricingConfig.platform_fee_percent,
-        payment_fee_percent: pricingConfig.payment_fee_percent,
-        customer_price_rounding_increment: pricingConfig.customer_price_rounding_increment,
       }
     );
 

@@ -19,6 +19,13 @@ test("the advertised price is the bill for the same technician, paid online", as
   assert.equal(shown.startingPrice, 662);
 });
 
+test("the price calculator names the same total as the bill, with the fixed online fee", async () => {
+  const { calculateFinalPrice } = await import("../services/pricing.service.js");
+  const price = calculateFinalPrice({ service_type: "battery", vehicle_type: "car", time_of_day: "2026-12-24T12:00:00+05:30",
+    technician_pricing: { service_charge: 600, visit_charge: 0 } });
+  assert.deepEqual([price.subtotal, price.platform_fee, price.payment_fee, price.final_price], [600, 60, 2, 662]);
+});
+
 test("starting price is the cheapest technician's rate plus checkout fees", () => {
   const technicians = [{ id: 1 }, { id: 2 }, { id: 3, service_costs: JSON.stringify([{ service_domain: "towing", price_4w: 1500 }]) }, { id: 4 }];
   const serviceRows = [

@@ -438,3 +438,10 @@ for (const [refusal, code, says] of [
     assert.equal(state.payments.length, 0, "no pending payment is saved for an order that doesn't exist");
   });
 }
+
+test("the app's price settings name the fixed online fee the bill charges, not a percentage", async () => {
+  const res = response();
+  await handler("/config")({}, res);
+  assert.equal(res.body.payment_fee, 2);
+  assert.equal(res.body.payment_fee_percent, 0);
+});
