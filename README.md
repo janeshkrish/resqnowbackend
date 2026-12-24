@@ -155,7 +155,9 @@ Update `.env` with local, staging, or production values before starting the serv
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DISPATCH_WORKER_EMBEDDED` | `true` | Run dispatch worker inside web process. Set `false` when using a separate worker service. |
+| `DISPATCH_WORKER_MODE` | `process` | Where matching runs: `process` (a process of its own, which the API starts and watches), `inline` (inside the API; the default when `NODE_ENV=test`) or `off`. |
+| `DISPATCH_WORKER_EMBEDDED` | `true` | Set `false` on the API when a separate worker service runs the matching (same as mode `off`). |
+| `DISPATCH_WORKER_DB_POOL_SIZE` | `10` | Database connections of the worker process, on top of the API's own `DB_POOL_SIZE`. |
 | `DISPATCH_WORKER_CONCURRENCY` | `16` | Dispatch queue worker concurrency. |
 | `DISPATCH_OFFER_TIMEOUT_MS` | `25000` | How long technicians have to accept an offer. All eligible technicians get it at once; when nobody accepts, the search goes on. |
 | `DISPATCH_BROADCAST_LIMIT` | `25` | How many eligible technicians, nearest first, get one round of offers at once. |
@@ -293,17 +295,16 @@ By default, the server listens on:
 
 Use `PORT` to override.
 
-Run the dispatch worker separately:
+`npm start` also starts the dispatch worker (technician matching) as a process of its own, so nothing else is needed. If that process stops, the API starts it again; if it cannot start, the API does the matching itself.
 
-```bash
-npm run worker:dispatch
-```
+To give matching a service of its own on Railway:
 
-When using a separate worker process, set this on the web service:
-
-```env
-DISPATCH_WORKER_EMBEDDED=false
-```
+1. In the Railway project, add a new service from the same GitHub repository.
+2. Settings > Start Command: `node workers/dispatchWorker.js`. Leave the healthcheck path empty.
+3. Variables: the same as the API service (shared variables, references, or copy them with the Raw Editor).
+4. Leave it without a public domain; it only talks to MySQL and Redis.
+5. When its log says `[Dispatch Worker] Running`, set `DISPATCH_WORKER_EMBEDDED=false` on the API service.
+6. To go back, first remove that variable from the API service, then delete the worker service.
 
 ## Available Scripts
 

@@ -93,11 +93,10 @@ import {
 } from "./services/operationsCommandCenterService.js";
 import {
   dispatchReadiness,
-  recoverRecentPendingDispatchJobs,
   startBookingDispatchRecovery,
-  startDispatchQueueWorker,
   stopDispatchQueueWorker,
 } from "./services/dispatchQueueService.js";
+import { createDispatchWorkerProcess, dispatchWorkerMode, startInlineDispatchWorker } from "./services/dispatchWorkerProcess.js";
 import {
   startTechnicianActivityMonitor,
   stopTechnicianActivityMonitor,
@@ -107,10 +106,9 @@ import { startFuelPriceSync, stopFuelPriceSync } from "./services/fuelPriceServi
 const PORT = Number(process.env.PORT || 5000);
 const HOST = "0.0.0.0";
 
-function shouldRunEmbeddedDispatchWorker() {
-  const raw = String(process.env.DISPATCH_WORKER_EMBEDDED || "true").trim().toLowerCase();
-  return !["0", "false", "no", "off"].includes(raw);
-}
+// Where matching runs: in its own process, inside this one, or in a separate service (LOAD-019).
+const workerMode = dispatchWorkerMode();
+const dispatchWorkerProcess = createDispatchWorkerProcess();
 
 const dbState = {
   ready: false,
@@ -364,7 +362,7 @@ function createApp() {
     checks: {
       database: async () => { await (await getPool()).query("SELECT 1"); },
       redis: async () => { await getLiveTrackingRuntime().ping(); },
-      dispatch: () => dispatchReadiness({ expectWorker: shouldRunEmbeddedDispatchWorker() }),
+      dispatch: () => dispatchReadiness({ expectWorker: workerMode !== "off" }),
     },
   });
 
@@ -448,6 +446,8 @@ async function shutdown(signal) {
     process.exit(1);
   }, 10000);
   forceExitTimer.unref();
+  // At once, not after the last connection closes: the worker process needs time to finish its bookings.
+  const workerStopped = dispatchWorkerProcess.stop();
 
   httpServer.close(async (err) => {
     if (err) {
@@ -456,6 +456,7 @@ async function shutdown(signal) {
     stopTechnicianActivityMonitor();
     stopFuelPriceSync();
     stopOperationsCommandCenterMonitor();
+    await workerStopped;
     await stopDispatchQueueWorker();
     await closeLiveTrackingRuntime();
     await closePool();
@@ -493,15 +494,13 @@ async function startServer() {
       dbState.lastError = null;
       dbState.lastCheckedAt = new Date().toISOString();
 
-      if (shouldRunEmbeddedDispatchWorker()) {
-        const dispatchWorkerStarted = await startDispatchQueueWorker();
-        if (!dispatchWorkerStarted) {
-          throw new Error("Dispatch queue worker failed to start.");
-        }
-        const recovery = await recoverRecentPendingDispatchJobs();
-        console.log("[Dispatch Queue] Startup recovery:", recovery);
+      if (workerMode === "process") {
+        // Not waited for. /ready answers 503 until it runs, and new bookings wait for it in the queue.
+        dispatchWorkerProcess.start();
+      } else if (workerMode === "inline") {
+        if (!(await startInlineDispatchWorker())) throw new Error("Dispatch queue worker failed to start.");
       } else {
-        console.log("[Dispatch Queue] Embedded worker disabled (DISPATCH_WORKER_EMBEDDED=false).");
+        console.log("[Dispatch Queue] No worker here (DISPATCH_WORKER_EMBEDDED=false): a separate service must run it.");
       }
       startOperationsCommandCenterMonitor();
       bookingRecoveryTimer = startBookingDispatchRecovery();
