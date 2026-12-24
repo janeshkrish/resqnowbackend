@@ -59,6 +59,7 @@ import { notificationService } from "./services/notificationService.js";
 import { enableRequestEvents } from "./services/requestEvents.js";
 import { trafficEtaReadiness } from "./services/trafficEtaService.js";
 import { razorpayReadiness, startRazorpayCredentialCheck } from "./services/razorpayGateway.js";
+import { getFileBucket } from "./services/fileStorage.js";
 import {
   closeLiveTrackingRuntime,
   getLiveTrackingRuntime,
@@ -388,6 +389,8 @@ function createApp() {
       // Which Razorpay keys are in use (live or test) and whether Razorpay accepts them. Never the keys.
       // Informational: online payment being down does not take the server out of service.
       payments: razorpayReadiness(),
+      // Where new uploads go.
+      files: getFileBucket() ? "bucket" : "database",
     };
     res.set("Cache-Control", "no-store");
     return res.status(live.ok ? 200 : 503).json(payload);

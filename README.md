@@ -186,6 +186,9 @@ Update `.env` with local, staging, or production values before starting the serv
 | `DB_QUEUE_LIMIT` | `1000` | Requests that may wait for a database connection. Beyond this the API answers 503 with `Retry-After`. |
 | `DB_WAIT_MS` | `10000` | How long one request waits for a database connection before it is answered with 503. |
 | `LOCATION_HISTORY_DAYS` | `90` | Technician position points older than this are deleted (at least 30 days). `0` keeps them all. |
+| `FILE_STORAGE_BUCKET`, `FILE_STORAGE_ENDPOINT`, `FILE_STORAGE_ACCESS_KEY_ID`, `FILE_STORAGE_SECRET_ACCESS_KEY` | unset | The private S3-compatible bucket for uploaded files. All four are needed; without them files are stored in the database. When all four are empty, Railway's own names (`BUCKET`, `ENDPOINT`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `REGION`) are used if they are there. |
+| `FILE_STORAGE_REGION` | `auto` | The bucket's region. |
+| `FILE_STORAGE_PATH_STYLE` | `false` | `true` for an older bucket whose name goes in the path instead of in the host name. |
 | `PRICING_CONFIG_CACHE_TTL_MS` | `30000` | Pricing config cache TTL. |
 | `OTP_TTL_MINUTES` | `5` | OTP expiry. |
 | `OTP_DEBUG_ROUTE_ENABLED` | `false` | Enables debug OTP route. Keep disabled in production. |
@@ -210,6 +213,15 @@ Update `.env` with local, staging, or production values before starting the serv
 | `VOICE_TTS_VOICE_TA` / `VOICE_TTS_VOICE_EN` | `rohan` (Sarvam) / `ta-IN-Chirp3-HD-Charon`, `en-IN-Chirp3-HD-Charon` (Google) | The voice for Tamil and Tanglish lines, and for English ones. |
 | `VOICE_TTS_PACE` | `1` | Speaking speed, 0.8 to 1.2. |
 | `VOICE_TTS_TIMEOUT_MS` | `6000` | After this the app uses the phone's own voice for that line. |
+
+### Keeping Uploaded Files in a Railway Bucket
+
+1. In the Railway project choose **Create > Bucket** and a region close to the API service.
+2. Open the API service's **Variables** and add these as reference variables (use your bucket's name instead of `Bucket`): `FILE_STORAGE_BUCKET=${{Bucket.BUCKET}}`, `FILE_STORAGE_ENDPOINT=${{Bucket.ENDPOINT}}`, `FILE_STORAGE_REGION=${{Bucket.REGION}}`, `FILE_STORAGE_ACCESS_KEY_ID=${{Bucket.ACCESS_KEY_ID}}`, `FILE_STORAGE_SECRET_ACCESS_KEY=${{Bucket.SECRET_ACCESS_KEY}}`.
+3. Deploy, then open `/ready`: it must say `"files":"bucket"`.
+4. Upload a photo in the app and open it. If the log says `The bucket did not take a file`, the photo is safe in the database; check the five variables.
+5. Optional: move the files that are still in the database. In the service's shell (`railway ssh`), `npm run files:move` counts them and `npm run files:move -- --apply` moves them. It may be stopped and started again.
+6. Keep the bucket and its variables from then on: the files in it are nowhere else.
 
 ## API Configuration
 
@@ -288,6 +300,7 @@ DISPATCH_WORKER_EMBEDDED=false
 | `npm run build` | Run syntax/build validation through `scripts/build-check.mjs`. |
 | `npm run worker:dispatch` | Start the BullMQ dispatch worker. |
 | `npm run email:test` | Run email smoke test. |
+| `npm run files:move` | Count the uploaded files still in the database; with `-- --apply`, move them to the bucket. |
 | `npm run test:technician-pricing` | Run technician pricing tests. |
 | `npm run test:towing-phase2` | Run towing workflow tests. |
 
