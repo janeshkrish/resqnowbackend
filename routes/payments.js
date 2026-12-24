@@ -23,6 +23,7 @@ import { releaseTechnicianAvailability } from "../services/technicianStateServic
 import { buildMarketplacePricingSnapshot, findReusablePendingOrder } from "../services/marketplacePaymentService.js";
 import { creditTechnicianWalletForPayment } from "../services/marketplaceWalletService.js";
 import {
+    SERVICE_REQUEST_RAZORPAY_FEE,
     computeServiceRequestPaymentAmounts,
     buildServiceRequestPaymentDetails,
     resolveServiceRequestBillingBase,
@@ -1122,7 +1123,8 @@ router.get("/config", async (_req, res) => {
         res.json({
             currency: pricingConfig.currency,
             platform_fee_percent: pricingConfig.platform_fee_percent,
-            payment_fee_percent: pricingConfig.payment_fee_percent,
+            payment_fee: SERVICE_REQUEST_RAZORPAY_FEE,
+            payment_fee_percent: 0, // for apps from before the fixed fee
             welcome_coupon_code: pricingConfig.welcome_coupon_code,
             welcome_coupon_discount_percent: pricingConfig.welcome_coupon_discount_percent,
             welcome_coupon_max_uses_per_user: pricingConfig.welcome_coupon_max_uses_per_user,
