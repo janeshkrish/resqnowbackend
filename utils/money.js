@@ -111,11 +111,6 @@ export function parseDistanceToHundredths(value) {
   return parseDecimalToScaledInteger(value, 2);
 }
 
-export function parseFractionToBasisPoints(value) {
-  const scaled = parseDecimalToScaledInteger(value, 6);
-  return divideAndRoundHalfUp(scaled * 10000n, 1000000n);
-}
-
 export function parsePercentToBasisPoints(value) {
   return parseDecimalToScaledInteger(value, 2);
 }
@@ -140,16 +135,6 @@ export function divideAndRoundHalfUp(numerator, denominator) {
 
 export function applyBasisPoints(amount, basisPoints) {
   return divideAndRoundHalfUp(BigInt(amount) * BigInt(basisPoints), 10000n);
-}
-
-export function roundPaiseToNearestRupeeIncrement(amountPaise, incrementRupees = 5) {
-  const increment = BigInt(incrementRupees);
-  if (increment <= BIGINT_ZERO) {
-    throw new Error("Rounding increment must be greater than zero.");
-  }
-
-  const stepPaise = increment * 100n;
-  return divideAndRoundHalfUp(BigInt(amountPaise), stepPaise) * stepPaise;
 }
 
 export function paiseToNumber(value) {

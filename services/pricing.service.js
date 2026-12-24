@@ -1,11 +1,8 @@
 import {
-  applyBasisPoints,
   paiseToNumber,
   parseDistanceToHundredths,
-  parseFractionToBasisPoints,
   parseMoneyToPaise,
   parsePercentToBasisPoints,
-  roundPaiseToNearestRupeeIncrement,
 } from "../utils/money.js";
 import {
   calculateNightChargePaise,
@@ -14,12 +11,7 @@ import {
   isNightPricingTime,
 } from "../utils/pricingRules.js";
 import { normalizePricingServiceType, normalizePricingVehicleType } from "../models/technicianPricing.js";
-
-const DEFAULT_PRICING_CONFIG = Object.freeze({
-  platform_fee_percent: 0.10,
-  payment_fee_percent: 0.02,
-  customer_price_rounding_increment: 5,
-});
+import { computeServiceRequestPaymentAmounts } from "./serviceRequestPaymentService.js";
 
 const isPlainObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 
@@ -43,36 +35,6 @@ function parseNonNegativeBigInt(fieldName, value, parser, { required = true } = 
   }
 
   return parsed;
-}
-
-function normalizePricingConfig(config = DEFAULT_PRICING_CONFIG) {
-  const platformFeeBasisPoints = parseNonNegativeBigInt(
-    "platform_fee_percent",
-    config.platform_fee_percent ?? DEFAULT_PRICING_CONFIG.platform_fee_percent,
-    parseFractionToBasisPoints
-  );
-  const paymentFeeBasisPoints = parseNonNegativeBigInt(
-    "payment_fee_percent",
-    config.payment_fee_percent ?? DEFAULT_PRICING_CONFIG.payment_fee_percent,
-    parseFractionToBasisPoints
-  );
-
-  const roundingIncrement = Number.parseInt(
-    String(
-      config.customer_price_rounding_increment ?? DEFAULT_PRICING_CONFIG.customer_price_rounding_increment
-    ),
-    10
-  );
-
-  if (!Number.isInteger(roundingIncrement) || ![5, 10].includes(roundingIncrement)) {
-    throw new Error("customer_price_rounding_increment must be either 5 or 10.");
-  }
-
-  return {
-    platformFeeBasisPoints,
-    paymentFeeBasisPoints,
-    roundingIncrement,
-  };
 }
 
 function resolveNightChargePaise(technicianPricing, subtotalPaise, isNight) {
@@ -118,7 +80,8 @@ function resolveNightChargePaise(technicianPricing, subtotalPaise, isNight) {
   throw new Error("night_type must be either 'flat' or 'percentage'.");
 }
 
-export function calculateFinalPrice(input, pricingConfig = DEFAULT_PRICING_CONFIG) {
+// The fees and the total are those of the bill for a job paid online.
+export function calculateFinalPrice(input) {
   if (!isPlainObject(input)) {
     throw new Error("Pricing input is required.");
   }
@@ -137,7 +100,6 @@ export function calculateFinalPrice(input, pricingConfig = DEFAULT_PRICING_CONFI
     throw new Error("technician_pricing is required.");
   }
 
-  const feeConfig = normalizePricingConfig(pricingConfig);
   const isNight = isNightPricingTime(input.time_of_day);
   const providedDistanceHundredths = input.distance_km == null || input.distance_km === ""
     ? null
@@ -199,12 +161,7 @@ export function calculateFinalPrice(input, pricingConfig = DEFAULT_PRICING_CONFI
   extraChargesPaise += nightChargePaise;
 
   const subtotalPaise = basePricePaise + extraChargesPaise;
-  const platformFeePaise = applyBasisPoints(subtotalPaise, feeConfig.platformFeeBasisPoints);
-  const paymentFeePaise = applyBasisPoints(subtotalPaise, feeConfig.paymentFeeBasisPoints);
-  const finalPricePaise = roundPaiseToNearestRupeeIncrement(
-    subtotalPaise + platformFeePaise + paymentFeePaise,
-    feeConfig.roundingIncrement
-  );
+  const bill = computeServiceRequestPaymentAmounts(paiseToNumber(subtotalPaise), { paymentMode: "upi" });
 
   return Object.freeze({
     base_price: paiseToNumber(basePricePaise),
@@ -212,8 +169,8 @@ export function calculateFinalPrice(input, pricingConfig = DEFAULT_PRICING_CONFI
     night_charge: paiseToNumber(nightChargePaise),
     extra_charges: paiseToNumber(extraChargesPaise),
     subtotal: paiseToNumber(subtotalPaise),
-    platform_fee: paiseToNumber(platformFeePaise),
-    payment_fee: paiseToNumber(paymentFeePaise),
-    final_price: paiseToNumber(finalPricePaise),
+    platform_fee: bill.platformFee,
+    payment_fee: bill.paymentFee,
+    final_price: bill.finalAmount,
   });
 }

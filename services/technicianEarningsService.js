@@ -110,11 +110,6 @@ async function estimateTowingEarning({ request, technicianId, connection }) {
       technician_pricing: pricingDefinition.technician_pricing,
       distance_km: distanceKm,
       time_of_day: toIsoTimestamp(request.scheduled_time || request.created_at),
-    },
-    {
-      platform_fee_percent: pricingConfig.platform_fee_percent,
-      payment_fee_percent: pricingConfig.payment_fee_percent,
-      customer_price_rounding_increment: pricingConfig.customer_price_rounding_increment,
     }
   );
 

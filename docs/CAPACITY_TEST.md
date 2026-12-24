@@ -81,9 +81,24 @@ All numbers are in `output/quality/capacity-….json`.
 Railway: **Settings** > **Environments** > `capacity-test` > delete. TiDB Cloud: delete the test cluster. Delete
 `output/quality/capacity-accounts.json`. Check twice that you are not in `production`.
 
-## If the number is too low
+## Results
 
-**An estimate from a local test (24 December 2026), not the number of the live system.** One server on one processor core,
+**On Railway (24 December 2026): about 1,800 people at once, with 54 bookings a minute.** A copy of the server in a separate,
+empty project (US West, one server), with 5,000 technicians, 20,000 customers and 10,000 old bookings:
+
+| People at once | 95 of 100 answers within | Bookings within | Live messages within | Errors | Good |
+| --- | --- | --- | --- | --- | --- |
+| 400 | 0.13 s | 0.10 s | 0.11 s | 0% | yes |
+| 800 | 0.18 s | 0.21 s | 0.16 s | 0% | yes |
+| 1,200 | 0.18 s | 0.17 s | 0.17 s | 0% | yes |
+| 1,600 | 0.48 s | 0.76 s | 0.79 s | 0% | yes |
+| 1,800 (twice) | 0.36 to 0.80 s | 0.71 to 1.93 s | 0.44 to 0.83 s | 0% | yes |
+| 2,000 | 15 s | 9.8 s | 0.90 s | 7.6% | no |
+
+The copy had a MySQL database next to the server, not TiDB Cloud. The live system may reach less, because each question to
+its database travels further. For the exact number, use a TiDB test cluster as in step 1.
+
+**On one computer (24 December 2026), an estimate:** One server on one processor core,
 with 5,000 technicians, 20,000 customers and 10,000 old bookings, matching in its own process:
 
 | People at once | 95 of 100 answers within | Bookings within | Live messages within | Errors | Processor (API) | Memory (API) |
@@ -95,6 +110,8 @@ with 5,000 technicians, 20,000 customers and 10,000 old bookings, matching in it
 It stayed good up to 1,600 people, the most that was tried step by step; two cores gave the same. When all 1,600 opened the
 app within 12 seconds, nobody was refused, but the first answers took up to 9 seconds. The live system will reach less: there
 the database is on another computer and each question to it (about 1,000 a second at 1,600 people) takes longer.
+
+## If the number is too low
 
 What to change, in this order:
 

@@ -429,11 +429,6 @@ export async function buildTowingQuote(input = {}) {
       time_of_day: coercePricingTimestamp(
         input.timeOfDay ?? input.time_of_day ?? input.scheduledTime ?? input.scheduled_time
       ),
-    },
-    {
-      platform_fee_percent: pricingConfig.platform_fee_percent,
-      payment_fee_percent: pricingConfig.payment_fee_percent,
-      customer_price_rounding_increment: pricingConfig.customer_price_rounding_increment,
     }
   );
 
