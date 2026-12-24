@@ -8,10 +8,12 @@ import {
   createPayoutRecord,
   ensureTechnicianWallet,
   findPayoutByIdempotencyKey,
+  getShareTakenBackForUpdate,
   getWalletCreditByPaymentIdForUpdate,
   listEligibleWallets,
   listTechnicianWalletBalances,
   listOpenWalletCreditsForUpdate,
+  listPayoutsOfPayment,
   updatePaymentLedgerSnapshot,
   withTransaction,
 } from "../repositories/marketplaceRepository.js";
@@ -63,6 +65,28 @@ function mapWalletBalanceRow(row) {
   };
 }
 
+/** A payout that may not be recorded. The message is for the admin; nothing was saved. */
+function refuse(message, code) {
+  return Object.assign(new Error(message), { statusCode: 409, code });
+}
+
+const sameReference = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+
+/**
+ * This share was paid out before. The same bank reference again is a repeated click and is fine; another
+ * one means money may have been sent twice, so say so instead of answering "paid".
+ */
+async function alreadySettled(conn, paymentId, externalReference, payoutId = null) {
+  if (externalReference) {
+    const payouts = await listPayoutsOfPayment(conn, paymentId);
+    if (payouts.length && !payouts.some((payout) => sameReference(payout.external_reference, externalReference))) {
+      const reference = payouts[0].external_reference;
+      throw refuse(`This payment was already paid to the technician${reference ? ` (UTR ${reference})` : ""}. Nothing new was saved. If you just sent the money again, ask the technician to return it.`, "ALREADY_PAID_OUT");
+    }
+  }
+  return { success: true, alreadyCompleted: true, paymentId, payoutId };
+}
+
 export async function settlePaymentToTechnician({
   paymentId,
   adminId,
@@ -81,13 +105,7 @@ export async function settlePaymentToTechnician({
     });
     const existingPayout = await findPayoutByIdempotencyKey(conn, resolvedIdempotencyKey);
     if (existingPayout) {
-      return {
-        success: true,
-        alreadyCompleted: true,
-        paymentId,
-        payoutId: recordId(existingPayout.id),
-        idempotencyReused: true,
-      };
+      return { ...(await alreadySettled(conn, paymentId, externalReference, recordId(existingPayout.id))), idempotencyReused: true };
     }
 
     const [paymentRows] = await conn.query(
@@ -112,14 +130,7 @@ export async function settlePaymentToTechnician({
 
     const paymentRow = paymentRows[0];
     const payoutStatus = String(paymentRow.payment_to_technician_status || "").trim().toLowerCase();
-    if (payoutStatus === PAYMENT_TO_TECHNICIAN_STATUS.completed) {
-      return {
-        success: true,
-        alreadyCompleted: true,
-        paymentId,
-        payoutId: null,
-      };
-    }
+    if (payoutStatus === PAYMENT_TO_TECHNICIAN_STATUS.completed) return alreadySettled(conn, paymentId, externalReference);
 
     if (!paymentRow.technician_id) {
       throw new Error("No technician is assigned to this transaction.");
@@ -139,25 +150,28 @@ export async function settlePaymentToTechnician({
 
     const walletCredit = await getWalletCreditByPaymentIdForUpdate(conn, paymentId);
     if (!walletCredit) {
-      throw new Error("Wallet credit entry not found for this payment.");
+      throw refuse("There is nothing to pay for this payment: it was never completed, or the technician's wallet has no money from it.", "NOTHING_TO_PAY");
     }
 
-    const remainingAmount = roundMoney(subtractMoney(walletCredit.amount, walletCredit.allocated_amount || 0));
+    // A part refund took its part of the share back out of the wallet, so that part is not paid.
+    const share = subtractMoney(walletCredit.amount, await getShareTakenBackForUpdate(conn, paymentId));
+    const remainingAmount = roundMoney(subtractMoney(share, walletCredit.allocated_amount || 0));
     if (remainingAmount <= 0) {
+      if (!Number(walletCredit.allocated_amount)) throw refuse("There is nothing to pay for this payment: the technician's share was refunded.", "NOTHING_TO_PAY");
       await updatePaymentLedgerSnapshot(conn, paymentId, {
         paymentToTechnicianStatus: PAYMENT_TO_TECHNICIAN_STATUS.completed,
       });
-      return {
-        success: true,
-        alreadyCompleted: true,
-        paymentId,
-        payoutId: null,
-      };
+      // Usually it went out in a withdrawal.
+      return alreadySettled(conn, paymentId, externalReference);
     }
 
     const wallet = await ensureTechnicianWallet(conn, paymentRow.technician_id, paymentRow.currency || "INR");
     if (!wallet) {
       throw new Error("Technician wallet cannot be created because the technician no longer exists.");
+    }
+    const available = roundMoney(wallet.withdrawable_balance || 0);
+    if (available < remainingAmount) {
+      throw refuse(`Only ₹${available.toLocaleString("en-IN")} of this technician's wallet is free. The rest is in a withdrawal request or was paid already. Look under Requests first.`, "MONEY_ALREADY_REQUESTED");
     }
     const payoutId = await createPayoutRecord(conn, {
       payoutReference: nextPayoutReference(),

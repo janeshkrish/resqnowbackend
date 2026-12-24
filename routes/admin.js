@@ -23,6 +23,7 @@ import { normalizeTechnicianServiceConfiguration } from "../services/adminTechni
 import { runDispatchMatrixAudit } from "../services/dispatchMatrixAudit.js";
 import { FuelPriceError, getFuelPriceService } from "../services/fuelPriceService.js";
 import { removeFromBucket, takeAccountFiles } from "../services/accountFiles.js";
+import { indianMobile } from "../utils/phone.js";
 import * as adminServicesController from "../controllers/adminServicesController.js";
 import { getDashboard, getAdminAuditLogs } from "../controllers/adminController.js";
 import {
@@ -1221,15 +1222,27 @@ router.post("/users", async (req, res) => {
     }
     const badPassword = passwordProblem(password);
     if (badPassword) return res.status(400).json({ error: badPassword });
+    // Admin pages from before the phone field send none, so only a number that was typed is checked.
+    const typedPhone = req.body.phone == null ? "" : String(req.body.phone).trim();
+    const phone = indianMobile(typedPhone);
+    if (typedPhone && !phone) return res.status(400).json({ code: "invalid_phone", field: "phone", error: "Enter a valid 10-digit mobile number." });
     const existing = await db.query("SELECT id FROM users WHERE email = ? LIMIT 1", [normalizedEmail]);
     if (existing.length > 0) {
       return res.status(409).json({ error: "A user with this email already exists." });
     }
+    if (phone) {
+      // The account page saves ten digits; a phone log-in saves +91 and is the only one that is checked by SMS.
+      const [sameNumber] = await db.query(
+        "SELECT id FROM users WHERE (phone_e164 = ? OR phone IN (?, ?)) AND COALESCE(status, '') <> 'deleted' AND LOWER(COALESCE(role, 'user')) <> 'admin' LIMIT 1",
+        [`+91${phone}`, phone, `+91${phone}`]
+      );
+      if (sameNumber) return res.status(409).json({ code: "phone_taken", field: "phone", customerId: sameNumber.id, error: "A customer with this mobile number already exists." });
+    }
     const password_hash = await passwords.hash(password, 10);
     const pool = await db.getPool();
     const [insertResult] = await pool.execute(
-      "INSERT INTO users (full_name, email, password_hash, status) VALUES (?, ?, ?, 'approved')",
-      [trimmedName, normalizedEmail, password_hash]
+      "INSERT INTO users (full_name, email, phone, password_hash, status) VALUES (?, ?, ?, ?, 'approved')",
+      [trimmedName, normalizedEmail, phone || null, password_hash]
     );
     const insertId = insertResult.insertId;
     let emailSent = false;
@@ -1245,6 +1258,7 @@ router.post("/users", async (req, res) => {
       id: insertId,
       full_name: trimmedName,
       email: normalizedEmail,
+      phone: phone || null,
       emailSent,
       message: emailSent
         ? "User created. A confirmation email has been sent."

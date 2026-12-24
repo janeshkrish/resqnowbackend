@@ -9,6 +9,7 @@ import { Router } from "express";
 import { socketService } from "../services/socket.js";
 import passwords from "../services/passwordHash.js";
 import { listTechnicianMessages, markTechnicianMessagesRead } from "../services/technicianMessages.js";
+import { listOpenOffers } from "../services/dispatchOfferService.js";
 import { passwordMatches } from "../services/passwordCheck.js";
 import * as db from "../db.js";
 import * as mail from "../services/mailer.js";
@@ -2785,38 +2786,31 @@ router.get("/me/reviews", verifyTechnician, async (req, res) => {
   }
 });
 
+/** The job offers still open for this technician, to show their card again after a refresh or a lost connection. */
+router.get("/me/offers", verifyTechnician, async (req, res) => {
+  try {
+    return res.json({ offers: await listOpenOffers(await db.getPool(), req.technicianId) });
+  } catch (err) {
+    console.error("Fetch open offers error:", err);
+    return res.status(500).json({ error: "Failed to fetch your job offers." });
+  }
+});
+
 router.get("/me/notifications", verifyTechnician, async (req, res) => {
   try {
     const technicianId = req.technicianId;
     const pool = await db.getPool();
-    const [rows] = await pool.query(
-      `
-      SELECT
-        CONCAT('offer-', d.id) AS id,
-        'job_offer' AS type,
-        'New job request' AS title,
-        CONCAT(
-          'Service: ',
-          COALESCE(sr.service_type, 'Roadside assistance'),
-          CASE
-            WHEN COALESCE(sr.address, '') = '' THEN ''
-            ELSE CONCAT(' at ', sr.address)
-          END
-        ) AS message,
-        FALSE AS is_read,
-        COALESCE(d.sent_at, sr.updated_at, sr.created_at) AS created_at
-      FROM dispatch_offers d
-      JOIN service_requests sr ON sr.id = d.service_request_id
-      WHERE d.technician_id = ?
-        AND LOWER(COALESCE(d.status, '')) = 'pending'
-        AND LOWER(COALESCE(sr.status, '')) IN ('pending', 'assigned', 'technician_assigned')
-      ORDER BY COALESCE(d.sent_at, sr.updated_at, sr.created_at) DESC
-      LIMIT 20
-      `,
-      [technicianId]
-    );
+    const offers = (await listOpenOffers(pool, technicianId)).map((offer) => ({
+      id: `offer-${offer.offerId}`,
+      type: "job_offer",
+      title: "New job request",
+      message: `Service: ${offer.serviceType || "Roadside assistance"}${offer.address ? ` at ${offer.address}` : ""}`,
+      is_read: false,
+      created_at: offer.sentAt,
+      request_id: offer.requestId,
+    }));
     // Offers first: they run out. Then what the admins wrote.
-    return res.json([...rows, ...(await listTechnicianMessages(pool, technicianId))]);
+    return res.json([...offers, ...(await listTechnicianMessages(pool, technicianId))]);
   } catch (err) {
     console.error("Fetch notifications error:", err);
     return res.status(500).json({ error: "Failed to fetch notifications." });

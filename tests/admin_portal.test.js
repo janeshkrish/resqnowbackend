@@ -157,6 +157,14 @@ test("All requests: tab counts, arrival against the promise, work time, margin a
   assert.equal(winching.margin, 165);
   assert.equal(winching.priority, "high");
   assert.equal(winching.payment.method, "cash");
+  assert.equal(winching.searchEndedAt, null);
+  const given = fakePool([
+    [/SUM\(1 = 1\) AS n_all/, [{ n_all: "1", n_live: "1" }]],
+    [/FROM service_requests sr/, [{ id: 5510, status: "pending", technician_id: null, service_type: "battery", created_at: today(16), dispatch_exhausted_at: today(16, 4) }]],
+    [/FROM (admin_actions_log|request_timeline)/, []],
+  ]);
+  const [unanswered] = (await listRequests({ pool: given, query: { days: 7 }, now: NOW })).rows;
+  assert.deepEqual([unanswered.phase, unanswered.searchEndedAt], ["finding", new Date(today(16, 4)).toISOString()], "nobody took it: the page can say so (T-54)");
   await listRequests({ pool, query: { payment: "cash", tab: "constructor" }, now: NOW });
   assert.match(pool.seen.at(-2).sql, /'cash'/);
   const high = await listRequests({ pool, query: { priority: "high", tab: "completed", page: 3, limit: 10 }, now: NOW });

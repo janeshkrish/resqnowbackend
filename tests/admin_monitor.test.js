@@ -17,6 +17,7 @@ import {
   getTechnicianReviews,
   maskPhone,
   phaseOf,
+  searchEndedAt,
   stepsOf,
 } from '../services/adminMonitorService.js';
 import { ADMIN_ROOM, SocketService } from '../services/socket.js';
@@ -134,7 +135,7 @@ function liveRoutes() {
     [/WHERE LOWER\(COALESCE\(sr\.status, ''\)\) IN/, [
       { ...base, id: 5502, technician_id: 7, status: 'on-the-way', service_type: 'truck-lockout', location_lat: 11.02, location_lng: 76.95, contact_name: 'Asha Raman', created_at: ago(11), accepted_time: ago(8), sla_deadline: null, technician_name: 'Arun Kumar' },
       { ...base, id: 5499, technician_id: 9, status: 'on-the-way', service_type: 'bike-flat-tire', location_lat: 11.0, location_lng: 76.96, contact_name: 'Priya M', created_at: ago(18), accepted_time: ago(17), sla_deadline: null, technician_name: 'Ravi N' },
-      { ...base, id: 5503, technician_id: null, status: 'pending', service_type: 'car-battery', location_lat: 11.01, location_lng: 76.94, contact_name: 'Deepak V', created_at: ago(6), accepted_time: null, sla_deadline: null, technician_name: null },
+      { ...base, id: 5503, technician_id: null, status: 'pending', service_type: 'car-battery', location_lat: 11.01, location_lng: 76.94, contact_name: 'Deepak V', created_at: ago(6), accepted_time: null, sla_deadline: null, technician_name: null, dispatch_exhausted_at: ago(1) },
     ]],
     [/FROM request_timeline\s+WHERE request_id IN/, [
       { request_id: 5502, event_type: 'accepted', metadata: JSON.stringify({ promisedAt: new Date(NOW + 6 * 60_000).toISOString() }), created_at: ago(8) },
@@ -184,6 +185,7 @@ test('the live list: phase, minutes from the shared ETA, last seen, alerts, offe
   assert.equal(ravi.alerts[0].code, 'movement_stationary');
 
   assert.equal(deepak.phase, 'finding');
+  assert.deepEqual([deepak.search.endedAt, arun.search.endedAt], [ago(1).toISOString(), null]);
   assert.equal(deepak.technician, null);
   assert.equal(deepak.live, null);
   assert.deepEqual({ sent: deepak.search.sent, declined: deepak.search.declined, pending: deepak.search.pending }, { sent: 3, declined: 1, pending: 2 });
@@ -256,6 +258,20 @@ test('the timeline merges recorded events, offers, alerts and stored times, newe
   assert.deepEqual(items.map((i) => i.kind), ['admin_action', 'set_off', 'alert', 'accepted', 'offer', 'created']);
   assert.equal(items.find((i) => i.kind === 'offer').meta.result, 'rejected');
   assert.equal(items.find((i) => i.kind === 'accepted').source, 'stored');
+});
+
+test('the search for a technician has an end, and the history shows it (T-54)', () => {
+  const waiting = { status: 'pending', technician_id: null, dispatch_exhausted_at: ago(3) };
+  assert.equal(searchEndedAt(waiting), ago(3).toISOString());
+  assert.equal(searchEndedAt({ ...waiting, dispatch_exhausted_at: null }), null, 'still looking');
+  assert.equal(searchEndedAt({ ...waiting, technician_id: 7 }), null, 'a technician has it');
+  assert.equal(searchEndedAt({ ...waiting, status: 'cancelled' }), null, 'over');
+
+  const history = (request, offers = []) => buildTimeline({ request: { created_at: ago(30), ...request }, offers }).filter((item) => item.kind === 'no_technician').map((item) => [item.at, item.description]);
+  assert.deepEqual(history({}), []);
+  assert.deepEqual(history({ no_technician_at: ago(3), dispatch_exhausted_at: ago(3) }), [[ago(3).toISOString(), 'No technician was in reach.']], 'once, not twice');
+  assert.deepEqual(history({ no_technician_at: ago(20), dispatch_exhausted_at: ago(3) }, [{ technician_id: 9, status: 'expired', sent_at: ago(10) }]),
+    [[ago(3).toISOString(), 'Nobody who was asked accepted.'], [ago(20).toISOString(), 'No technician was in reach.']], 'the customer tried again');
 });
 
 // ---------------------------------------------------------------- technician record

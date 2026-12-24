@@ -1,6 +1,6 @@
 import { recordId, idSearch, shortId } from "../models/identifiers.js";
 import { adminNamer } from "../models/userIdentity.js";
-import { ACTIVE_STATUSES, DONE_STATUSES, maskPhone, phaseOf } from "./adminMonitorService.js";
+import { ACTIVE_STATUSES, DONE_STATUSES, maskPhone, phaseOf, searchEndedAt } from "./adminMonitorService.js";
 import { ADMIN_NOTIFICATION_TYPE_FILTER_VALUES } from "./adminNotificationTypes.js";
 import { canonicalizeServiceDomain, canonicalizeVehicleFamily } from "./serviceNormalization.js";
 import { istDayStart, istHour, istWeekday } from "./istTime.js";
@@ -187,6 +187,7 @@ export async function search({ pool, q }) {
   const id = idSearch(text);
   const [requests, customers, technicians, payments, payouts] = await Promise.all([
     rows(pool, `SELECT sr.id, sr.status, sr.service_type, sr.vehicle_type, sr.vehicle_model, sr.address, sr.created_at,
+                       sr.technician_id, sr.dispatch_exhausted_at,
                        COALESCE(sr.final_price, sr.amount, sr.estimated_price) AS fare,
                        u.full_name AS customer_name, t.name AS technician_name
                 FROM service_requests sr LEFT JOIN users u ON u.id = sr.user_id LEFT JOIN technicians t ON t.id = sr.technician_id
@@ -210,7 +211,7 @@ export async function search({ pool, q }) {
   return {
     query: text,
     requests: requests.map((row) => ({
-      id: row.id, status: row.status, phase: phaseOf(row.status), service: row.service_type, vehicleType: row.vehicle_type, vehicleModel: row.vehicle_model,
+      id: row.id, status: row.status, phase: phaseOf(row.status), searchEndedAt: searchEndedAt(row), service: row.service_type, vehicleType: row.vehicle_type, vehicleModel: row.vehicle_model,
       area: row.address || null, createdAt: iso(row.created_at), fare: numOrNull(row.fare), customer: row.customer_name || null, technician: row.technician_name || null,
     })),
     customers: customers.map((row) => ({ id: row.id, name: row.full_name, email: row.email, phoneMasked: maskPhone(row.phone), joinedAt: iso(row.created_at), plan: row.subscription || null, requests: num(row.requests) })),
@@ -292,7 +293,7 @@ export async function listRequests({ pool, query = {}, now = Date.now() }) {
     rows(pool, `SELECT sr.id, sr.status, sr.service_type, sr.vehicle_type, sr.vehicle_model, sr.vehicle_brand, sr.address, sr.drop_address,
          sr.created_at, sr.completed_at, sr.payment_status, sr.payment_method AS request_payment_method,
          COALESCE(sr.final_price, sr.amount, sr.estimated_price) AS fare,
-         sr.user_id, u.full_name AS customer_name, sr.technician_id, t.name AS technician_name, t.rating AS technician_rating,
+         sr.user_id, u.full_name AS customer_name, sr.technician_id, sr.dispatch_exhausted_at, t.name AS technician_name, t.rating AS technician_rating,
          p.payment_method, p.status AS payment_state, p.amount AS paid_amount, p.technician_amount, p.refunded_amount
        ${tables} AND ${REQUEST_TABS[tab]}
        ORDER BY sr.created_at DESC, sr.id DESC
@@ -313,7 +314,7 @@ export async function listRequests({ pool, query = {}, now = Date.now() }) {
       const technicianAmount = numOrNull(row.technician_amount);
       const paidAmount = numOrNull(row.paid_amount);
       return {
-        id: row.id, status: row.status, phase: phaseOf(row.status), createdAt: iso(row.created_at), completedAt: iso(row.completed_at),
+        id: row.id, status: row.status, phase: phaseOf(row.status), searchEndedAt: searchEndedAt(row), createdAt: iso(row.created_at), completedAt: iso(row.completed_at),
         service: row.service_type, vehicleType: row.vehicle_type, vehicleModel: [row.vehicle_brand, row.vehicle_model].filter(Boolean).join(" ") || null,
         area: row.address || null, drop: row.drop_address || null,
         customer: row.user_id ? { id: row.user_id, name: row.customer_name || null } : null,
@@ -650,7 +651,7 @@ export async function getCustomer({ pool, customerId }) {
   const [user] = await rows(pool, "SELECT id, full_name, email, phone, created_at, subscription, status, firebase_uid, password_hash FROM users WHERE id = ? LIMIT 1", [customerId]);
   if (!user) return null;
   const [requests, payments, vehicles, notes, reviews] = await Promise.all([
-    rows(pool, `SELECT sr.id, sr.status, sr.service_type, sr.vehicle_type, sr.vehicle_model, sr.created_at, sr.completed_at,
+    rows(pool, `SELECT sr.id, sr.status, sr.service_type, sr.vehicle_type, sr.vehicle_model, sr.created_at, sr.completed_at, sr.dispatch_exhausted_at,
                        COALESCE(sr.final_price, sr.amount, sr.estimated_price) AS fare, t.id AS technician_id, t.name AS technician_name
                 FROM service_requests sr LEFT JOIN technicians t ON t.id = sr.technician_id
                 WHERE sr.user_id = ? ORDER BY sr.created_at DESC LIMIT 50`, [customerId]),
@@ -668,14 +669,14 @@ export async function getCustomer({ pool, customerId }) {
     id: user.id, name: user.full_name || null, email: user.email || null, phoneMasked: maskPhone(user.phone), phone: user.phone || null, joinedAt: iso(user.created_at),
     plan: user.subscription && lower(user.subscription) !== "free" ? user.subscription : null, status: user.status || null,
     signsInWith: user.firebase_uid ? "phone" : user.password_hash ? "email" : "google",
-    live: live ? { id: live.id, status: live.status, phase: phaseOf(live.status), service: live.service_type, technician: live.technician_name || null } : null,
+    live: live ? { id: live.id, status: live.status, phase: phaseOf(live.status), searchEndedAt: searchEndedAt(live), service: live.service_type, technician: live.technician_name || null } : null,
     totals: {
       requests: requests.length, cancelled: requests.filter((row) => isCancelled(row.status)).length,
       spent: paid.reduce((total, row) => total + num(row.amount), 0), paidJobs: paid.length,
       ratingGiven: reviews.length ? Number((reviews.reduce((total, row) => total + num(row.rating), 0) / reviews.length).toFixed(1)) : null, ratings: reviews.length,
     },
     requests: requests.map((row) => ({
-      id: row.id, status: row.status, phase: phaseOf(row.status), service: row.service_type, vehicleType: row.vehicle_type, vehicleModel: row.vehicle_model,
+      id: row.id, status: row.status, phase: phaseOf(row.status), searchEndedAt: searchEndedAt(row), service: row.service_type, vehicleType: row.vehicle_type, vehicleModel: row.vehicle_model,
       createdAt: iso(row.created_at), fare: numOrNull(row.fare), technician: row.technician_id ? { id: row.technician_id, name: row.technician_name } : null,
       rating: ratingMap.get(String(row.id)) ?? null,
     })),

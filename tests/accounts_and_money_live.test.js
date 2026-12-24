@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { redisUrl, startLiveServer } from "./helpers/liveServer.mjs";
 
-// Batches 3 and 4 on the real server and a real database: deleting accounts, closing jobs, messages to
+// Batches 3, 4 and 5 on the real server and a real database: deleting accounts, closing jobs, messages to
 // technicians, approving a garage, and the admin's name on everything they do.
 
 test("accounts, closed jobs and messages on a real database",
@@ -188,6 +188,116 @@ test("accounts, closed jobs and messages on a real database",
         const [first, second] = await Promise.all([1, 2].map(() => asAdmin("POST", "/api/admin/services", { service_name: "Key Making" })));
         assert.deepEqual([first.status, second.status].sort(), [200, 409]);
         assert.equal((first.status === 409 ? first : second).body.error, "This service already exists.");
+      });
+
+      await t.test("a technician who opens the app again gets the offers that are still open, and no others", async () => {
+        const customer = await server.addCustomer();
+        const technician = await server.addTechnician();
+        const other = await server.addTechnician();
+        const token = await server.login("/api/technicians/login", { email: technician.email });
+        const offered = async (seconds, { to = technician, status = "pending", priced = true, job = {} } = {}) => {
+          const request = await addJob(customer, { status: "pending", payment_status: "pending", dispatch_exhausted_at: new Date(), ...job });
+          const offer = await add("dispatch_offers", { service_request_id: request, technician_id: to.id, status, ...(priced ? { pricing_snapshot: JSON.stringify({ technician_earning: 300 }) } : {}) });
+          await pool.query("UPDATE dispatch_offers SET expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE id = ?", [seconds, offer]);
+          return { request, offer };
+        };
+        const open = await offered(600);
+        await offered(-5);
+        await offered(600, { to: other });
+        await offered(600, { status: "rejected" });
+        await offered(600, { priced: false });
+        await offered(600, { job: { status: "cancelled" } });
+        await offered(600, { job: { status: "accepted", technician_id: other.id } });
+
+        const { status, body } = await server.call("GET", "/api/technicians/me/offers", { token });
+        assert.equal(status, 200, server.log().slice(-1500));
+        assert.deepEqual(body.offers.map((row) => [row.requestId, row.offerId, row.serviceType]), [[open.request, open.offer, "car-flat-tire"]]);
+        assert.ok(body.offers[0].expiresIn > 500 && body.offers[0].expiresIn <= 600, String(body.offers[0].expiresIn));
+        const told = (await server.call("GET", "/api/technicians/me/notifications", { token })).body.filter((row) => row.type === "job_offer");
+        assert.deepEqual(told.map((row) => row.request_id), [open.request]);
+        assert.equal((await server.call("GET", "/api/technicians/me/offers")).status, 401);
+      });
+
+      await t.test("the shares still to pay are only real ones, and each is paid once", async () => {
+        const customer = await server.addCustomer({ full_name: "Share Payer" });
+        const technician = await server.addTechnician({ upi_id: "arun@upi" });
+        const wallet = await add("technician_wallets", { technician_id: technician.id, total_earned: 969.5, total_paid_out: 100, withdrawable_balance: 869.5 });
+        const entry = (fields) => add("wallet_transactions", { wallet_id: wallet, technician_id: technician.id, ...fields });
+        const paid = async (fields, credit, paidOut = 0) => {
+          const job = await addJob(customer, { technician_id: technician.id });
+          const payment = await add("payments", { user_id: customer.id, service_request_id: job, payment_method: "razorpay", status: "completed", amount: 552, technician_amount: 470, ...fields });
+          if (credit) await entry({ service_request_id: job, payment_id: payment, entry_type: "payment_credit", direction: "credit", amount: credit, allocated_amount: paidOut });
+          return { job, payment };
+        };
+        const whole = await paid({}, 470);
+        const part = await paid({ status: "partially_refunded", refunded_amount: 82.8 }, 470);
+        for (const [reference, amount, status] of [["R-1", 70.5, "processed"], ["R-2", 100, "failed"]]) {
+          await add("payment_refunds", { refund_reference: reference, payment_id: part.payment, service_request_id: part.job, technician_id: technician.id, amount, technician_adjustment_amount: amount, status });
+        }
+        await entry({ payment_id: part.payment, entry_type: "adjustment_debit", direction: "debit", amount: 70.5 });
+        const neverPaid = await paid({ status: "pending" });
+        await paid({ payment_method: "cash" });
+        await paid({ status: "duplicate" });
+        await paid({ amount: 118, technician_amount: 100 }, 100, 100);
+        await entry({ entry_type: "payout_debit", direction: "debit", amount: 100 });
+
+        const due = async () => {
+          const { status, body } = await asAdmin("GET", "/api/admin/finance/transactions?status=payment_pending&search=share%20payer");
+          assert.equal(status, 200, server.log().slice(-1500));
+          assert.equal(body.pagination.total, body.data.length);
+          return Object.fromEntries(body.data.map((row) => [row.transactionId, row.technicianAmount]));
+        };
+        const pay = (payment, utr) => asAdmin("POST", `/api/admin/pay-technician/${payment}`, { externalReference: utr, idempotencyKey: `portal-settle-${payment}` });
+        assert.deepEqual(await due(), { [whole.payment]: 470, [part.payment]: 399.5 });
+
+        const first = await pay(whole.payment, "429115306712");
+        assert.deepEqual([first.status, first.body.alreadyCompleted], [200, false], `${JSON.stringify(first.body)} ${server.log().slice(-1500)}`);
+        assert.equal((await pay(whole.payment, "429115306712")).body.alreadyCompleted, true);
+        assert.deepEqual([(await pay(whole.payment, "900000000001")).status, (await pay(whole.payment, "900000000001")).body.code], [409, "ALREADY_PAID_OUT"]);
+        assert.deepEqual([(await pay(neverPaid.payment, "900000000002")).status, (await pay(neverPaid.payment, "900000000002")).body.code], [409, "NOTHING_TO_PAY"]);
+        assert.deepEqual(await due(), { [part.payment]: 399.5 });
+
+        const asked = await add("withdrawal_requests", { withdrawal_reference: "W-SHARE", technician_id: technician.id, wallet_id: wallet, amount: 300, status: "pending" });
+        await pool.query("UPDATE technician_wallets SET withdrawable_balance = 99.5, on_hold_balance = 300 WHERE id = ?", [wallet]);
+        assert.deepEqual(await due(), {}, "money they asked to withdraw is paid under Requests");
+        const held = await pay(part.payment, "900000000003");
+        assert.deepEqual([held.status, held.body.code], [409, "MONEY_ALREADY_REQUESTED"]);
+        await pool.query("UPDATE withdrawal_requests SET status = 'rejected' WHERE id = ?", [asked]);
+        await pool.query("UPDATE technician_wallets SET withdrawable_balance = 399.5, on_hold_balance = 0 WHERE id = ?", [wallet]);
+        assert.equal((await pay(part.payment, "900000000004")).status, 200);
+
+        assert.deepEqual(await due(), {});
+        const [payouts] = await pool.query("SELECT amount, external_reference FROM payouts WHERE technician_id = ? ORDER BY amount", [technician.id]);
+        assert.deepEqual(payouts.map((row) => [Number(row.amount), row.external_reference]), [[399.5, "900000000004"], [470, "429115306712"]]);
+        const left = await one("SELECT withdrawable_balance, total_paid_out FROM technician_wallets WHERE id = ?", [wallet]);
+        assert.deepEqual([Number(left.withdrawable_balance), Number(left.total_paid_out)], [0, 969.5]);
+      });
+
+      await t.test("the admin sees that a search ended with nobody", async () => {
+        const customer = await server.addCustomer({ full_name: "Nobody Came" });
+        const ended = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
+        const job = await addJob(customer, { status: "pending", payment_status: "pending", no_technician_at: ended, dispatch_exhausted_at: ended });
+        const detail = (await asAdmin("GET", `/api/admin/monitor/requests/${job}`)).body;
+        assert.equal(detail.search?.endedAt, ended.toISOString(), JSON.stringify(detail).slice(0, 800));
+        assert.deepEqual(detail.timeline.filter((item) => item.kind === "no_technician").map((item) => item.at), [ended.toISOString()]);
+        const listed = (await asAdmin("GET", "/api/admin/portal/requests?days=7&limit=100")).body.rows.find((row) => row.id === job);
+        assert.equal(listed.searchEndedAt, ended.toISOString());
+        const profile = (await asAdmin("GET", `/api/admin/portal/customers/${customer.id}`)).body;
+        assert.deepEqual([profile.live.searchEndedAt, profile.requests[0].searchEndedAt], [ended.toISOString(), ended.toISOString()]);
+        const found = (await asAdmin("GET", "/api/admin/portal/search?q=Nobody%20Came")).body.requests.find((row) => row.id === job);
+        assert.equal(found?.searchEndedAt, ended.toISOString());
+      });
+
+      await t.test("a customer the admin adds keeps their phone number", async () => {
+        const body = (phone) => ({ name: "Caller", email: `${randomUUID()}@example.invalid`, password: "Test-password-1", phone });
+        const added = await asAdmin("POST", "/api/admin/users", body("+91 98431 22760"));
+        assert.equal(added.status, 201, server.log().slice(-1500));
+        const row = await one("SELECT phone, phone_e164 FROM users WHERE id = ?", [added.body.id]);
+        assert.deepEqual([row.phone, row.phone_e164], ["9843122760", null]);
+        const again = await asAdmin("POST", "/api/admin/users", body("9843122760"));
+        assert.deepEqual([again.status, again.body.code, again.body.customerId], [409, "phone_taken", added.body.id]);
+        assert.equal((await asAdmin("POST", "/api/admin/users", body("12345"))).status, 400);
+        assert.equal((await asAdmin("POST", "/api/admin/users", body(undefined))).status, 201);
       });
 
       await t.test("the public app status says nothing about the server's folders", async () => {

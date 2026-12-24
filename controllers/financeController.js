@@ -140,12 +140,26 @@ function mapTransaction(row) {
     platformFee,
     paymentFee,
     platformRevenue,
-    technicianAmount,
+    // In the list of shares still to be paid, this is what is left to pay, not the first amount.
+    technicianAmount: row.technician_due == null ? technicianAmount : roundMoney(row.technician_due),
     paymentToTechnicianStatus: normalizePaymentToTechnicianStatus(row.payment_to_technician_status),
     status: row.status,
     date: row.created_at,
   };
 }
+
+// A technician's share that can be paid now: the money of a finished online payment that is in their
+// wallet, less what a refund took back and what was paid already. A payment that never went through
+// has no wallet money. Money they asked to withdraw is on hold: it is paid under Requests, not here too.
+const SHARE_DUE = "(credit.unpaid - COALESCE(refund.taken_back, 0))";
+const SHARE_DUE_JOINS = `
+       JOIN (SELECT payment_id, MAX(amount - COALESCE(allocated_amount, 0)) AS unpaid
+             FROM wallet_transactions
+             WHERE entry_type = 'payment_credit' AND payment_id IS NOT NULL AND amount > COALESCE(allocated_amount, 0)
+             GROUP BY payment_id) credit ON credit.payment_id = p.id
+       JOIN technician_wallets wallet ON wallet.technician_id = sr.technician_id
+       LEFT JOIN (SELECT payment_id, SUM(technician_adjustment_amount) AS taken_back
+                  FROM payment_refunds WHERE status <> 'failed' GROUP BY payment_id) refund ON refund.payment_id = p.id`;
 
 export async function getFinanceSummary(_req, res) {
   try {
@@ -205,6 +219,7 @@ export async function getFinanceTransactions(req, res) {
 
     const whereClauses = [];
     const values = [];
+    const onlyDue = status === "payment_pending";
 
     if (search) {
       const like = likeFilter(search.toLowerCase());
@@ -218,8 +233,12 @@ export async function getFinanceTransactions(req, res) {
     }
 
     if (status && status !== "all") {
-      if (status === "payment_pending") {
+      if (onlyDue) {
         whereClauses.push(
+          "LOWER(COALESCE(p.status, '')) IN ('completed', 'paid', 'partially_refunded')",
+          "LOWER(COALESCE(p.payment_method, '')) <> 'cash'",
+          `${SHARE_DUE} > 0`,
+          `${SHARE_DUE} <= wallet.withdrawable_balance`,
           "LOWER(COALESCE(NULLIF(TRIM(p.payment_to_technician_status), ''), 'pending')) = ?"
         );
         values.push(PAYMENT_TO_TECHNICIAN_STATUS.pending);
@@ -251,13 +270,14 @@ export async function getFinanceTransactions(req, res) {
          p.platform_fee,
          p.payment_fee,
          p.technician_amount,
+         ${onlyDue ? SHARE_DUE : "NULL"} AS technician_due,
          COALESCE(NULLIF(LOWER(TRIM(p.payment_to_technician_status)), ''), 'pending') AS payment_to_technician_status,
          ${SHOWN_PAYMENT_STATUS} AS status,
          p.created_at
        FROM payments p
        LEFT JOIN users u ON u.id = p.user_id
        LEFT JOIN service_requests sr ON sr.id = p.service_request_id
-       LEFT JOIN technicians t ON t.id = sr.technician_id
+       LEFT JOIN technicians t ON t.id = sr.technician_id${onlyDue ? SHARE_DUE_JOINS : ""}
        ${whereSql}
        ORDER BY p.created_at DESC
        LIMIT ? OFFSET ?`,
@@ -269,7 +289,7 @@ export async function getFinanceTransactions(req, res) {
        FROM payments p
        LEFT JOIN users u ON u.id = p.user_id
        LEFT JOIN service_requests sr ON sr.id = p.service_request_id
-       LEFT JOIN technicians t ON t.id = sr.technician_id
+       LEFT JOIN technicians t ON t.id = sr.technician_id${onlyDue ? SHARE_DUE_JOINS : ""}
        ${whereSql}`,
       values
     );
@@ -375,6 +395,7 @@ export async function markTechnicianPaymentCompleted(req, res) {
     });
   } catch (error) {
     console.error("[admin.finance.payTechnician] failed:", error?.message || error);
+    if (Number(error?.statusCode) === 409) return res.status(409).json({ error: error.message, code: error.code });
     if (String(error?.message || "").toLowerCase().includes("not found")) {
       return res.status(404).json({ error: error.message });
     }

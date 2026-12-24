@@ -97,3 +97,36 @@ export function dispatchOfferPricingFields(offer) {
     pricingBreakdown: snapshot.pricing_breakdown, finalEstimatedPrice: snapshot.customer_total_amount,
     expiresAt: offer.expires_at ?? null };
 }
+
+/**
+ * The offers this technician can still answer, newest first, by the database's clock. The app asks for
+ * them when it opens or reconnects, so a job card lost to a refresh comes back; the card's details come
+ * from GET /api/service-requests/:id/technician-offer.
+ */
+export async function listOpenOffers(pool, technicianId) {
+  const [rows] = await pool.query(
+    `SELECT d.id AS offer_id, sr.id AS request_id, sr.service_type, sr.address,
+            COALESCE(d.sent_at, sr.updated_at, sr.created_at) AS offered_at,
+            TIMESTAMPDIFF(SECOND, NOW(), d.expires_at) AS seconds_left
+     FROM dispatch_offers d
+     JOIN service_requests sr ON sr.id = d.service_request_id
+     WHERE d.technician_id = ?
+       AND d.status = 'pending'
+       AND (d.expires_at IS NULL OR d.expires_at > NOW())
+       AND LOWER(COALESCE(sr.status, '')) IN ('pending', 'assigned', 'technician_assigned')
+       AND (sr.technician_id = d.technician_id OR (sr.technician_id IS NULL AND d.pricing_snapshot IS NOT NULL))
+     ORDER BY offered_at DESC, d.id DESC
+     LIMIT 20`,
+    [technicianId]
+  );
+  const seen = new Set();
+  // One card per request: when it was offered again, the newest offer is the one that counts.
+  return rows.filter((row) => !seen.has(row.request_id) && seen.add(row.request_id)).map((row) => ({
+    requestId: recordId(row.request_id),
+    offerId: recordId(row.offer_id),
+    serviceType: row.service_type || null,
+    address: row.address || null,
+    sentAt: row.offered_at,
+    expiresIn: row.seconds_left == null ? null : Math.max(0, Number(row.seconds_left)),
+  }));
+}

@@ -96,6 +96,12 @@ export function haversineKm(a, b) {
   return 6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
+/** When the search for a technician gave up, while nobody has the request yet; null while it still looks. */
+export function searchEndedAt(row) {
+  const waiting = row?.technician_id == null && String(row?.status || "").trim().toLowerCase() === "pending";
+  return waiting ? toIso(row.dispatch_exhausted_at) : null;
+}
+
 const placeholders = (list) => list.map(() => "?").join(", ");
 
 function money(row) {
@@ -297,7 +303,7 @@ function summarise(row, extras, now) {
     arrivedAt: toIso(arrived?.created_at),
     workStartedAt: toIso(row.started_at) || toIso(row.start_time),
     completedAt: toIso(row.completed_at),
-    search: { ...offers, startedAt: toIso(row.created_at) },
+    search: { ...offers, startedAt: toIso(row.created_at), endedAt: searchEndedAt(row) },
     alerts,
     live,
   };
@@ -358,6 +364,7 @@ const REQUEST_COLUMNS = `
   sr.contact_name, sr.contact_phone, sr.amount, sr.final_price, sr.estimated_price, sr.payment_method, sr.payment_status,
   sr.created_at, sr.updated_at, sr.accepted_time, sr.started_at, sr.start_time, sr.completed_at, sr.cancelled_at,
   sr.cancellation_reason, sr.sla_deadline, sr.route_distance_km, sr.pricing_breakdown_json,
+  sr.dispatch_exhausted_at, sr.no_technician_at,
   u.full_name AS user_name, u.phone AS user_phone,
   t.name AS technician_name, t.rating AS technician_rating, t.service_type AS technician_service_type,
   t.fleet_dispatch AS technician_fleet_dispatch`;
@@ -445,6 +452,12 @@ export function buildTimeline({ request, timeline = [], offers = [], alerts = []
   ];
   for (const [kind, at, title] of derived) {
     if (at && !seen.has(kind)) items.push({ at: toIso(at), kind, title, description: kind === "cancelled" ? request.cancellation_reason || null : null, actorType: null, actorId: null, meta: {}, source: "stored" });
+  }
+  // The first search that found nobody, and the last one if the customer tried again.
+  for (const at of new Set([toIso(request.no_technician_at), toIso(request.dispatch_exhausted_at)])) {
+    if (!at) continue;
+    const asked = offers.some((offer) => toIso(offer.sent_at) <= at);
+    items.push({ at, kind: "no_technician", title: "No technician found", description: asked ? "Nobody who was asked accepted." : "No technician was in reach.", actorType: "system", actorId: null, meta: {}, source: "stored" });
   }
   for (const o of offers) {
     items.push({ at: toIso(o.sent_at), kind: "offer", title: `Offered to ${o.technician_name || `technician #${shortId(o.technician_id)}`}`, description: null, actorType: "system", actorId: null, meta: { technicianId: recordId(o.technician_id), result: o.status }, source: "offers" });

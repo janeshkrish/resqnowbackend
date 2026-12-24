@@ -240,6 +240,28 @@ export async function getWalletCreditByPaymentIdForUpdate(conn, paymentId) {
   return rows[0] || null;
 }
 
+/** What refunds already took back from the technician's share. FOR UPDATE: a refund saved while we waited for the payment counts too. */
+export async function getShareTakenBackForUpdate(conn, paymentId) {
+  const [rows] = await conn.query(
+    "SELECT technician_adjustment_amount FROM payment_refunds WHERE payment_id = ? AND status <> 'failed' FOR UPDATE",
+    [paymentId]
+  );
+  return roundMoney(rows.reduce((sum, row) => sum + Number(row.technician_adjustment_amount || 0), 0));
+}
+
+/** The payouts that paid out (part of) the technician's share of a payment, newest first. */
+export async function listPayoutsOfPayment(conn, paymentId) {
+  const [rows] = await conn.query(
+    `SELECT DISTINCT po.id, po.external_reference, po.processed_at, po.created_at
+     FROM payout_allocations pa
+     JOIN payouts po ON po.id = pa.payout_id
+     WHERE pa.payment_id = ?
+     ORDER BY po.created_at DESC`,
+    [paymentId]
+  );
+  return rows;
+}
+
 export async function listOpenWalletCreditsForUpdate(conn, technicianId) {
   const [rows] = await conn.query(
     `SELECT *
