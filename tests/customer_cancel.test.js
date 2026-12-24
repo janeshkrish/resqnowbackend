@@ -103,6 +103,14 @@ test('cancels a request that is still looking for a technician', async () => {
   assert.deepEqual(world.seen.toUser.map((m) => m.data), [{ requestId: '5502', status: 'cancelled' }]);
 });
 
+test('the answer holds only what a customer may see of the booking', async () => {
+  const world = setup({ status: 'pending' });
+  Object.assign(world.row, { idempotency_key: 'internal-key', booking_payload_hash: 'internal-hash', booking_dispatch_pending: 1 });
+  const { body } = await cancel(world);
+  assert.equal(body.request.status, 'cancelled');
+  assert.doesNotMatch(JSON.stringify(body), /internal-|idempotency|payload_hash|dispatch_pending/);
+});
+
 test('cancels after a technician accepted, frees that technician and tells them', async () => {
   const world = setup({ status: 'accepted', technicianId: 7 });
   const res = await cancel(world, { reason: 'Found other help' });
