@@ -79,6 +79,17 @@ export class SocketService {
   constructor() {
     this.io = null;
     this.activeTechnicians = new Map();
+    this.pushes = new Set();
+  }
+
+  /**
+   * For a process without an HTTP server (workers/dispatchWorker.js): its events go through Redis to the
+   * API servers, which hold everybody's connection. Without this, nothing it sends would arrive.
+   */
+  startSending({ socketAdapter }) {
+    this.io = new Server();
+    this.io.adapter(socketAdapter);
+    signSocketPayloads(this.io);
   }
 
   init(httpServer, {
@@ -277,9 +288,19 @@ export class SocketService {
     this.io.to(`technician_${String(technicianId)}`).emit(event, data);
 
     // Also send push notification
-    notificationService.sendPushNotification(technicianId, 'technician', event, data).catch(err => {
+    this.push(technicianId, 'technician', event, data);
+  }
+
+  push(id, role, event, data) {
+    const sending = notificationService.sendPushNotification(id, role, event, data).catch(err => {
       console.error("[SocketService] Push notification error:", err);
-    });
+    }).finally(() => this.pushes.delete(sending));
+    this.pushes.add(sending);
+  }
+
+  /** Push messages still on their way. A process that stops waits for them. */
+  async pushesSent() {
+    await Promise.all(this.pushes);
   }
 
   /** An event for this technician's open apps only; no push alert. */
@@ -297,9 +318,7 @@ export class SocketService {
     }
 
     // Also send push notification
-    notificationService.sendPushNotification(userId, 'user', event, data).catch(err => {
-      console.error("[SocketService] Push notification error:", err);
-    });
+    this.push(userId, 'user', event, data);
   }
 
   publishTechnicianLocation(data = {}, event = "location_update") {

@@ -74,10 +74,10 @@ import { technicianListPage } from "../services/technicianListPage.js";
 import { textProblem } from "../utils/textInput.js";
 import { toPublicNearbyTechnician } from "../services/publicTechnician.js";
 import { isActiveJobStatus } from "../services/technicianStateService.js";
-import { joinRunningRounds } from "../services/dispatchQueueService.js";
+import { joinRunningRoundsSoon } from "../services/dispatchQueueService.js";
 
 function joinNowOnDuty(technicianId) {
-  void joinRunningRounds({ technicianId }).catch((error) =>
+  void joinRunningRoundsSoon(technicianId).catch((error) =>
     console.error(`[Dispatch] Running rounds not joined technicianId=${technicianId}:`, error?.message || error));
 }
 import { DEFAULT_TECHNICIAN_RANGE_KM, MAX_TECHNICIAN_RANGE_KM, MIN_TECHNICIAN_RANGE_KM, parseTechnicianRangeKm } from "../services/technicianRange.js";

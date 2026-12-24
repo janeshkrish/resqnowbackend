@@ -12,6 +12,7 @@ import { ADMIN_NOTIFICATION_TYPES } from "./adminNotificationTypes.js";
 export const DISPATCH_QUEUE_NAME = "job-dispatch-queue";
 const NEW_JOB_EVENT = "new-job";
 const DISPATCH_TIMEOUT_EVENT = "dispatch-timeout";
+const LATE_JOIN_EVENT = "late-join";
 
 // Mostly waiting for the database and the route service, so many bookings can be handled together.
 const DISPATCH_WORKER_CONCURRENCY = Math.max(1, Number(process.env.DISPATCH_WORKER_CONCURRENCY || 16));
@@ -55,6 +56,13 @@ let queueEvents = null;
 let producerConnection = null;
 let workerConnection = null;
 let eventsConnection = null;
+let lateJoinTimer = null;
+
+// Set in the API when matching runs in a process of its own (services/dispatchWorkerProcess.js): how that process is doing.
+let workerProcess = () => null;
+export function useDispatchWorkerProcess(status) {
+  workerProcess = status;
+}
 
 // Booking recovery sweep (every 15 s): when it started and last finished a run. /ready uses
 // it as the dispatch heartbeat (#29), since the queue worker itself is idle between jobs.
@@ -464,12 +472,20 @@ let lateJoinChain = Promise.resolve();
  * offered used to wait for the round to end (up to 25 seconds). They now join the running round:
  * same rules, an offer that ends with the round, and the round's timeout covers it, so each
  * request still has one search. Rounds ending in under 8 seconds are left alone: the next round
- * starts moments later. One run at a time.
+ * starts moments later. One run at a time, and only in the worker: two runs at once would lose each other's names.
  */
 export function joinRunningRounds(options = {}) {
   const run = lateJoinChain.then(() => joinRunningRoundsNow(options));
   lateJoinChain = run.catch(() => {});
   return run;
+}
+
+/** Going on duty joins at once. The API only asks for it; the worker does the matching. */
+export async function joinRunningRoundsSoon(technicianId) {
+  const q = await getDispatchQueue();
+  if (!q || !(await q.getDelayedCount())) return false; // No round is running.
+  await q.add(LATE_JOIN_EVENT, { technicianId: String(technicianId) }, { attempts: 1, removeOnComplete: true, removeOnFail: true });
+  return true;
 }
 
 async function joinRunningRoundsNow({ technicianId = null, pool: suppliedPool, queue, sockets = socketService,
@@ -826,6 +842,7 @@ async function processDispatchQueueJob(job, dependencies = {}) {
   console.log(`[Dispatch Queue] Worker received job name=${job.name} id=${job.id}`);
   if (job.name === NEW_JOB_EVENT) return processNewDispatchJob(job.data || {}, { ...dependencies, rerun: Number(job.attemptsStarted) > 1 });
   if (job.name === DISPATCH_TIMEOUT_EVENT) return processDispatchTimeoutJob(job.data || {}, dependencies);
+  if (job.name === LATE_JOIN_EVENT) return joinRunningRounds({ ...dependencies, technicianId: job.data?.technicianId });
   return { skipped: true, reason: `unknown_event:${job.name}` };
 }
 
@@ -844,8 +861,9 @@ export async function enqueueDispatchJob(payload, options = {}) {
     const q = await getDispatchQueue();
     if (!q) return { queued: false, reason: "queue_unavailable" };
 
-    // A follow-up is queued by the worker itself, so it needs no such check.
-    const hasActiveWorker = options.fromWorker || await hasRegisteredDispatchWorker(q);
+    // A follow-up is queued by the worker itself, so it needs no such check. A worker process that is
+    // starting again takes the job in a few seconds, and then keeps searching; the direct way asks only once.
+    const hasActiveWorker = options.fromWorker || await hasRegisteredDispatchWorker(q) || workerProcess()?.coming;
     if (!hasActiveWorker) {
       console.error(
         `[Dispatch Queue] No registered worker for requestId=${normalizedPayload.jobId}. Using direct fallback.`
@@ -929,39 +947,48 @@ export function startBookingDispatchRecovery() {
   };
   const timer = setInterval(() => void sweep(), 15_000);
   timer.unref();
-  // Technicians who became free some other way (finished a job, approved, moved into range) join
-  // running rounds within 10 seconds (#45). Going on duty joins them at once (routes/technicians.js).
-  const lateJoin = setInterval(() => {
-    void joinRunningRounds().catch((error) => console.error("[Dispatch Queue] Late join failed:", error?.message || error));
-  }, 10_000);
-  lateJoin.unref();
   return timer;
 }
 
 // Fix #29: is dispatch alive? The recovery sweep must have finished a run in the last minute
-// (until its first run, it counts from its start), and the embedded worker must be running.
-export function assessDispatch({ sweep, now, staleAfterMs = 60_000, expectWorker, workerRunning }) {
+// (until its first run, it counts from its start), and this server's worker must be running. A worker
+// process that stopped may take a minute to come back: jobs wait for it in the queue.
+export function assessDispatch({ sweep, now, staleAfterMs = 60_000, expectWorker, workerRunning, workerRestarting = false }) {
   if (!sweep.startedAt) return { ok: false, error: "booking recovery has not started" };
   const lastSweepAt = sweep.lastRunAt ? new Date(sweep.lastRunAt).toISOString() : null;
   const ageMs = now - (sweep.lastRunAt || sweep.startedAt);
   if (ageMs > staleAfterMs) {
     return { ok: false, error: `booking recovery last ran ${Math.round(ageMs / 1000)} s ago`, lastSweepAt };
   }
+  if (expectWorker && !workerRunning && workerRestarting) return { ok: true, lastSweepAt, worker: "restarting" };
   if (expectWorker && !workerRunning) return { ok: false, error: "dispatch worker is not running", lastSweepAt };
   return { ok: true, lastSweepAt, worker: expectWorker ? "running" : "not embedded" };
 }
 
+/** The queue worker in this process. */
+export function dispatchWorkerHealth() {
+  return {
+    running: Boolean(worker) && (typeof worker.isRunning !== "function" || worker.isRunning()),
+    failedJobs: queueFailures.count,
+    lastFailedAt: queueFailures.lastAt,
+  };
+}
+
 export function dispatchReadiness({ expectWorker = true, now = Date.now() } = {}) {
   const queueWorker = expectWorker && isDispatchQueueEnabled();
+  const here = dispatchWorkerHealth();
+  const own = workerProcess();
+  const lastFailedAt = Math.max(here.lastFailedAt, own?.lastFailedAt || 0);
   return {
     ...assessDispatch({
       sweep: bookingSweep,
       now,
       expectWorker: queueWorker,
-      workerRunning: Boolean(worker) && (typeof worker.isRunning !== "function" || worker.isRunning()),
+      workerRunning: here.running || Boolean(own?.running),
+      workerRestarting: Boolean(own?.restarting),
     }),
-    failedJobs: queueFailures.count,
-    ...(queueFailures.lastAt ? { lastFailedAt: new Date(queueFailures.lastAt).toISOString() } : {}),
+    failedJobs: here.failedJobs + (own?.failedJobs || 0),
+    ...(lastFailedAt ? { lastFailedAt: new Date(lastFailedAt).toISOString() } : {}),
   };
 }
 
@@ -1077,6 +1104,10 @@ export async function startDispatchQueueWorker(dependencies = {}) {
       {
         connection: await getWorkerConnection(),
         concurrency: DISPATCH_WORKER_CONCURRENCY,
+        // When a worker dies, the next one takes over its unfinished jobs within about 25 s (BullMQ's own setting: up to 90 s).
+        lockDuration: 15_000,
+        stalledInterval: 5_000,
+        maxStalledCount: 3,
       }
     );
 
@@ -1097,6 +1128,12 @@ export async function startDispatchQueueWorker(dependencies = {}) {
     });
 
     await worker.waitUntilReady();
+    // Technicians who became free some other way (finished a job, approved, moved into range) join
+    // running rounds within 10 seconds (#45). Going on duty joins them at once (routes/technicians.js).
+    lateJoinTimer = setInterval(() => {
+      void joinRunningRounds(dependencies).catch((error) => console.error("[Dispatch Queue] Late join failed:", error?.message || error));
+    }, 10_000);
+    lateJoinTimer.unref();
     console.log(
       `[Dispatch Queue] Worker started. queue=${DISPATCH_QUEUE_NAME}, concurrency=${DISPATCH_WORKER_CONCURRENCY}, timeoutMs=${DISPATCH_OFFER_TIMEOUT_MS}`
     );
@@ -1118,7 +1155,9 @@ export async function stopDispatchQueueWorker() {
     }
   };
 
+  clearInterval(lateJoinTimer);
   await closeSafely(worker, "worker");
+  await lateJoinChain;
   await closeSafely(queueEvents, "queueEvents");
   await closeSafely(queue, "queue");
 
