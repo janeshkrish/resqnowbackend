@@ -38,6 +38,7 @@ import { getPlatformPricingConfig } from "../services/platformPricing.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing, readDispatchPricingSnapshot } from "../services/dispatchPricingService.js";
 import { ADMIN_NOTIFICATION_TYPES } from "../services/adminNotificationTypes.js";
 import { replaceTechnicianPricingRows, replaceTechnicianFleetVehicles } from "../services/technicianPricingStore.js";
+import { FleetTripError, releaseFromFleetJobs, removeFleetTruck } from "../services/fleetTrips.js";
 import {
   getTechnicianWalletSummary,
   getTechnicianWalletTransactionHistory,
@@ -1921,20 +1922,7 @@ router.delete("/vehicles/:id", verifyTechnician, async (req, res) => {
     try {
       await conn.beginTransaction();
 
-      await conn.execute(
-        `UPDATE technician_team_members
-         SET assigned_vehicle_id = NULL
-         WHERE technician_id = ? AND assigned_vehicle_id = ?`,
-        [technicianRow.id, vehicleId]
-      );
-
-      const [result] = await conn.execute(
-        `DELETE FROM technician_fleet_vehicles
-         WHERE id = ? AND technician_id = ?`,
-        [vehicleId, technicianRow.id]
-      );
-
-      if (!result?.affectedRows) {
+      if (!await removeFleetTruck(conn, { technicianId: technicianRow.id, vehicleId })) {
         await conn.rollback();
         return res.status(404).json({ error: "Fleet vehicle not found." });
       }
@@ -1948,6 +1936,7 @@ router.delete("/vehicles/:id", verifyTechnician, async (req, res) => {
       conn.release();
     }
   } catch (err) {
+    if (err instanceof FleetTripError) return res.status(err.statusCode).json({ error: err.message });
     console.error("[Technician vehicles delete] failed:", err);
     return res.status(500).json({ error: "Failed to delete fleet vehicle." });
   }
@@ -2174,18 +2163,27 @@ router.delete("/employees/:id", verifyTechnician, async (req, res) => {
     }
 
     const pool = await db.getPool();
-    const [result] = await pool.execute(
-      `DELETE FROM technician_team_members
-       WHERE id = ? AND technician_id = ?`,
-      [employeeId, technicianRow.id]
-    );
-
-    if (!result?.affectedRows) {
-      return res.status(404).json({ error: "Team member not found." });
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [owned] = await conn.query("SELECT id FROM technician_team_members WHERE id = ? AND technician_id = ?", [employeeId, technicianRow.id]);
+      if (!owned.length) {
+        await conn.rollback();
+        return res.status(404).json({ error: "Team member not found." });
+      }
+      await releaseFromFleetJobs(conn, { technicianId: technicianRow.id, memberId: employeeId });
+      await conn.execute("DELETE FROM technician_team_members WHERE id = ? AND technician_id = ?", [employeeId, technicianRow.id]);
+      await conn.commit();
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
     }
 
     return res.json({ success: true, id: String(employeeId) });
   } catch (err) {
+    if (err instanceof FleetTripError) return res.status(err.statusCode).json({ error: err.message });
     console.error("[Technician employees delete] failed:", err);
     return res.status(500).json({ error: "Failed to delete team member." });
   }
@@ -2514,7 +2512,7 @@ router.get("/dashboard-stats", verifyTechnician, async (req, res) => {
 
     // Get completed jobs count
     const [countRows] = await pool.execute(
-      "SELECT COUNT(*) as count FROM service_requests WHERE technician_id = ? AND status IN ('completed', 'paid')",
+      "SELECT COUNT(*) as count FROM service_requests WHERE technician_id = ? AND status IN ('completed', 'paid', 'closed')",
       [technicianId]
     );
 
@@ -2758,6 +2756,7 @@ router.put("/:id/profile", verifyAdmin, async (req, res) => {
     if (err.code === "ER_DUP_ENTRY" || err.message?.includes("Duplicate")) {
       return res.status(409).json({ error: "This email is already registered." });
     }
+    if (err instanceof FleetTripError) return res.status(err.statusCode).json({ error: err.message });
     return serverError(res, err, "Failed to update technician.");
   } finally {
     connection?.release();

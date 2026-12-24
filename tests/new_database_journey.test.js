@@ -118,6 +118,32 @@ test("a new, empty database can take a booking from request to payment and revie
         await server.login("/api/users/login", { email });
       });
 
+      await t.test("a towing owner sends a driver on a job; the driver and the truck can be removed after it, not during it", async () => {
+        const owner = await server.addTechnician({ name: "Tow owner", service_type: "towing", specialties: JSON.stringify(["towing"]), fleet_dispatch: 1 }, []);
+        const ownerToken = await server.login("/api/technicians/login", { email: owner.email });
+        const asOwner = (method, route, body) => server.call(method, route, { token: ownerToken, body });
+        const truck = ok(await asOwner("POST", "/api/technicians/vehicles", { vehicle_type: "flatbed", vehicle_number: "TN 37 AB 1234" }));
+        const driver = ok(await asOwner("POST", "/api/technicians/employees", { name: "Test Driver", phone: "9000000002", assigned_vehicle: truck.id }));
+        const requestId = randomUUID();
+        await server.pool.query("INSERT INTO service_requests SET ?", [{ id: requestId, user_id: customer.id, technician_id: owner.id, service_type: "towing",
+          vehicle_type: "car", tow_truck_type: "flatbed", status: "accepted", location_lat: PLACE.lat, location_lng: PLACE.lng }]);
+
+        const sent = ok(await asOwner("POST", `/api/technicians/fleet/jobs/${requestId}/trip`, { driverId: driver.id, vehicleId: truck.id }));
+        const token = sent.link.split("/d/")[1];
+        const card = await server.call("GET", "/api/public/fleet-trips/current", { headers: { authorization: `Bearer ${token}` } });
+        assert.equal(card.status, 200, JSON.stringify(card.body));
+        for (const route of [`/api/technicians/vehicles/${truck.id}`, `/api/technicians/employees/${driver.id}`]) {
+          const refused = await asOwner("DELETE", route);
+          assert.equal(refused.status, 409, JSON.stringify(refused.body));
+          assert.match(refused.body.error, /is on a job/);
+        }
+        await server.pool.query("UPDATE service_requests SET status = 'closed' WHERE id = ?", [requestId]);
+        ok(await asOwner("DELETE", `/api/technicians/employees/${driver.id}`));
+        ok(await asOwner("DELETE", `/api/technicians/vehicles/${truck.id}`));
+        const [[job]] = await server.pool.query("SELECT assigned_employee_id, assigned_vehicle_id FROM service_requests WHERE id = ?", [requestId]);
+        assert.deepEqual([job.assigned_employee_id, job.assigned_vehicle_id], [null, null]);
+      });
+
       await t.test("when nothing is open any more, the customer can be deleted", async () => {
         ok(await asAdmin("DELETE", `/api/admin/users/${customer.id}`));
       });

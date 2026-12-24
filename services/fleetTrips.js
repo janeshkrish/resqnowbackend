@@ -2,7 +2,7 @@
 // that needs no login. The link's secret is shown once; only its SHA-256 hash is stored.
 import { createHash, randomBytes } from "node:crypto";
 
-import { createId, recordId } from "../models/identifiers.js";
+import { recordId } from "../models/identifiers.js";
 import {
   countActiveJobs,
   countReadyFleetUnits,
@@ -128,6 +128,29 @@ const RUNNING_TRIP_SQL = `
   WHERE ft.technician_id = ? AND ft.status = 'active'
     AND LOWER(TRIM(COALESCE(sr.status, ''))) NOT IN ('completed', 'cancelled', 'rejected', 'paid', 'closed', 'expired')`;
 
+/**
+ * Before a driver or a truck is removed: refused while they are out on a job, and taken off the owner's
+ * finished jobs, which would otherwise keep the database from removing them.
+ */
+export async function releaseFromFleetJobs(conn, { technicianId, memberId = null, vehicleId = null }) {
+  const [running] = await conn.query(RUNNING_TRIP_SQL, [technicianId]);
+  if (running.some((trip) => memberId ? String(trip.member_id) === String(memberId) : String(trip.vehicle_id) === String(vehicleId))) {
+    throw new FleetTripError("on_a_job", `This ${memberId ? "driver" : "truck"} is on a job. Take the job back first.`, 409);
+  }
+  const column = memberId ? "assigned_employee_id" : "assigned_vehicle_id";
+  await conn.execute(`UPDATE service_requests SET ${column} = NULL WHERE ${column} = ?`, [memberId || vehicleId]);
+}
+
+/** Removes one of the owner's trucks. Returns false when it is not theirs. */
+export async function removeFleetTruck(conn, { technicianId, vehicleId }) {
+  const [owned] = await conn.query("SELECT id FROM technician_fleet_vehicles WHERE id = ? AND technician_id = ?", [vehicleId, technicianId]);
+  if (!owned.length) return false;
+  await releaseFromFleetJobs(conn, { technicianId, vehicleId });
+  await conn.execute("UPDATE technician_team_members SET assigned_vehicle_id = NULL WHERE technician_id = ? AND assigned_vehicle_id = ?", [technicianId, vehicleId]);
+  await conn.execute("DELETE FROM technician_fleet_vehicles WHERE id = ? AND technician_id = ?", [vehicleId, technicianId]);
+  return true;
+}
+
 /** Sends a driver and a truck on one of the owner's jobs. Any earlier link for the job stops working. */
 export async function assignFleetTrip(pool, { technicianId, requestId, memberId, vehicleId, now = () => new Date() }) {
   const ownerId = recordId(technicianId);
@@ -174,13 +197,13 @@ export async function assignFleetTrip(pool, { technicianId, requestId, memberId,
       [jobId]
     );
     const { token, hash } = newTripToken();
-    const id = createId();
     const createdAt = now();
     const expiresAt = new Date(createdAt.getTime() + TRIP_HOURS * 60 * 60 * 1000);
-    await conn.query(
-      `INSERT INTO fleet_trips (id, request_id, technician_id, member_id, vehicle_id, token_hash, status, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-      [id, jobId, ownerId, String(member.id), String(vehicle.id), hash, createdAt, expiresAt]
+    // The database layer gives every new row its ID.
+    const [saved] = await conn.query(
+      `INSERT INTO fleet_trips (request_id, technician_id, member_id, vehicle_id, token_hash, status, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+      [jobId, ownerId, String(member.id), String(vehicle.id), hash, createdAt, expiresAt]
     );
     await conn.query(
       "UPDATE service_requests SET assigned_employee_id = ?, assigned_vehicle_id = ?, updated_at = NOW() WHERE id = ?",
@@ -188,7 +211,7 @@ export async function assignFleetTrip(pool, { technicianId, requestId, memberId,
     );
     return {
       token,
-      trip: { id, requestId: String(jobId), createdAt: iso(createdAt), expiresAt: iso(expiresAt) },
+      trip: { id: saved.insertId, requestId: String(jobId), createdAt: iso(createdAt), expiresAt: iso(expiresAt) },
       driver: memberView(member),
       vehicle: vehicleView(vehicle),
       job: { id: String(jobId), status: lower(job.status), userId: job.user_id ? String(job.user_id) : null },

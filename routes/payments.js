@@ -2,7 +2,7 @@ import { recordId, isRecordId } from "../models/identifiers.js";
 import { compactPaymentReceipt } from "../utils/paymentReference.js";
 import { describeGatewayError, gatewayErrorResponse, isGatewayError } from "../services/razorpayGateway.js";
 import { createAccountPaymentService } from "../services/accountPaymentService.js";
-import { assertCashPayable, readCashIntent, createCashIntent, assertCashReceipt, publicCashIntent } from "../services/cashReceiptPolicy.js";
+import { assertCashPayable, assertOnlinePayable, readCashIntent, createCashIntent, assertCashReceipt, publicCashIntent } from "../services/cashReceiptPolicy.js";
 import { serviceSettlementKey, findCompletedServiceSettlement, assertRequestNotCancelled, paidStatusMatches, settlementConflict } from "../services/servicePaymentSettlement.js";
 
 import express from "express";
@@ -33,6 +33,9 @@ import {
 } from "../models/marketplaceConstants.js";
 import { isTowingServiceType } from "../services/towingServiceType.js";
 import { recordRequestEvent } from "../services/requestEvents.js";
+import { statusAfterPayment } from "../services/requestStatusWorkflow.js";
+import { customerStatus } from "../services/customerBookingFields.js";
+import { findEarlierOnlinePayment, handleUnusedPayment } from "../services/extraPayments.js";
 import { acceptedPricingSnapshot, hasAcceptedRequestPricing } from "../services/dispatchPricingService.js";
 
 const router = express.Router();
@@ -190,7 +193,7 @@ const toPercentOrZero = (value) => {
 const isRequestAlreadyPaid = (requestRow) => {
     const status = String(requestRow?.status || "").toLowerCase();
     const paymentStatus = String(requestRow?.payment_status || "").toLowerCase();
-    return ["paid", "completed"].includes(status) || ["paid", "completed"].includes(paymentStatus);
+    return ["paid", "completed", "closed"].includes(status) || ["paid", "completed"].includes(paymentStatus);
 };
 
 function getStoredDiscountOptions(requestRow) {
@@ -654,8 +657,7 @@ async function finalizeCapturedServicePayment({ orderId, paymentId, gatewayPayme
         // remain authoritative even if coupon/profile fields changed meanwhile.
         const breakdown = buildServiceRequestPaymentDetails({ paymentRow, currency: pricingConfig?.currency, fallbackPaymentMode: "upi" });
         const resolvedTechnicianAmount = Number(paymentRow.technician_amount);
-        const isTowingRequest = isTowingServiceType(request?.service_type);
-        const paidRequestStatus = isTowingRequest ? "payment_pending" : "completed";
+        const paidRequestStatus = statusAfterPayment({ status: request.status, serviceType: request.service_type });
 
         const requestWasPaid = (
             ["paid", "completed"].includes(String(request.status || "").toLowerCase()) ||
@@ -700,7 +702,7 @@ async function finalizeCapturedServicePayment({ orderId, paymentId, gatewayPayme
              WHERE id = ?`,
             ["paid", "razorpay", paidRequestStatus, breakdown.baseAmount, breakdown.totalAmount, requestId]
         );
-        if (request.technician_id && !isTowingRequest) {
+        if (request.technician_id && ["completed", "closed"].includes(paidRequestStatus)) {
             await releaseTechnicianAvailability(conn, request.technician_id, requestId);
         }
 
@@ -883,13 +885,88 @@ async function processFinalizedServicePaymentNotifications(finalized, { paymentM
     if (finalized.userId) {
         socketService.notifyUser(finalized.userId, "payment_completed", {
             requestId: finalized.requestId,
-            status
+            status: customerStatus(status)
         });
         socketService.notifyUser(finalized.userId, "job:status_update", {
             requestId: finalized.requestId,
-            status
+            status: customerStatus(status)
         });
     }
+}
+
+/**
+ * Applies a captured payment to its job. If it cannot pay for the job (the job is already paid, or was cancelled),
+ * the money is not left lying at Razorpay: an extra payment is sent back, and the admin is told (T-05).
+ */
+async function settleCapturedPayment({ orderId, paymentId, gatewayPayment }) {
+    let outcome;
+    let conflict = null;
+    try {
+        outcome = await finalizeCapturedServicePayment({ orderId, paymentId, gatewayPayment });
+        if (outcome.processed || outcome.reason === "payment_row_not_found") return outcome;
+    } catch (error) {
+        if (error.statusCode !== 409) throw error;
+        conflict = error;
+    }
+    let returned = false;
+    if (String(gatewayPayment?.status || "").toLowerCase() === "captured" && gatewayPayment.order_id === orderId && gatewayPayment.id === paymentId) {
+        ({ returned } = await handleUnusedPayment({
+            pool: await getPool(), sockets: socketService, orderId, payment: gatewayPayment, reason: conflict?.code || outcome.reason,
+        }));
+    }
+    if (conflict) throw Object.assign(conflict, { returned });
+    return { ...outcome, returned };
+}
+
+/** The app reports a payment for a job that is paid already: the same payment again, or a second one? */
+async function sendBackIfPaidTwice({ pool, orderId, paymentId }) {
+    try {
+        const [used] = await pool.query("SELECT id FROM payments WHERE razorpay_order_id = ? AND razorpay_payment_id = ? AND settlement_key IS NOT NULL LIMIT 1", [orderId, paymentId]);
+        if (used.length) return false;
+        const payment = await razorpay.payments.fetch(paymentId);
+        if (String(payment?.status || "").toLowerCase() !== "captured" || payment.order_id !== orderId || payment.id !== paymentId) return false;
+        return (await handleUnusedPayment({ pool, sockets: socketService, orderId, payment, reason: "PAYMENT_SETTLEMENT_CONFLICT" })).returned;
+    } catch (error) {
+        // Razorpay also reports the payment to the webhook, which does the same.
+        console.error(`[Payments] Could not check ${paymentId} for a job that is already paid: ${describeGatewayError(error)}`);
+        return false;
+    }
+}
+
+const PAID_ONLINE_ALREADY = {
+    customer: "Your earlier online payment went through. You do not need to pay again.",
+    technician: "The customer has already paid online. Please do not take cash.",
+};
+const PAYMENT_ON_ITS_WAY = {
+    customer: "Your earlier online payment is still being checked with the bank. Please wait a few minutes before you pay again.",
+    technician: "The customer has already started an online payment and the bank is still checking it. Please wait a few minutes before you take cash.",
+};
+const PAYMENT_NEEDS_SUPPORT = {
+    customer: "We received an earlier online payment for this job but could not match it. Please call support before you pay again.",
+    technician: "The customer has already sent an online payment for this job. Please call support before you take cash.",
+};
+
+/** Throws when the customer must not pay (again) now, because an earlier online payment went through or may still do so. */
+async function assertNoEarlierOnlinePayment(pool, requestId, who = "customer") {
+    if (!hasRazorpayConfig) return;
+    const earlier = await findEarlierOnlinePayment({ pool, gateway: razorpay, requestId });
+    if (earlier.state === "clear") return;
+    if (earlier.state === "checking") throw settlementConflict("PAYMENT_BEING_CHECKED", PAYMENT_ON_ITS_WAY[who]);
+
+    let finalized;
+    try {
+        finalized = await settleCapturedPayment({ orderId: earlier.orderId, paymentId: earlier.payment.id, gatewayPayment: earlier.payment });
+    } catch (error) {
+        if (error.statusCode !== 409) throw error;
+        finalized = { processed: false, returned: error.returned, reason: error.code };
+    }
+    paymentDiag("earlier_payment_found", { requestId, orderId: earlier.orderId, paymentId: earlier.payment.id, processed: finalized.processed, reason: finalized.reason || null });
+    if (!finalized.processed) {
+        if (finalized.returned) throw settlementConflict("REQUEST_ALREADY_PAID", PAID_ONLINE_ALREADY[who]);
+        throw settlementConflict("PAYMENT_RECONCILIATION_REQUIRED", PAYMENT_NEEDS_SUPPORT[who]);
+    }
+    if (!finalized.duplicate) await processFinalizedServicePaymentNotifications(finalized, { paymentMethod: "razorpay" });
+    throw settlementConflict("REQUEST_ALREADY_PAID", PAID_ONLINE_ALREADY[who]);
 }
 
 export async function razorpayWebhookHandler(req, res) {
@@ -935,7 +1012,7 @@ export async function razorpayWebhookHandler(req, res) {
     }
 
     try {
-        const finalized = await finalizeCapturedServicePayment({ orderId, paymentId, gatewayPayment: paymentEntity });
+        const finalized = await settleCapturedPayment({ orderId, paymentId, gatewayPayment: paymentEntity });
         if (!finalized.processed && finalized.reason === "payment_row_not_found") {
             const accountResult = await (await accountPayments()).finalizeCapturedOrder({ orderId, paymentId });
             if (accountResult.processed) return res.status(200).json({ received: true, ...accountResult });
@@ -1164,6 +1241,8 @@ router.post('/create-order', verifyUser, async (req, res) => {
 
         const requestRow = rows[0];
         if (!ensureRequestAcceptedForPayment(res, requestRow)) return;
+        assertOnlinePayable(requestRow);
+        await assertNoEarlierOnlinePayment(pool, requestRow.id);
         const technicianAmount = await resolveTechnicianPaymentAmount({
             requestRow,
             technicianProfile: {
@@ -1353,7 +1432,7 @@ router.post('/create-order', verifyUser, async (req, res) => {
             key_id: RAZORPAY_KEY_ID
         });
     } catch (err) {
-        console.error('Create order error:', describeGatewayError(err), isGatewayError(err) ? '' : err);
+        console.error('Create order error:', describeGatewayError(err), isGatewayError(err) || err.statusCode ? '' : err);
         paymentDiag("create_order_failed", { requestId: req?.body?.requestId, userId: req?.user?.userId, error: describeGatewayError(err) });
         // Razorpay refused (wrong keys, account not live yet, ...): say so, never as the customer's own 401.
         if (isGatewayError(err)) {
@@ -1405,7 +1484,9 @@ router.post('/confirm', verifyUser, async (req, res) => {
         const requestRow = reqRows[0];
         if (!ensureRequestAcceptedForPayment(res, requestRow)) return;
         if (isRequestAlreadyPaid(requestRow)) {
-            return res.json({ success: true, alreadyPaid: true });
+            const returned = await sendBackIfPaidTwice({ pool, orderId: razorpay_order_id, paymentId: razorpay_payment_id });
+            return res.json({ success: true, alreadyPaid: true, ...(returned && {
+                extraPaymentReturned: true, message: "This job was already paid. Your second payment is being sent back to you." }) });
         }
 
         const verification = await markClientSideVerification({
@@ -1426,7 +1507,7 @@ router.post('/confirm', verifyUser, async (req, res) => {
         );
 
         const finalized = String(verification.gatewayPayment.status || "").toLowerCase() === "captured"
-            ? await finalizeCapturedServicePayment({ orderId: razorpay_order_id, paymentId: razorpay_payment_id, gatewayPayment: verification.gatewayPayment })
+            ? await settleCapturedPayment({ orderId: razorpay_order_id, paymentId: razorpay_payment_id, gatewayPayment: verification.gatewayPayment })
             : { processed: false, reason: "awaiting_capture" };
 
         if (finalized.processed) {
@@ -1452,7 +1533,7 @@ router.post('/confirm', verifyUser, async (req, res) => {
                 payment_id: razorpay_payment_id,
                 immediateFinalization: true,
                 duplicate: finalized.duplicate,
-                request: serializeServiceRequestRow(updatedRows[0]),
+                request: serializeServiceRequestRow(updatedRows[0] && { ...updatedRows[0], status: customerStatus(updatedRows[0].status) }),
                 message: "Payment verified and finalized successfully."
             });
         }
@@ -1495,6 +1576,9 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
         if (!requestId) return res.status(400).json({ error: 'requestId is required' });
 
         const pool = await getPool();
+        const [owned] = await pool.query(`SELECT id, status, payment_status FROM service_requests
+            WHERE id = ? AND ${confirmReceipt ? 'technician_id' : 'user_id'} = ? LIMIT 1`, [requestId, actorId]);
+        if (owned.length && !isRequestAlreadyPaid(owned[0])) await assertNoEarlierOnlinePayment(pool, requestId, confirmReceipt ? "technician" : "customer");
         const pricingConfig = await getPlatformPricingConfig();
         const conn = await pool.getConnection();
         try {
@@ -1528,7 +1612,7 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
                 if (cashInvoices.length !== 1) throw settlementConflict('PAYMENT_RECONCILIATION_REQUIRED', 'The original cash invoice requires reconciliation.');
                 await conn.commit();
                 return res.json({ success: true, alreadyPaid: true, payment_id: settled.id, invoice_id: cashInvoices[0].id,
-                    request: serializeServiceRequestRow(requestRow) });
+                    request: serializeServiceRequestRow(confirmReceipt ? requestRow : { ...requestRow, status: customerStatus(requestRow.status) }) });
             }
             if (isRequestAlreadyPaid(requestRow) || cashInvoices.length) {
                 throw settlementConflict('PAYMENT_RECONCILIATION_REQUIRED', 'The original payment records require reconciliation.');
@@ -1597,8 +1681,7 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
             }
             const cashReceipt = { intentId: receiptIntent.intentId, technicianId: actorId, amountPaise: receiptIntent.amountPaise,
                 currency: receiptIntent.currency, receivedAt: new Date().toISOString() };
-            const isTowingRequest = isTowingServiceType(requestRow?.service_type);
-            const paidRequestStatus = isTowingRequest ? requestRow.status : "completed";
+            const paidRequestStatus = statusAfterPayment({ status: requestRow.status, serviceType: requestRow.service_type });
 
             await conn.execute(
                 `UPDATE service_requests
@@ -1624,7 +1707,7 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
                     requestId
                 ]
             );
-            if (technicianId && !isTowingRequest) {
+            if (technicianId && ["completed", "closed"].includes(paidRequestStatus)) {
                 await releaseTechnicianAvailability(conn, technicianId, requestId);
             }
             console.log('REQUEST STATUS UPDATED:', { requestId, status: paidRequestStatus, amount: breakdown.baseAmount });
@@ -1729,8 +1812,8 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
                     at: new Date().toISOString(),
                 });
             }
-            socketService.notifyUser(userId, 'payment_completed', { requestId, status: paidRequestStatus });
-            socketService.notifyUser(userId, 'job:status_update', { requestId, status: paidRequestStatus });
+            socketService.notifyUser(userId, 'payment_completed', { requestId, status: customerStatus(paidRequestStatus) });
+            socketService.notifyUser(userId, 'job:status_update', { requestId, status: customerStatus(paidRequestStatus) });
 
             const [updatedRows] = await pool.query('SELECT * FROM service_requests WHERE id = ?', [requestId]);
             res.json({ success: true, payment_id: paymentId, invoice_id: invoiceId, request: serializeServiceRequestRow(updatedRows[0]) });
@@ -1745,6 +1828,7 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
         }
 
     } catch (err) {
+        if (err.statusCode === 409) return res.status(409).json({ error: err.message, code: err.code });
         console.error('Cash payment error:', err);
         paymentDiag("cash_payment_failed", { requestId: req?.body?.requestId, userId: req?.user?.userId || req?.technicianId, error: err?.message || String(err) });
         res.status(500).json({ error: 'Failed to process cash payment' });
@@ -1752,6 +1836,11 @@ async function handleCashPayment(req, res, confirmReceipt = false) {
 }
 router.post('/cash', verifyUser, (req, res) => handleCashPayment(req, res));
 router.post('/cash/confirm', verifyTechnician, (req, res) => handleCashPayment(req, res, true));
+
+// payments.is_settled means "ResQNow has the money", so it is true for every online payment. The admin's
+// "Settled to technician" asks something else: has the technician's share been paid out?
+const TECHNICIAN_PAID = `CASE WHEN p.payment_method = 'cash' THEN COALESCE(p.is_settled, FALSE)
+                  ELSE COALESCE(p.payment_to_technician_status, '') = 'completed' END`;
 
 // Admin diagnostics for payment pipeline by request
 router.get('/diagnostics/overview', verifyAdmin, async (req, res) => {
@@ -1772,7 +1861,8 @@ router.get('/diagnostics/overview', verifyAdmin, async (req, res) => {
                 p.amount AS payment_total_amount,
                 p.platform_fee,
                 p.technician_amount,
-                p.is_settled,
+                ${TECHNICIAN_PAID} AS is_settled,
+                p.payment_to_technician_status,
                 p.created_at AS payment_created_at,
                 p.razorpay_order_id,
                 p.razorpay_payment_id,
@@ -1859,9 +1949,9 @@ router.get('/diagnostics/request/:requestId', verifyAdmin, async (req, res) => {
         }
 
         const [paymentRows] = await pool.query(
-            `SELECT id, payment_method, status, amount, platform_fee, technician_amount, is_settled, created_at,
-                    razorpay_order_id, razorpay_payment_id
-             FROM payments
+            `SELECT p.id, p.payment_method, p.status, p.amount, p.platform_fee, p.technician_amount, ${TECHNICIAN_PAID} AS is_settled,
+                    p.payment_to_technician_status, p.created_at, p.razorpay_order_id, p.razorpay_payment_id
+             FROM payments p
              WHERE service_request_id = ?
              ORDER BY created_at DESC`,
             [requestId]

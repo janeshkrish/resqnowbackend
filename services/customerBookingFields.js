@@ -13,5 +13,10 @@ const FIELDS = [
   "dispatch_exhausted_at", "no_technician_at", "dispatch_restarted_at",
 ];
 
-export const customerBookingFields = (row = {}) =>
-  Object.fromEntries(FIELDS.filter((name) => row[name] !== undefined).map((name) => [name, row[name]]));
+/** A paid towing job is "closed" for its technician and the admin. For the customer it is simply completed. */
+export const customerStatus = (status) => (String(status || "").trim().toLowerCase() === "closed" ? "completed" : status);
+
+export const customerBookingFields = (row = {}) => ({
+  ...Object.fromEntries(FIELDS.filter((name) => row[name] !== undefined).map((name) => [name, row[name]])),
+  ...(row.status !== undefined && { status: customerStatus(row.status) }),
+});

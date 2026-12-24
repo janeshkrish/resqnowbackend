@@ -13,6 +13,7 @@ import * as coverage from "./coverage.js";
 import * as passwordHelp from "./passwordHelp.js";
 import * as joinRequests from "./joinRequests.js";
 import * as voiceLearning from "./voiceLearning.js";
+import * as fleetTrips from "./fleetTrips.js";
 
 export const TABLES = Object.freeze({
   ...identity,
@@ -30,4 +31,5 @@ export const TABLES = Object.freeze({
   ...passwordHelp,
   ...joinRequests,
   ...voiceLearning,
+  ...fleetTrips,
 });

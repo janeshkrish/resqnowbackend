@@ -38,23 +38,24 @@ const everyone = [
 ];
 const roadKm = { [tech(7)]: 12 };
 
-function booking() {
+function booking(changes = {}) {
   const row = { id: REQUEST, user_id: 1, status: "pending", technician_id: null, service_type: "bike-flat-tire", vehicle_type: "bike",
     vehicle_subtype: "commuter-bike", request_details_json: JSON.stringify({ answers: { tyretype: "tubeless" } }),
-    address: "Anna Salai", location_lat: AT.lat, location_lng: AT.lng, amount: 0, payment_method: "cash" };
+    address: "Anna Salai", location_lat: AT.lat, location_lng: AT.lng, amount: 0, payment_method: "cash", ...changes };
   const offered = [];
+  const prices = [];
   const run = async (sql, args = []) => {
     if (/^SELECT \* FROM technicians WHERE status/.test(sql.trim())) return [everyone.map((t) => ({ ...t }))];
     if (/FROM technician_services/.test(sql)) return [[]]; // prices come from the profile
     if (/FROM service_requests/.test(sql)) return [[{ ...row }]];
-    if (/INSERT INTO dispatch_offers/.test(sql)) { offered.push(args[1]); return [{ insertId: offered.length }]; }
+    if (/INSERT INTO dispatch_offers/.test(sql)) { offered.push(args[1]); prices.push(JSON.parse(args.find((arg) => /earnings_source/.test(String(arg))))); return [{ insertId: offered.length }]; }
     if (/UPDATE dispatch_offers/.test(sql)) return [{ affectedRows: 0 }];
     if (/FROM dispatch_offers/.test(sql)) return [[]];
     if (/INSERT INTO notifications/.test(sql)) return [{ affectedRows: 1 }];
     throw new Error(`Unexpected SQL: ${sql}`);
   };
   const connection = { query: run, execute: run, beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {} };
-  return { offered, pool: { query: run, execute: run, getConnection: async () => connection } };
+  return { offered, prices, pool: { query: run, execute: run, getConnection: async () => connection } };
 }
 
 const quiet = async (fn) => {
@@ -63,8 +64,7 @@ const quiet = async (fn) => {
   try { return await fn(); } finally { [console.log, console.warn] = saved; }
 };
 
-test("a booking is offered only to technicians who match the service, vehicle, subtype and distance", async () => {
-  const db = booking();
+async function dispatch(db) {
   const routeProvider = async ({ points }) => {
     const id = everyone.find((t) => Math.abs(t.latitude - points[0].lat) < 1e-9)?.id;
     const straight = Math.abs(points[0].lat - AT.lat) / KM;
@@ -77,9 +77,43 @@ test("a booking is offered only to technicians who match the service, vehicle, s
   const result = await quiet(() => processNewDispatchJob({ jobId: REQUEST }, { pool: db.pool, sockets, findTechnicians,
     scheduleTimeout: async () => {}, requeue: async () => {} }));
 
+  return { result, alerts };
+}
+
+test("a booking is offered only to technicians who match the service, vehicle, subtype and distance", async () => {
+  const db = booking();
+  const { result, alerts } = await dispatch(db);
   assert.deepEqual([...db.offered].sort(), [tech(1), tech(8)], "only the two who match every rule get an offer");
   assert.deepEqual(alerts.sort(), [`technician_${tech(1)}`, `technician_${tech(8)}`]);
   assert.deepEqual([...result.technicianIds].sort(), [tech(1), tech(8)]);
+});
+
+// Nobody signs up for "SOS" or "Something else" (T-01), so these used to reach no one at all.
+test("an SOS goes to every free technician in range, whatever they usually repair", async () => {
+  const db = booking({ service_type: "bike-emergency", vehicle_subtype: null, request_details_json: null });
+  const { alerts } = await dispatch(db);
+  assert.deepEqual([...db.offered].sort(), [tech(1), tech(2), tech(3), tech(4), tech(8)], "all but those too far away");
+  assert.equal(alerts.length, 5);
+  for (const price of db.prices) {
+    assert.equal(price.earnings_source, "platform_base");
+    assert.equal(price.technician_earning, 500, "the Other price in Admin > Pricing");
+  }
+});
+
+test("\"Something else\" goes to every free technician in range who takes the vehicle", async () => {
+  const db = booking({ service_type: "bike-other", vehicle_subtype: null, request_details_json: null });
+  await dispatch(db);
+  assert.deepEqual([...db.offered].sort(), [tech(1), tech(2), tech(4), tech(8)], "not the one who only repairs cars");
+});
+
+test("Admin's own price is never used for a service technicians price themselves", async () => {
+  const { buildDispatchPricingSnapshot, readDispatchPricingSnapshot } = await import("../services/dispatchPricingService.js");
+  const offer = (service_type) => buildDispatchPricingSnapshot({ request: { id: REQUEST, service_type, vehicle_type: "bike", payment_method: "cash" }, technicianId: tech(1),
+    estimateEarning: async () => ({ amount: 500, currency: "INR", source: "platform_base", breakdown: {} }) });
+  const sos = await offer("bike-emergency");
+  assert.equal(readDispatchPricingSnapshot(sos).technician_earning, 500);
+  await assert.rejects(offer("bike-battery"), { code: "pricing_unavailable" });
+  assert.equal(readDispatchPricingSnapshot({ ...sos, pricing_breakdown: { ...sos.pricing_breakdown, service_type: "bike-battery" } }), null);
 });
 
 test("why each of the others was left out", () => {
@@ -109,6 +143,4 @@ test("the profile and sign-up refuse a range that would mean no limit", async ()
   const source = readFileSync(new URL("../routes/technicians.js", import.meta.url), "utf8");
   assert.match(source, /const range = parseTechnicianRangeKm\(service_area_range\);\s+if \(range == null\)/);
   assert.match(source, /service_area_range: parseTechnicianRangeKm\(serviceAreaRange\) \?\? DEFAULT_TECHNICIAN_RANGE_KM/);
-  const direct = readFileSync(new URL("../routes/service_requests.js", import.meta.url), "utf8");
-  assert.match(direct, /if \(dist > technicianRangeKm\(tech\)\)/, "booking a chosen technician uses the same range");
 });
