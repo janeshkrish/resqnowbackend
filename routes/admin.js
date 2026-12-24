@@ -22,6 +22,7 @@ import { hasOfferPrice } from "../services/dispatchPricingService.js";
 import { normalizeTechnicianServiceConfiguration } from "../services/adminTechnicianServiceConfiguration.js";
 import { runDispatchMatrixAudit } from "../services/dispatchMatrixAudit.js";
 import { FuelPriceError, getFuelPriceService } from "../services/fuelPriceService.js";
+import { removeFromBucket, takeAccountFiles } from "../services/accountFiles.js";
 import * as adminServicesController from "../controllers/adminServicesController.js";
 import { getDashboard, getAdminAuditLogs } from "../controllers/adminController.js";
 import {
@@ -1030,6 +1031,7 @@ router.delete("/technicians/:id", async (req, res) => {
       "DELETE FROM technician_services WHERE technician_id = ?",
       [technicianId]
     );
+    const storedFiles = (await hasTable("files")) ? await takeAccountFiles(conn, "technician", technicianId) : [];
     await executeIfTableExists(
       conn,
       hasTable,
@@ -1158,6 +1160,7 @@ router.delete("/technicians/:id", async (req, res) => {
     await (await import('../services/appAnalyticsStore.js')).deleteInstallationAccountLinks({connection:conn,kind:'technician',accountId:technicianId});
     const [result] = await conn.execute("DELETE FROM technicians WHERE id = ?", [technicianId]);
     await conn.commit();
+    await removeFromBucket(storedFiles);
     socketService.revokeSessions("technician", technicianId);
 
     if (result.affectedRows === 0) {
@@ -1568,12 +1571,14 @@ router.delete("/users/:id", async (req, res) => {
       );
     }
 
+    const storedFiles = (await hasTable("files")) ? await takeAccountFiles(conn, "user", userId) : [];
     for (const table of ["voice_learning_conversations", "voice_learning_consents"]) {
       await executeIfTableExists(conn, hasTable, table, `DELETE FROM ${table} WHERE user_id = ?`, [userId]);
     }
     await (await import('../services/appAnalyticsStore.js')).deleteInstallationAccountLinks({connection:conn,kind:'user',accountId:userId});
     const [result] = await conn.execute("DELETE FROM users WHERE id = ?", [userId]);
     await conn.commit();
+    await removeFromBucket(storedFiles);
     socketService.revokeSessions("user", userId);
 
     if (Number(result?.affectedRows || 0) === 0) {
