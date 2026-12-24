@@ -175,7 +175,14 @@ Update `.env` with local, staging, or production values before starting the serv
 | `REVERSE_GEOCODE_RATE_LIMIT_PER_MINUTE` | `60` | Reverse geocode rate limit. |
 | `ROUTE_RATE_LIMIT_PER_MINUTE` | `60` | Route API rate limit. |
 | `ROUTE_PROVIDER_TIMEOUT_MS` | `6500` | Route provider timeout. |
-| `ROUTE_CACHE_TTL_MS` | `600000` | Route cache TTL. |
+| `ROUTE_CACHE_TTL_MS` | `259200000` | How long a found route is kept (three days). |
+| `LOCATION_CACHE_TTL_MS` | `259200000` | How long a found address is kept (three days). |
+| `TOMTOM_API_KEY` | - | TomTom key for routes, addresses, live ETAs, map pictures and places. Without it the public map servers are used. |
+| `TOMTOM_ROUTING_MONTHLY_LIMIT` | `20000` | Routes TomTom may be asked for each month (its free amount). `0` = no limit, for a paid plan. |
+| `TOMTOM_GEOCODING_MONTHLY_LIMIT` | `20000` | The same for addresses. |
+| `TOMTOM_SEARCH_MONTHLY_LIMIT` | `2500` | The same for places searched by name, chargers and fuel pumps. |
+| `OSRM_ROUTE_URL` | - | Your own route server, if you run one. It is then asked first. |
+| `NOMINATIM_BASE_URL` | - | Your own address server, if you run one. |
 | `PAGE_VISIT_RETENTION_DAYS` | `90` | Retention window in days for public visitor tracking data. Records older than this are periodically purged. |
 | `MAP_TILE_RATE_LIMIT_PER_MINUTE` | `3000` | Map pictures one address may load each minute. |
 | `CONTACT_FORM_LIMIT_PER_HOUR` | `5` | Contact form messages one address may send each hour. |
@@ -210,6 +217,13 @@ Update `.env` with local, staging, or production values before starting the serv
 | `VOICE_TTS_VOICE_TA` / `VOICE_TTS_VOICE_EN` | `rohan` (Sarvam) / `ta-IN-Chirp3-HD-Charon`, `en-IN-Chirp3-HD-Charon` (Google) | The voice for Tamil and Tanglish lines, and for English ones. |
 | `VOICE_TTS_PACE` | `1` | Speaking speed, 0.8 to 1.2. |
 | `VOICE_TTS_TIMEOUT_MS` | `6000` | After this the app uses the phone's own voice for that line. |
+
+### Map Services
+
+Routes: a saved answer, your own route server (`OSRM_ROUTE_URL`) if set, TomTom while its month lasts, then the public OSRM server (one request a second for all servers together).
+Addresses: a saved answer, then TomTom and the public OpenStreetMap servers, which stand in for one another.
+TomTom's free amounts are shared out: live ETAs of running jobs may use all of it, customers' routes and searches up to 90 percent, the office's traffic pages up to 40 percent and only at the month's pace. `/ready` shows the use under `tomtom`.
+When you grow: choose a paid TomTom plan and raise the three `TOMTOM_*_MONTHLY_LIMIT` values, or set `OSRM_ROUTE_URL` and `NOMINATIM_BASE_URL` to servers of your own.
 
 ## API Configuration
 

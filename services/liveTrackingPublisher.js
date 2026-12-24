@@ -98,6 +98,8 @@ export function createLiveTrackingPublisher({
         ],
         overview: 'simplified',
         vehicleMode,
+        // Asked every few seconds for each moving job: TomTom's month would be gone in a day.
+        tomtom: false,
       })).then((route) => {
         const metrics = buildTechnicianLocationPayload({
           technicianId: location.technicianId,

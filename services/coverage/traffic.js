@@ -1,6 +1,7 @@
 import axios from "axios";
 import { getRoute } from "../routeService.js";
 import { istDayKey, istDayStart, istHour } from "../istTime.js";
+import { mayAskTomTom } from "../tomtomBudget.js";
 import { distanceKm } from "./geo.js";
 import { rows, toMs } from "./store.js";
 
@@ -9,6 +10,7 @@ import { rows, toMs } from "./store.js";
 const NOW_MS = 75 * 60_000;
 const HISTORY_DAYS = 28;
 const BACKOFF_MS = 15 * 60_000;
+const MONTH_REST_MS = 5 * 60_000;
 const NEAR_KM = 6;
 const EXACT_TTL_MS = 3 * 60_000;
 // So many journeys in a row without an answer is not one odd road: the service is down, or refusing us.
@@ -60,7 +62,7 @@ export function createTomTomProvider({ apiKey, baseUrl = "https://api.tomtom.com
 export function trafficProviders(env = process.env) {
   const providers = [];
   const tomtom = String(env.TOMTOM_API_KEY || "").trim();
-  if (tomtom) providers.push({ name: "tomtom", route: createTomTomProvider({ apiKey: tomtom }) });
+  if (tomtom) providers.push({ name: "tomtom", route: createTomTomProvider({ apiKey: tomtom }), mayAsk: (kind) => mayAskTomTom("routing", kind) });
   return providers;
 }
 
@@ -110,6 +112,9 @@ export function createTraffic({ env = process.env, providers = trafficProviders(
   async function live(origin, destination, kind) {
     for (const provider of providers) {
       if ((rest.get(provider.name) || 0) > now()) continue;
+      if (!left(kind)) return null;
+      // Ahead of the month's pace: live ETAs and customers' routes come first (tomtomBudget.js), so this waits a little.
+      if (provider.mayAsk && !(await provider.mayAsk(kind))) { rest.set(provider.name, now() + MONTH_REST_MS); continue; }
       if (!spend(kind)) return null;
       try {
         const result = await provider.route({ origin, destination });
@@ -168,8 +173,9 @@ export function createTraffic({ env = process.env, providers = trafficProviders(
       const item = list[turn];
       if (!item || allowed <= 0 || closed()) continue;
       const before = today().rounds;
-      asked.set(item.place.ref, now());
       const result = await live(item.from, item.place, "rounds");
+      // A place that had to wait keeps its turn.
+      if (today().rounds > before) asked.set(item.place.ref, now());
       allowed -= Math.max(1, today().rounds - before);
       if (!result) continue;
       await pool.execute(
@@ -238,7 +244,7 @@ export function createTraffic({ env = process.env, providers = trafficProviders(
         if (traffic) value = { minutes: traffic.liveSeconds / 60, trafficAware: true, provider: traffic.provider };
         else {
           try {
-            const plain = await route({ points: [origin, destination], overview: "simplified" });
+            const plain = await route({ points: [origin, destination], overview: "simplified", tomtom: false });
             value = { minutes: Number(plain.durationMinutes), trafficAware: false, provider: plain.provider };
           } catch { /* no road between them: the answer stays empty */ }
         }

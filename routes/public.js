@@ -7,7 +7,7 @@ import {streamAndroidRelease} from '../services/androidReleaseStream.js';
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { limiter, personOrAddress } from "../middleware/limiter.js";
+import { limiter, personOrAddress, signedInAs } from "../middleware/limiter.js";
 import { keepFor } from "../utils/keepFor.js";
 import * as db from "../db.js";
 import { sendMail } from "../services/mailer.js";
@@ -550,7 +550,7 @@ function parseRoutePoints(query) {
 
 /**
  * GET /api/public/route?points=lat,lng;lat,lng&vehicleMode=car
- * Returns road geometry from the configured OSRM-compatible route provider.
+ * Returns road geometry (services/routeService.js says from whom).
  */
 router.get("/route", routeLimiter, async (req, res) => {
     try {
@@ -558,6 +558,9 @@ router.get("/route", routeLimiter, async (req, res) => {
             points: parseRoutePoints(req.query),
             overview: req.query.overview || "full",
             vehicleMode: req.query.vehicleMode || req.query.vehicle_mode || "car",
+            // Customers' and admins' maps ask again at every move of the technician. A technician's own map asks
+            // only when they left the route or turned back, and then needs a new one.
+            moving: !signedInAs(req)?.startsWith("technician:"),
         });
         return res.json(route);
     } catch (error) {

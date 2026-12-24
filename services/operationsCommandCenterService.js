@@ -227,6 +227,7 @@ async function estimateEtaMinutes(context, origin, destination) {
     const route = await getRoute({
       points: [origin, destination],
       overview: "simplified",
+      use: "operations",
     });
     const minutes = Number(route.durationMinutes);
     if (!Number.isFinite(minutes) || minutes <= 0) {

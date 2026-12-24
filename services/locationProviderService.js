@@ -1,17 +1,22 @@
 import axios from "axios";
 import { englishOnly } from "./tomtomPlaces.js";
+import { isPublicServer, mapSharing, userAgent } from "./mapSharing.js";
+import { mayAskTomTom } from "./tomtomBudget.js";
 
 const DEFAULT_PROVIDER = "nominatim";
 const DEFAULT_COUNTRY_CODES = "in";
 const DEFAULT_LIMIT = 6;
 const MAX_LIMIT = 8;
-const CACHE_TTL_MS = Math.max(30_000, Number(process.env.LOCATION_CACHE_TTL_MS || 10 * 60 * 1000));
+// Streets and shops hardly change: an answer is kept for three days. Google allows no such keeping, and an
+// answer without results, or without the pincode it should have, is soon asked for again.
+const CACHE_TTL_MS = Math.max(30_000, Number(process.env.LOCATION_CACHE_TTL_MS || 3 * 24 * 60 * 60 * 1000));
+const SHORT_TTL_MS = Math.min(CACHE_TTL_MS, 10 * 60 * 1000);
+// From the server that stood in for a better one.
+const STAND_IN_TTL_MS = Math.min(CACHE_TTL_MS, 60 * 60 * 1000);
 const PROVIDER_TIMEOUT_MS = Math.max(1500, Number(process.env.LOCATION_PROVIDER_TIMEOUT_MS || 6500));
 const PROVIDER_RETRY_ATTEMPTS = Math.max(1, Math.min(3, Number(process.env.LOCATION_PROVIDER_RETRY_ATTEMPTS || 2)));
 const PROVIDER_RETRY_DELAY_MS = Math.max(100, Number(process.env.LOCATION_PROVIDER_RETRY_DELAY_MS || 250));
-const USER_AGENT = String(
-  process.env.LOCATION_PROVIDER_USER_AGENT || "ResQNow/1.0 (support@resqnow.com)"
-).trim();
+const USER_AGENT = userAgent();
 
 class LocationProviderError extends Error {
   constructor(message, statusCode = 502, code = "location_provider_error") {
@@ -22,28 +27,7 @@ class LocationProviderError extends Error {
   }
 }
 
-const cache = new Map();
-
-function getCached(key) {
-  const entry = cache.get(key);
-  if (!entry) return null;
-  if (entry.expiresAt <= Date.now()) {
-    cache.delete(key);
-    return null;
-  }
-  return entry.value;
-}
-
-function setCached(key, value) {
-  cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
-  if (cache.size > 2000) {
-    const now = Date.now();
-    for (const [entryKey, entry] of cache.entries()) {
-      if (entry.expiresAt <= now || cache.size > 1500) cache.delete(entryKey);
-    }
-  }
-  return value;
-}
+const tomtomKey = () => String(process.env.TOMTOM_API_KEY || "").trim();
 
 function normalizeProviderName(value) {
   const provider = String(value || process.env.LOCATION_SEARCH_PROVIDER || DEFAULT_PROVIDER).trim().toLowerCase();
@@ -79,10 +63,6 @@ function normalizeQuery(value) {
 function roundBias(value) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? Number(parsed.toFixed(3)) : null;
-}
-
-function buildCacheKey(prefix, payload) {
-  return `${prefix}:${JSON.stringify(payload)}`;
 }
 
 function parseCoordinatePair(rawLat, rawLng) {
@@ -241,6 +221,28 @@ function getViewbox() {
   return String(process.env.LOCATION_SEARCH_VIEWBOX || "").trim();
 }
 
+/** One request to a server with OpenStreetMap's data. A public one gets one request a second from all of us, and is left alone when it refuses. */
+async function askOpenServer({ name, label, url, params, maxWaitMs, alongside = () => null }) {
+  const shared = isPublicServer(url);
+  if (shared && !(await mapSharing().turn(name, { maxWaitMs }))) throw new Error(`${label} has to wait`);
+  const ask = async () => {
+    const reply = await axios.get(url, {
+      timeout: PROVIDER_TIMEOUT_MS,
+      params,
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+      validateStatus: () => true,
+    });
+    if (reply.status !== 200) throw Object.assign(new Error(`${label} failed (${reply.status})`), { response: { status: reply.status } });
+    return reply;
+  };
+  const asking = !shared ? withProviderRetry(ask, label) : ask().catch(async (error) => {
+    const status = error?.response?.status;
+    if (status === 403 || isRetryableProviderError(error)) await mapSharing().rest(name, status || "no answer");
+    throw error;
+  });
+  return Promise.all([asking, alongside()]);
+}
+
 async function searchWithNominatim({ query, limit, lat, lng, viewbox: areaViewbox, bounded }) {
   const baseUrl = String(process.env.NOMINATIM_BASE_URL || "https://nominatim.openstreetmap.org").replace(/\/+$/, "");
   // A caller can limit one search to an area; otherwise the configured viewbox applies.
@@ -263,11 +265,7 @@ async function searchWithNominatim({ query, limit, lat, lng, viewbox: areaViewbo
     params.lon = lng;
   }
 
-  const response = await withProviderRetry(() => axios.get(`${baseUrl}/search`, {
-    timeout: PROVIDER_TIMEOUT_MS,
-    params,
-    headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
-  }), "nominatim search");
+  const [response] = await askOpenServer({ name: "public Nominatim", label: "nominatim search", url: `${baseUrl}/search`, params });
   return (Array.isArray(response.data) ? response.data : [])
     .map(normalizeNominatimResult)
     .filter(Boolean);
@@ -280,11 +278,7 @@ async function searchWithPhoton({ query, limit, lat, lng }) {
     params.lat = lat;
     params.lon = lng;
   }
-  const response = await withProviderRetry(() => axios.get(`${baseUrl}/api`, {
-    timeout: PROVIDER_TIMEOUT_MS,
-    params,
-    headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
-  }), "photon search");
+  const [response] = await askOpenServer({ name: "public Photon", label: "photon search", url: `${baseUrl}/api`, params });
   return (Array.isArray(response.data?.features) ? response.data.features : [])
     .map(normalizePhotonResult)
     .filter(Boolean);
@@ -416,12 +410,29 @@ export function hasEveryWord(place, query) {
   return words(query).every((typed) => said.some((word) => word.startsWith(typed)));
 }
 
-async function askTomTom(baseUrl, query, params) {
+/**
+ * An address from TomTom's Geocoding API. Its free amount is eight times that of the place search above, so
+ * it answers the searches that did not ask for TomTom; it does not know shops and buildings by name.
+ */
+async function geocodeWithTomTom({ query, limit, lat, lng }) {
+  const baseUrl = String(process.env.TOMTOM_SEARCH_BASE_URL || "https://api.tomtom.com").replace(/\/+$/, "");
+  const params = { key: tomtomKey(), typeahead: true, limit, countrySet: "IN", language: "en-GB", view: "IN" };
+  if (lat != null && lng != null) {
+    params.lat = lat;
+    params.lon = lng;
+  }
+  return askTomTom(baseUrl, query, params, "geocode");
+}
+
+async function askTomTom(baseUrl, query, params, api = "search") {
   // Statuses are turned into plain errors here, so the address with the key never reaches a log.
   const response = await withProviderRetry(async () => {
+    if (!(await mayAskTomTom(api === "geocode" ? "geocoding" : "search"))) {
+      throw Object.assign(new Error("TomTom search has used up its month"), { response: { status: 402 } });
+    }
     let reply;
     try {
-      reply = await axios.get(`${baseUrl}/search/2/search/${encodeURIComponent(query)}.json`, {
+      reply = await axios.get(`${baseUrl}/search/2/${api}/${encodeURIComponent(query)}.json`, {
         timeout: PROVIDER_TIMEOUT_MS,
         params,
         headers: { Accept: "application/json" },
@@ -438,6 +449,25 @@ async function askTomTom(baseUrl, query, params) {
     .filter(Boolean);
 }
 
+const SEARCHES = {
+  nominatim: searchWithNominatim,
+  photon: searchWithPhoton,
+  pelias: searchWithPelias,
+  google: searchWithGoogle,
+  tomtom: searchWithTomTom,
+  tomtomAddress: geocodeWithTomTom,
+};
+
+/** Who is asked, in order: each public server and TomTom stand in for one another. */
+function searchOrder(provider, viewbox) {
+  const usual = normalizeProviderName("");
+  if (provider === "tomtom") return tomtomKey() ? ["tomtom", ["photon", "pelias"].includes(usual) ? usual : "nominatim"] : ["tomtom"];
+  // TomTom's address search cannot be kept to an area.
+  if (!["nominatim", "photon"].includes(provider) || !tomtomKey() || viewbox) return [provider];
+  const ownServer = String((provider === "photon" ? process.env.PHOTON_BASE_URL : process.env.NOMINATIM_BASE_URL) || "").trim();
+  return ownServer && !isPublicServer(ownServer) ? [provider, "tomtomAddress"] : ["tomtomAddress", provider];
+}
+
 export async function searchLocations(input = {}) {
   const query = normalizeQuery(input.query ?? input.q);
   const limit = normalizeLimit(input.limit);
@@ -447,28 +477,26 @@ export async function searchLocations(input = {}) {
   const viewbox = typeof input.viewbox === "string" && input.viewbox.trim() ? input.viewbox.trim() : undefined;
   const bounded = viewbox ? Boolean(input.bounded) : undefined;
   const nearKm = provider === "tomtom" || provider === "google" ? normalizeNearKm(input.near) : undefined;
-  const cacheKey = buildCacheKey("search", { provider, query: query.toLowerCase(), limit, lat, lng, viewbox, bounded, nearKm });
-  const cached = getCached(cacheKey);
-  if (cached) return cached;
+  const payload = { query, limit, lat, lng, viewbox, bounded, nearKm };
 
   try {
-    const payload = { query, limit, lat, lng, viewbox, bounded, nearKm };
-    const results =
-      provider === "photon"
-        ? await searchWithPhoton(payload)
-        : provider === "tomtom"
-          ? await searchWithTomTom(payload)
-          : provider === "google"
-          ? await searchWithGoogle(payload)
-          : provider === "pelias"
-          ? await searchWithPelias(payload)
-          : await searchWithNominatim(payload);
-
-    return setCached(cacheKey, {
-      provider,
-      query,
-      results: results.slice(0, limit),
-      cached: false,
+    return await mapSharing().saved(`search:${JSON.stringify({ provider, ...payload, query: query.toLowerCase() })}`, async () => {
+      let failure = null;
+      let nothing = null;
+      for (const [turn, source] of searchOrder(provider, viewbox).entries()) {
+        try {
+          const results = (await SEARCHES[source](payload)).slice(0, limit);
+          const value = { provider: source === "tomtomAddress" ? "tomtom" : source, query, results, cached: false };
+          if (results.length) return { value, ttlMs: source === "google" ? SHORT_TTL_MS : turn ? STAND_IN_TTL_MS : CACHE_TTL_MS };
+          nothing ??= value;
+          // Only the address search may miss a place that the next one knows.
+          if (source !== "tomtomAddress") break;
+        } catch (error) {
+          failure ??= error;
+        }
+      }
+      if (nothing) return { value: nothing, ttlMs: SHORT_TTL_MS };
+      throw failure;
     });
   } catch (error) {
     if (error instanceof LocationProviderError) throw error;
@@ -477,55 +505,78 @@ export async function searchLocations(input = {}) {
   }
 }
 
-const pincodeCache = new Map();
-const PINCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const PINCODE_CACHE_MAX = 5000;
+/** TomTom's address of a point. Its errors say only what went wrong: a library error would carry the address with the key. */
+async function askTomTomReverse(lat, lng) {
+  if (!(await mayAskTomTom("geocoding"))) throw new Error("used up for this month");
+  const baseUrl = String(process.env.TOMTOM_SEARCH_BASE_URL || "https://api.tomtom.com").replace(/\/+$/, "");
+  let reply;
+  try {
+    reply = await axios.get(`${baseUrl}/search/2/reverseGeocode/${lat},${lng}.json`, {
+      timeout: PROVIDER_TIMEOUT_MS,
+      params: { key: tomtomKey(), language: "en-GB", view: "IN", radius: 200 },
+      headers: { Accept: "application/json" },
+      validateStatus: () => true,
+    });
+  } catch (error) {
+    throw new Error(error?.code === "ECONNABORTED" ? "timed out" : "network error");
+  }
+  if (reply.status !== 200) throw new Error(String(reply.status));
+  return reply.data?.addresses?.[0]?.address || {};
+}
+
+const englishName = (text) => englishOnly(String(text || "").trim()) || null;
+const areaName = (text) => {
+  const name = englishName(text);
+  return name && !isWardName(name) ? name : null;
+};
+const indianPincode = (address) => {
+  const code = String(address.postalCode || address.extendedPostalCode || "").replace(/\s+/g, "");
+  return /^[1-9]\d{5}$/.test(code) ? code : null;
+};
 
 /**
  * The pincode, area and town TomTom gives for a point, or null. OpenStreetMap's Indian pincodes are
  * often wrong (Saravanampatti 641035 came back as 641001) and its area is often a city ward
  * ("Ward 24" for RS Puram), so TomTom's are used in the address where OpenStreetMap's fall short.
- * Answers are kept a day per ~100 m square, to stay well inside TomTom's daily allowance.
+ * Answers are kept per ~100 m square, to stay well inside TomTom's monthly allowance.
  */
 export async function tomtomAddress(lat, lng) {
-  const apiKey = String(process.env.TOMTOM_API_KEY || "").trim();
-  if (!apiKey) return null;
-  const key = `${lat.toFixed(3)},${lng.toFixed(3)}`;
-  const kept = pincodeCache.get(key);
-  if (kept && kept.expiresAt > Date.now()) return kept.value;
-  const baseUrl = String(process.env.TOMTOM_SEARCH_BASE_URL || "https://api.tomtom.com").replace(/\/+$/, "");
-  let value = null;
+  if (!tomtomKey()) return null;
   try {
-    // validateStatus keeps axios from throwing an error that carries the address with the key.
-    const reply = await axios.get(`${baseUrl}/search/2/reverseGeocode/${lat},${lng}.json`, {
-      timeout: PROVIDER_TIMEOUT_MS,
-      params: { key: apiKey, language: "en-GB", view: "IN", radius: 200 },
-      headers: { Accept: "application/json" },
-      validateStatus: () => true,
+    return await mapSharing().saved(`pincode:${lat.toFixed(3)},${lng.toFixed(3)}`, async () => {
+      const address = await askTomTomReverse(lat, lng);
+      if (address.countryCode && address.countryCode !== "IN") throw new Error("not in India");
+      return { value: { pincode: indianPincode(address), area: areaName(address.municipalitySubdivision), town: areaName(address.municipality) }, ttlMs: CACHE_TTL_MS };
     });
-    if (reply.status !== 200) {
-      console.warn(`[Reverse Geocode] TomTom pincode failed (${reply.status})`);
-      return null;
-    }
-    const address = reply.data?.addresses?.[0]?.address || {};
-    if (address.countryCode && address.countryCode !== "IN") return null;
-    const code = String(address.postalCode || address.extendedPostalCode || "").replace(/\s+/g, "");
-    const name = (text) => {
-      const cleaned = englishOnly(String(text || "").trim());
-      return cleaned && !isWardName(cleaned) ? cleaned : null;
-    };
-    value = {
-      pincode: /^[1-9]\d{5}$/.test(code) ? code : null,
-      area: name(address.municipalitySubdivision),
-      town: name(address.municipality),
-    };
   } catch (error) {
-    console.warn("[Reverse Geocode] TomTom pincode could not be reached:", error?.code === "ECONNABORTED" ? "timed out" : "network error");
+    console.warn(`[Reverse Geocode] TomTom pincode failed (${error.message})`);
     return null;
   }
-  if (pincodeCache.size >= PINCODE_CACHE_MAX) pincodeCache.delete(pincodeCache.keys().next().value);
-  pincodeCache.set(key, { value, expiresAt: Date.now() + PINCODE_CACHE_TTL_MS });
-  return value;
+}
+
+/** TomTom's address in the shape of a Nominatim answer, which the app and the fuel prices read; null when it says nothing. */
+export function nominatimFromTomTom(found = {}) {
+  const district = areaName(found.countrySecondarySubdivision);
+  const address = Object.fromEntries(Object.entries({
+    house_number: String(found.streetNumber || "").trim(),
+    road: englishName(found.streetName || found.street),
+    suburb: areaName(found.municipalitySubdivision) || areaName(found.neighbourhood),
+    city: areaName(found.municipality),
+    county: district,
+    state_district: district,
+    state: englishName(found.countrySubdivisionName || found.countrySubdivision),
+    postcode: indianPincode(found),
+    country: englishName(found.country),
+    country_code: String(found.countryCode || "").toLowerCase(),
+  }).filter(([, value]) => value));
+  if (!address.road && !address.suburb && !address.city && !address.county) return null;
+  const line = [address.house_number, address.road, address.suburb, address.city, address.county, address.state, address.postcode, address.country].filter(Boolean);
+  return {
+    place_id: null,
+    display_name: line.filter((part, i) => line.findIndex((other) => other.toLowerCase() === part.toLowerCase()) === i).join(", "),
+    address,
+    postcodeSource: address.postcode ? "tomtom" : null,
+  };
 }
 
 /** A city's ward or zone label, not a place people know: "Ward 24", "West Zone", "Zone 10 Kodambakkam". */
@@ -587,49 +638,66 @@ export async function reverseGeocode(input = {}) {
   // TomTom's pincode is used unless postcode=osm asks for OpenStreetMap's own. Checked on 19 known
   // places on 2026-12-11: TomTom 17 right, OpenStreetMap about 12 (5 of 10 wrong in Coimbatore).
   const tomtomPostcode = String(input.postcode || "").trim().toLowerCase() !== "osm";
-  const cacheKey = buildCacheKey("reverse", { provider, lat: Number(lat.toFixed(5)), lng: Number(lng.toFixed(5)), postcode: tomtomPostcode ? "tomtom" : "" });
-  const cached = getCached(cacheKey);
-  if (cached) return cached;
-
   if (provider !== "nominatim") {
     throw new LocationProviderError("Reverse geocoding currently requires Nominatim.", 503, "provider_not_supported");
   }
 
-  const tomtom = tomtomPostcode ? tomtomAddress(lat, lng) : Promise.resolve(null);
-  try {
-    const baseUrl = String(process.env.NOMINATIM_BASE_URL || "https://nominatim.openstreetmap.org").replace(/\/+$/, "");
-    const response = await withProviderRetry(() => axios.get(`${baseUrl}/reverse`, {
-      timeout: PROVIDER_TIMEOUT_MS,
-      params: {
-        format: "jsonv2",
-        lat,
-        lon: lng,
-        addressdetails: 1,
-      },
-      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
-    }), "nominatim reverse");
-    const data = withTomTomAddress(response.data || {}, await tomtom);
-    const normalized = normalizeNominatimResult({ ...data, lat, lon: lng }) || {
-      id: `${lat},${lng}`,
-      label: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
-      address: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
-      lat,
-      lng,
-      provider,
-    };
-    return setCached(cacheKey, {
-      ...data,
-      display_name: data.display_name || normalized.address,
+  // Per ~11 m: a phone's position is no more exact than that.
+  const place = await mapSharing().saved(`reverse:${lat.toFixed(4)},${lng.toFixed(4)}:${tomtomPostcode ? "tomtom" : "osm"}`, async () => {
+    try {
+      return await reverseWithNominatim(lat, lng, tomtomPostcode);
+    } catch (error) {
+      console.warn("[Reverse Geocode] provider failed:", error?.message || error);
+    }
+    const data = tomtomKey() ? await askTomTomReverse(lat, lng).then(nominatimFromTomTom).catch((error) => {
+      console.warn(`[Reverse Geocode] TomTom failed (${error.message})`);
+      return null;
+    }) : null;
+    if (!data) throw new LocationProviderError("Reverse geocoding provider failed.", 502, "reverse_failed");
+    return { value: reverseAnswer(data, lat, lng, "tomtom"), ttlMs: STAND_IN_TTL_MS };
+  });
+  return { ...place, lat, lon: lng, normalized: { ...place.normalized, lat, lng } };
+}
+
+async function reverseWithNominatim(lat, lng, tomtomPostcode) {
+  const baseUrl = String(process.env.NOMINATIM_BASE_URL || "https://nominatim.openstreetmap.org").replace(/\/+$/, "");
+  const wantsTomTom = tomtomPostcode && Boolean(tomtomKey());
+  const [response, tomtom] = await askOpenServer({
+    name: "public Nominatim",
+    label: "nominatim reverse",
+    url: `${baseUrl}/reverse`,
+    params: {
+      format: "jsonv2",
       lat,
       lon: lng,
-      provider,
-      normalized,
-      cached: false,
-    });
-  } catch (error) {
-    console.warn("[Reverse Geocode] provider failed:", error?.message || error);
-    throw new LocationProviderError("Reverse geocoding provider failed.", 502, "reverse_failed");
-  }
+      addressdetails: 1,
+    },
+    // With TomTom to stand in there is no need to wait long.
+    maxWaitMs: tomtomKey() ? 1_200 : undefined,
+    alongside: () => (wantsTomTom ? tomtomAddress(lat, lng) : null),
+  });
+  const data = withTomTomAddress(response.data || {}, tomtom);
+  const incomplete = Boolean(data.error) || (wantsTomTom && !tomtom);
+  return { value: reverseAnswer(data, lat, lng, "nominatim"), ttlMs: incomplete ? SHORT_TTL_MS : CACHE_TTL_MS };
+}
+
+function reverseAnswer(data, lat, lng, provider) {
+  const normalized = normalizeNominatimResult({ ...data, lat, lon: lng }) || {
+    id: `${lat},${lng}`,
+    label: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+    address: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+    lat,
+    lng,
+  };
+  return {
+    ...data,
+    display_name: data.display_name || normalized.address,
+    lat,
+    lon: lng,
+    provider,
+    normalized: { ...normalized, provider },
+    cached: false,
+  };
 }
 
 export function normalizeLocationProviderError(error) {
