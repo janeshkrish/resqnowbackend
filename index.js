@@ -79,6 +79,7 @@ import { createPasswordRecoveryRouter } from './routes/passwordRecovery.js';
 import { ensurePasswordRecoverySchema } from './models/recoverySchema.js';
 import { ensurePasswordHelpSchema } from './models/passwordHelpSchema.js';
 import { ensureJoinRequestSchema } from './models/joinRequestSchema.js';
+import { ensureWebsiteSchema } from './models/websiteSchema.js';
 import { ensureVoiceLearningSchema } from './models/voiceLearningSchema.js';
 import { startVoiceLearningMaintenance } from './services/voiceLearning.js';
 import { createTechnicianJoinRouter } from './routes/technicianJoin.js';
@@ -229,6 +230,7 @@ async function bootstrapDatabase() {
   await ensurePasswordRecoverySchema(await getPool());
   await ensurePasswordHelpSchema({ getPool });
   await ensureJoinRequestSchema({ getPool });
+  await ensureWebsiteSchema({ getPool });
   await ensureVoiceLearningSchema({ getPool });
   // Before availability is reconciled: it reads the fleet switch.
   await ensureFleetTripsSchema({ getPool });
